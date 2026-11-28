@@ -6,8 +6,11 @@ import threading
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
+
+from omarchy_cluster import cli, models
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -459,3 +462,47 @@ def test_the_split_sizes_a_local_partial_or_json_only_dir_from_the_index_not_the
             (snap / "model-00001-of-00002.safetensors").write_bytes(b"x" * present)
         info = rank._split_info(str(snap), lambda ref: pytest.fail("downloaded"))
         assert (info["weights_bytes"], info["layers"], info["path"]) == (17_200_000_000, 48, str(snap))
+
+
+def _repo_dir(cache, repo):
+    return cache / ("models--" + repo.replace("/", "--"))
+
+
+def test_delete_removes_the_whole_repo_dir(fake_cache, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(fake_cache))
+    assert [m["repo"] for m in models.list_local()] == ["org/good"]
+    models.delete("org/good")
+    assert not _repo_dir(fake_cache, "org/good").exists()
+    assert models.list_local() == []
+
+
+def test_delete_refuses_an_unknown_repo_and_revision_by_name(fake_cache, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(fake_cache))
+    with pytest.raises(models.ModelsError):
+        models.delete("org/absent")
+    with pytest.raises(models.ModelsError):
+        models.delete("org/good", revision="nope")
+    assert _repo_dir(fake_cache, "org/good").exists()
+
+
+def test_snapshot_path_resolves_refs_main_and_refuses_incomplete(fake_cache, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(fake_cache))
+    snap = Path(fake_cache) / "models--org--good/snapshots/abc123"
+    assert models.snapshot_path("org/good") == str(snap)
+    (snap / "config.json").unlink()
+    assert models.snapshot_path("org/good") is None
+
+
+def test_cli_models_delete_and_load(fake_cache, monkeypatch, capsys):
+    monkeypatch.setenv("HF_HUB_CACHE", str(fake_cache))
+    from types import SimpleNamespace
+    from omarchy_cluster import cli
+
+    assert cli.cmd_models_load(SimpleNamespace(repo="org/good", revision=None)) == 0
+    assert "models--org--good/snapshots/abc123" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        cli.cmd_models_load(SimpleNamespace(repo="org/absent", revision=None))
+    assert cli.cmd_models_delete(SimpleNamespace(repo="org/good", revision=None)) == 0
+    assert not _repo_dir(fake_cache, "org/good").exists()
+    with pytest.raises(SystemExit):
+        cli.cmd_models_delete(SimpleNamespace(repo="org/good", revision=None))
