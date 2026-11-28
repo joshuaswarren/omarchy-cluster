@@ -6,10 +6,11 @@ install cannot get from its own repositories: the GB10 kernel, the NVIDIA
 open kernel module, the CUDA 13 toolkit, the RPC-enabled llama.cpp build, the
 network rules, and the update and rollback procedure.
 
-It does not replace the physical install notes. Flashing the spare NVMe,
+It does not replace the physical install notes. Flashing the install media,
 keeping the DGX OS install untouched as the rollback target, and the first
-boot checks are operator steps; this kit is what gets installed once the
-Omarchy rootfs is on disk and booting.
+boot checks are operator steps — see `PHYSICAL-INSTALL.md` for the CL13
+one-pager. This kit is what gets installed once the Omarchy rootfs is on
+disk and booting.
 
 ## Versions pinned for parity with DGX OS 7.6.0
 
@@ -18,7 +19,7 @@ Omarchy rootfs is on disk and booting.
 | Kernel | `7.0.0-1019-nvidia` family | The GB10 needs NVIDIA's Ubuntu-fork kernel patches (ConnectX-7 Ethernet, USB, full GPU). Mainline does not bring the board up. |
 | Open kernel module | `580.178.04` | Same driver build as the vendor OS, so measurements compare. |
 | CUDA toolkit | `13.4.2` | CUDA 13 SBSA payload; DGX OS ships 13.0.3, toolkit ≥ driver contract holds. |
-| llama.cpp | `v1.0.0` (`2d8a3250`) | Pinned tag; the cluster proof kit requires the same commit's binaries on both hosts. |
+| llama.cpp | `v1.0.0` (`b1b770d`) | Pinned tag; the cluster proof kit requires the same commit's binaries on both hosts. |
 | GPU architecture | `sm_121` | GB10 compute capability. |
 
 ## Layout
@@ -35,8 +36,9 @@ Omarchy rootfs is on disk and booting.
     `GGML_CUDA=ON` and `GGML_RPC=ON` for `sm_121`.
 - `boot/` — systemd-boot entry templates and notes on keeping the DGX OS
   UEFI entry as the rollback target.
-- `network/` — Avahi/mDNS setup and the UFW rule list (SSH, mDNS, Remnic
-  :8095/:8098 scoped to the LAN; the RPC port is never opened permanently).
+- `network/` — Avahi/mDNS setup and the UFW rule list (SSH, mDNS, and the
+  Remnic memory-service pair scoped to the LAN — default ports configurable
+  in `network/`; the RPC port is never opened permanently).
 - `UPDATE-AND-ROLLBACK.md` — the `pacman -Syu` procedure with pre-update
   snapshots, the in-Omarchy rollback path, and the DGX OS fallback path.
 
@@ -68,8 +70,8 @@ network or GPU to come up.
      the listed rules.
    - `rpc-server` and `llama-server` present on `PATH` for the proof kit.
 6. Restore the Remnic services and model caches from the migration bundle,
-   re-open the LAN-scoped :8095/:8098 rules, and re-run the service health
-   checks.
+   re-open the LAN-scoped rules for the service pair, and re-run the
+   service health checks.
 
 ## Rollback in one line
 
