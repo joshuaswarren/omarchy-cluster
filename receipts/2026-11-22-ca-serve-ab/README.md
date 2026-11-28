@@ -20,6 +20,11 @@ Token-id digests are identical across rounds on every arm except where
 GPU-side greedy nondeterminism produced per-round differences (p2/p3 on the
 Spark arm); those digests are recorded as emitted in the JSON.
 
+The B60 arm was measured under the same spec (round-identical token-id
+digests). Its decode and TTFT medians were held off-repo on 2026-11-22 and
+are published in the table above as of 2026-11-23; the full B60 per-arm
+receipt stays private.
+
 ## Spark arm
 
 Measured 2026-11-23 in a bounded window: the host's production serving pool
@@ -47,5 +52,5 @@ record is retained as `spark-cuda-attempt-1-oom.json`.
   `pinned_dev Vulkan0`.
 
 Per-arm receipts with full runs, settings, binary shas and device listings are
-the JSON files beside this README. The GGUF bytes were hash-verified on every
-host before serving.
+the JSON files beside this README, except the private B60 receipt. The GGUF
+bytes were hash-verified on every host before serving.
