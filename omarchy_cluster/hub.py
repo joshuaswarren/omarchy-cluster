@@ -1,4 +1,8 @@
-"""Heartbeat hub: agents POST 1 Hz heartbeats; hub answers node liveness and draws the cluster."""
+"""Heartbeat hub: agents POST 1 Hz heartbeats; hub answers node liveness and draws the cluster.
+
+A node is `up` while its last beat is inside one interval's grace and is
+ejected from the registry after EJECT_AFTER_S of missed beats; a beat that
+arrives later rejoins it."""
 from __future__ import annotations
 
 import argparse
@@ -12,6 +16,7 @@ from . import probe
 
 DEFAULT_HUB_PORT = 8030
 UP_AFTER_S = 3.0  # one heartbeat interval with jitter grace
+EJECT_AFTER_S = 30.0  # thirty missed beats: the node left or its agent died
 
 STR_FACTS = ("chip", "os", "gpu_backend")
 NUM_FACTS = ("memory_total_bytes", "memory_free_bytes", "load1", "cpus")
@@ -130,19 +135,31 @@ def topology_links(links):
 
 
 class Registry:
-    def __init__(self):
+    def __init__(self, clock=None):
+        self._clock = clock or time.monotonic
         self.last = {}  # name -> (monotonic, seq)
         self.facts = {}  # name -> latest facts from its heartbeat
         self._lock = threading.Lock()
 
     def beat(self, name, seq, facts=None):
         with self._lock:
-            self.last[name] = (time.monotonic(), seq)
+            self.last[name] = (self._clock(), seq)
             if facts:
                 self.facts[name] = facts
 
+    def sweep(self):
+        """Eject every node that missed EJECT_AFTER_S of beats; returns their names."""
+        now = self._clock()
+        with self._lock:
+            gone = [name for name, (t, _seq) in self.last.items() if now - t >= EJECT_AFTER_S]
+            for name in gone:
+                del self.last[name]
+                self.facts.pop(name, None)
+        return gone
+
     def nodes(self):
-        now = time.monotonic()
+        self.sweep()
+        now = self._clock()
         with self._lock:
             return {name: {"age_s": round(now - t, 3), "seq": seq, "up": now - t < UP_AFTER_S,
                            **({"facts": self.facts[name]} if name in self.facts else {})}
