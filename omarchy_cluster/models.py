@@ -225,16 +225,23 @@ def delete(repo, revision=None):
     snaps = os.path.join(repo_dir, "snapshots")
     if revision is not None:
         target = None
-        if os.path.isdir(os.path.join(snaps, revision)):
+        ref_file = None
+        if re.fullmatch(r"[0-9a-f]{40}", revision):
             target = os.path.join(snaps, revision)
-        else:
+        elif revision not in (".", "..") and "/" not in revision and chr(92) not in revision:
             ref_file = os.path.join(repo_dir, "refs", revision)
             if os.path.isfile(ref_file):
                 with open(ref_file) as f:
-                    target = os.path.join(snaps, f.read().strip())
+                    sha = f.read().strip()
+                if re.fullmatch(r"[0-9a-f]{40}", sha):
+                    target = os.path.join(snaps, sha)
         if target is None:
             raise ModelsError("models delete: revision %s of %s is not in the cache" % (revision, repo))
+        if not os.path.realpath(target).startswith(os.path.realpath(snaps) + os.sep):
+            raise ModelsError("models delete: revision %r escapes the snapshots directory" % revision)
         shutil.rmtree(target)
+        if ref_file is not None and os.path.isfile(ref_file):
+            os.remove(ref_file)   # a ref-name deletion cleans its ref, not just the snapshot
         _prune_empty(repo_dir)
         return target
     shutil.rmtree(repo_dir)

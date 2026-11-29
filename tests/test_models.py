@@ -506,3 +506,43 @@ def test_cli_models_delete_and_load(fake_cache, monkeypatch, capsys):
     assert not _repo_dir(fake_cache, "org/good").exists()
     with pytest.raises(SystemExit):
         cli.cmd_models_delete(SimpleNamespace(repo="org/good", revision=None))
+
+
+def test_delete_refuses_a_revision_that_escapes_the_snapshots_dir(fake_cache):
+    """A crafted --revision cannot walk out of the snapshots dir (security)."""
+    import shutil
+    outside = fake_cache / "outside-victim"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("precious")
+    import pytest
+    with pytest.raises(models.ModelsError):
+        models.delete("org/good", "../../outside-victim")
+    assert outside.exists() and (outside / "keep.txt").exists(), "traversal deleted outside the cache"
+
+
+def test_delete_by_ref_name_removes_the_snapshot_and_cleans_the_ref(fake_cache):
+    """Deleting via a ref name removes the snapshot AND the dangling ref file."""
+    cache = fake_cache
+    repo_dir = cache / "models--org--good"
+    ref_dir = repo_dir / "refs"
+    ref_dir.mkdir()
+    snap_sha = "b" * 40
+    snap = repo_dir / "snapshots" / snap_sha
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}")
+    (ref_dir / "main").write_text(snap_sha)
+    target = models.delete("org/good", revision="main")
+    assert not snap.exists(), "the snapshot was removed"
+    assert not (ref_dir / "main").exists(), "the ref file was left dangling"
+    assert target == str(snap)
+
+
+def test_delete_refuses_a_non_hex_ref_content(fake_cache):
+    """A ref file whose content is not a 40-hex sha cannot redirect the delete."""
+    repo_dir = fake_cache / "models--org--good"
+    ref_dir = repo_dir / "refs"
+    ref_dir.mkdir()
+    (ref_dir / "weird").write_text("../../outside-victim")
+    import pytest
+    with pytest.raises(models.ModelsError):
+        models.delete("org/good", revision="weird")
