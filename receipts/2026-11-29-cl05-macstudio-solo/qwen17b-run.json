@@ -1,0 +1,43 @@
+{
+  "schema": "cl02-baseline/1",
+  "run_id": "20261129T200919Z-MacStudio",
+  "host": {
+    "name": "MacStudio",
+    "os": "26.6.2",
+    "chip": "Apple M1 Ultra",
+    "gpu": "Apple M1 Ultra"
+  },
+  "engine": {
+    "name": "exo",
+    "version": "0.3.70+a60b95698ca8"
+  },
+  "model": {
+    "id": "Qwen3-1.7B-Q4",
+    "revision": "3b1b1768f8f8cf8351c712464f906e86c2b8269e",
+    "quant": "4bit"
+  },
+  "prompt": {
+    "tokens": 54,
+    "sha256_16": "d0e45a6a397b3c8f"
+  },
+  "sampling": {
+    "temperature": 0,
+    "seed": 42,
+    "max_new_tokens": 64
+  },
+  "metrics": {
+    "token_digest": "e8718be6181b0027",
+    "generated_tokens": 64,
+    "ttft_s": 4.1251,
+    "decode_tok_s": 124.996,
+    "total_s": 4.6291,
+    "ram_peak_mb": 1255.11,
+    "vram_peak_mb": null,
+    "errors": [],
+    "lan_mbps": null,
+    "energy_j": null,
+    "power_avg_w": null,
+    "power_source": "none"
+  },
+  "dry_run": false
+}
