@@ -50,6 +50,30 @@ def cmd_models_pull(args):
     return 0
 
 
+def cmd_models_delete(args):
+    from . import models
+
+    try:
+        removed = models.delete(args.repo, revision=args.revision)
+    except models.ModelsError as e:
+        sys.exit(str(e))
+    print("deleted %s" % removed)
+    return 0
+
+
+def cmd_models_load(args):
+    from . import models
+
+    try:
+        path = models.snapshot_path(args.repo, revision=args.revision)
+    except models.ModelsError as e:
+        sys.exit(str(e))
+    if path is None:
+        sys.exit("%s is not in the cache (or its snapshot is incomplete)" % args.repo)
+    print(path)
+    return 0
+
+
 def cmd_hub(args):
     from . import hub
     hub.main(["--port", str(args.port)])
@@ -1389,13 +1413,21 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=8030)
     p.set_defaults(fn=cmd_hub)
 
-    p = sub.add_parser("models", help="list and download models for serve")
+    p = sub.add_parser("models", help="list, download, delete and load models for serve")
     msub = p.add_subparsers(dest="models_cmd", required=True)
     mp = msub.add_parser("list", help="list models in the local Hugging Face cache")
     mp.set_defaults(fn=cmd_models_list)
     mp = msub.add_parser("pull", help="download a Hugging Face repo into the cache (serves it with serve --model <repo>)")
     mp.add_argument("repo", help="repo id, e.g. mlx-community/DeepSeek-Coder-V2-Lite-Instruct-4bit")
     mp.set_defaults(fn=cmd_models_pull)
+    mp = msub.add_parser("delete", help="remove a model from the local cache (optionally one revision)")
+    mp.add_argument("repo", help="repo id, e.g. mlx-community/DeepSeek-Coder-V2-Lite-Instruct-4bit")
+    mp.add_argument("--revision", default=None, help="one snapshot revision to remove (default: the whole repo)")
+    mp.set_defaults(fn=cmd_models_delete)
+    mp = msub.add_parser("load", help="print the serve --model argument for a cached model (what serve needs)")
+    mp.add_argument("repo", help="repo id in the cache")
+    mp.add_argument("--revision", default=None, help="one snapshot revision (default: the latest complete one)")
+    mp.set_defaults(fn=cmd_models_load)
 
     args = ap.parse_args(argv)
     args.fn(args)

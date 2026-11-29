@@ -195,3 +195,77 @@ def pull(repo, progress=None):
         total, weights = _snapshot_info(path)
         progress({"repo": repo, "path": path, "bytes": total, "weights": weights})
     return path
+
+
+def snapshot_path(repo, revision=None):
+    """The snapshot directory serve should load for this repo (refs/main, or the named
+    revision), complete per snapshot_complete; None when absent or incomplete."""
+    dirname = _dir_from_repo(repo)
+    if dirname is None:
+        return None
+    repo_dir = os.path.join(cache_dir(), dirname)
+    if revision is not None:
+        snap = os.path.join(repo_dir, "snapshots", revision)
+        return snap if snapshot_complete(snap) else None
+    return pick_snapshot(repo_dir)
+
+
+def delete(repo, revision=None):
+    """Remove one cached repo (or one revision of it) from the local HF cache. Refuses with
+    ModelsError when the repo is not in the cache or the revision does not exist; refuses a
+    repo id that does not map to a cache directory name. Returns the removed snapshot path."""
+    import shutil
+
+    dirname = _dir_from_repo(repo)
+    if dirname is None:
+        raise ModelsError("models delete: %r is not a cacheable repo id" % repo)
+    repo_dir = os.path.join(cache_dir(), dirname)
+    if not os.path.isdir(repo_dir):
+        raise ModelsError("models delete: %s is not in the cache" % repo)
+    snaps = os.path.join(repo_dir, "snapshots")
+    if revision is not None:
+        target = None
+        ref_file = None
+        if re.fullmatch(r"[0-9a-f]{40}", revision):
+            hex_dir = os.path.join(snaps, revision)
+            if not os.path.isdir(hex_dir):
+                raise ModelsError("models delete: revision %s of %s is not in the cache" % (revision, repo))
+            target = hex_dir
+        elif revision not in (".", "..") and "/" not in revision and chr(92) not in revision:
+            ref_file = os.path.join(repo_dir, "refs", revision)
+            if os.path.isfile(ref_file):
+                with open(ref_file) as f:
+                    sha = f.read().strip()
+                if re.fullmatch(r"[0-9a-f]{40}", sha):
+                    target = os.path.join(snaps, sha)
+        if target is None:
+            raise ModelsError("models delete: revision %s of %s is not in the cache" % (revision, repo))
+        if not os.path.realpath(target).startswith(os.path.realpath(snaps) + os.sep):
+            raise ModelsError("models delete: revision %r escapes the snapshots directory" % revision)
+        shutil.rmtree(target)
+        if ref_file is not None and os.path.isfile(ref_file):
+            os.remove(ref_file)   # a ref-name deletion cleans its ref, not just the snapshot
+        _prune_empty(repo_dir)
+        return target
+    shutil.rmtree(repo_dir)
+    return repo_dir
+
+
+def _dir_from_repo(repo):
+    """The cache directory name huggingface_hub writes for this repo id: models--ORG--NAME
+    (the exact inverse of _repo_from_dir's parse). None when the id is not org/name."""
+    parts = repo.split("/")
+    if len(parts) != 2 or not all(parts):
+        return None
+    return "models--%s--%s" % (parts[0], parts[1])
+
+
+def _prune_empty(repo_dir):
+    """Remove snapshots/, refs/, blobs/ and the repo dir itself when nothing is left, so a
+    fully-deleted repo does not linger as an empty shell in list_local's scan."""
+    for sub in ("snapshots", "refs", "blobs"):
+        path = os.path.join(repo_dir, sub)
+        if os.path.isdir(path) and not os.listdir(path):
+            os.rmdir(path)
+    if os.path.isdir(repo_dir) and not os.listdir(repo_dir):
+        os.rmdir(repo_dir)

@@ -6,8 +6,11 @@ import threading
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
+
+from omarchy_cluster import cli, models
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -459,3 +462,94 @@ def test_the_split_sizes_a_local_partial_or_json_only_dir_from_the_index_not_the
             (snap / "model-00001-of-00002.safetensors").write_bytes(b"x" * present)
         info = rank._split_info(str(snap), lambda ref: pytest.fail("downloaded"))
         assert (info["weights_bytes"], info["layers"], info["path"]) == (17_200_000_000, 48, str(snap))
+
+
+def _repo_dir(cache, repo):
+    return cache / ("models--" + repo.replace("/", "--"))
+
+
+def test_delete_removes_the_whole_repo_dir(fake_cache, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(fake_cache))
+    assert [m["repo"] for m in models.list_local()] == ["org/good"]
+    models.delete("org/good")
+    assert not _repo_dir(fake_cache, "org/good").exists()
+    assert models.list_local() == []
+
+
+def test_delete_refuses_an_unknown_repo_and_revision_by_name(fake_cache, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(fake_cache))
+    with pytest.raises(models.ModelsError):
+        models.delete("org/absent")
+    with pytest.raises(models.ModelsError):
+        models.delete("org/good", revision="nope")
+    assert _repo_dir(fake_cache, "org/good").exists()
+
+
+def test_snapshot_path_resolves_refs_main_and_refuses_incomplete(fake_cache, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(fake_cache))
+    snap = Path(fake_cache) / "models--org--good/snapshots/abc123"
+    assert models.snapshot_path("org/good") == str(snap)
+    (snap / "config.json").unlink()
+    assert models.snapshot_path("org/good") is None
+
+
+def test_cli_models_delete_and_load(fake_cache, monkeypatch, capsys):
+    monkeypatch.setenv("HF_HUB_CACHE", str(fake_cache))
+    from types import SimpleNamespace
+    from omarchy_cluster import cli
+
+    assert cli.cmd_models_load(SimpleNamespace(repo="org/good", revision=None)) == 0
+    assert "models--org--good/snapshots/abc123" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        cli.cmd_models_load(SimpleNamespace(repo="org/absent", revision=None))
+    assert cli.cmd_models_delete(SimpleNamespace(repo="org/good", revision=None)) == 0
+    assert not _repo_dir(fake_cache, "org/good").exists()
+    with pytest.raises(SystemExit):
+        cli.cmd_models_delete(SimpleNamespace(repo="org/good", revision=None))
+
+
+def test_delete_refuses_a_revision_that_escapes_the_snapshots_dir(fake_cache):
+    """A crafted --revision cannot walk out of the snapshots dir (security)."""
+    import shutil
+    outside = fake_cache / "outside-victim"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("precious")
+    import pytest
+    with pytest.raises(models.ModelsError):
+        models.delete("org/good", "../../outside-victim")
+    assert outside.exists() and (outside / "keep.txt").exists(), "traversal deleted outside the cache"
+
+
+def test_delete_by_ref_name_removes_the_snapshot_and_cleans_the_ref(fake_cache):
+    """Deleting via a ref name removes the snapshot AND the dangling ref file."""
+    cache = fake_cache
+    repo_dir = cache / "models--org--good"
+    ref_dir = repo_dir / "refs"
+    ref_dir.mkdir()
+    snap_sha = "b" * 40
+    snap = repo_dir / "snapshots" / snap_sha
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}")
+    (ref_dir / "main").write_text(snap_sha)
+    target = models.delete("org/good", revision="main")
+    assert not snap.exists(), "the snapshot was removed"
+    assert not (ref_dir / "main").exists(), "the ref file was left dangling"
+    assert target == str(snap)
+
+
+def test_delete_refuses_a_non_hex_ref_content(fake_cache):
+    """A ref file whose content is not a 40-hex sha cannot redirect the delete."""
+    repo_dir = fake_cache / "models--org--good"
+    ref_dir = repo_dir / "refs"
+    ref_dir.mkdir()
+    (ref_dir / "weird").write_text("../../outside-victim")
+    import pytest
+    with pytest.raises(models.ModelsError):
+        models.delete("org/good", revision="weird")
+
+
+def test_delete_a_nonexistent_hex_revision_raises_models_error_not_file_not_found(fake_cache):
+    """A well-formed but absent 40-hex revision raises ModelsError like every other miss."""
+    import pytest
+    with pytest.raises(models.ModelsError):
+        models.delete("org/good", revision="c" * 40)
