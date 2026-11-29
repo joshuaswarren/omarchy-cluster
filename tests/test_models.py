@@ -546,3 +546,10 @@ def test_delete_refuses_a_non_hex_ref_content(fake_cache):
     import pytest
     with pytest.raises(models.ModelsError):
         models.delete("org/good", revision="weird")
+
+
+def test_delete_a_nonexistent_hex_revision_raises_models_error_not_file_not_found(fake_cache):
+    """A well-formed but absent 40-hex revision raises ModelsError like every other miss."""
+    import pytest
+    with pytest.raises(models.ModelsError):
+        models.delete("org/good", revision="c" * 40)

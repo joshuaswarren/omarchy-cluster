@@ -227,7 +227,10 @@ def delete(repo, revision=None):
         target = None
         ref_file = None
         if re.fullmatch(r"[0-9a-f]{40}", revision):
-            target = os.path.join(snaps, revision)
+            hex_dir = os.path.join(snaps, revision)
+            if not os.path.isdir(hex_dir):
+                raise ModelsError("models delete: revision %s of %s is not in the cache" % (revision, repo))
+            target = hex_dir
         elif revision not in (".", "..") and "/" not in revision and chr(92) not in revision:
             ref_file = os.path.join(repo_dir, "refs", revision)
             if os.path.isfile(ref_file):
