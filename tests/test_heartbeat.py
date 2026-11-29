@@ -88,3 +88,29 @@ def test_startup_uses_same_identity_for_hub_and_advertisement(monkeypatch, name,
     assert heartbeat_threads[0]["args"] == ("http://unused.invalid", heartbeat, stop, expected)
     advertise.assert_called_once_with(expected, agent.DEFAULT_HTTP_PORT)
     stop.set.assert_called_once()
+
+
+def test_node_is_ejected_after_missed_beats_and_rejoins_on_a_beat():
+    clock = [1000.0]
+    registry = hub.Registry(clock=lambda: clock[0])
+    registry.beat("node-a", 1, {"memory_total_bytes": 1024})
+    assert registry.nodes()["node-a"]["up"] is True
+
+    clock[0] += hub.UP_AFTER_S + 1  # missed beats: down, still listed
+    assert registry.nodes()["node-a"]["up"] is False
+
+    clock[0] = 1000.0 + hub.EJECT_AFTER_S  # every beat missed for the eject window
+    assert registry.sweep() == ["node-a"]
+    assert registry.nodes() == {}
+    assert registry.facts == {}
+
+    registry.beat("node-a", 2)  # a beat after ejection rejoins the node
+    assert registry.nodes()["node-a"]["up"] is True
+
+
+def test_nodes_sweeps_ejected_nodes_so_views_never_list_them():
+    clock = [1000.0]
+    registry = hub.Registry(clock=lambda: clock[0])
+    registry.beat("node-a", 1)
+    clock[0] += hub.EJECT_AFTER_S + 1
+    assert registry.nodes() == {}  # the read path ejects; no caller must sweep first

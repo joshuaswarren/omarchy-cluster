@@ -116,7 +116,8 @@ and the pinned route of each probed pair as a labelled edge with its measured Gb
 page polls `GET /v1/topology` once a second; that JSON holds the heartbeat nodes, each
 with the `facts` its agent sent (chip, OS, memory, load, cores), and the pinned links
 from the hub machine's `links.json`. Like `/v1/nodes`, it needs no token. A node
-appears when its agent runs with `--hub`.
+appears when its agent runs with `--hub`, shows out after three missed beats, and is
+ejected from the view after thirty; a beat that arrives later rejoins it.
 
 ### `stop`
 Stops the gateway and every rank it started (locally and through each agent) and
