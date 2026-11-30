@@ -35,6 +35,7 @@ class FakeLlama:
         self.predicted_per_second = predicted_per_second
         self.fail_completion = fail_completion
         self.fail_slots = fail_slots or {}
+        self.kv_bytes = b"KV-BYTES-%d" % prompt_n  # what save writes; tests may size it up
         self.requests = []  # (path, parsed body) for assertions
         self.events = []  # ordered phase log: "completion", "save", "restore", "tokenize"
 
@@ -84,7 +85,7 @@ def _handler(fake):
                 fname = req.get("filename", "")
                 path = os.path.join(fake.slot_dir, fname)
                 if action == "save":
-                    data = b"KV-BYTES-%d" % fake.prompt_n
+                    data = fake.kv_bytes
                     with open(path, "wb") as f:
                         f.write(data)
                     return self._reply(200, {"id_slot": 0, "filename": fname,
