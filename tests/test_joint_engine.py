@@ -45,7 +45,7 @@ def test_telemetry_eight_metrics(llama_pair):
     assert tel["ttft_ms"] > 0
     assert tel["decode_tokps"] == 12.5
     assert tel["total_s"] > 0
-    assert tel["kv_bytes"] == len(b"KV-BYTES-%d" % prefill.prompt_n)
+    assert tel["kv_bytes"] == len(prefill.kv_bytes)
     assert tel["errors"] == []
     assert tel["transport"] == "loopback"
     assert tel["lan_mbps"] is None
@@ -82,6 +82,9 @@ def test_restore_missing_file(llama_pair):
 
 def test_remote_transport_counts_lan(llama_pair, monkeypatch):
     prefill, decode = llama_pair
+    # lan_mbps rounds to two decimals: a 13-byte slot file reads 0.0 whenever
+    # the pull takes more than ~20 ms, which is most runs on a busy CI runner
+    prefill.kv_bytes = b"K" * (2 << 20)
     pulled = {}
 
     def fake_pull(ip, port, name, dest, timeout=600):
@@ -95,7 +98,7 @@ def test_remote_transport_counts_lan(llama_pair, monkeypatch):
     cfg = cfg_for(prefill, decode, prefill_kv=je.AgentKv("10.0.0.9", 8025))
     res = je.joint_generate(cfg, {"prompt": "x", "max_tokens": 4})
     assert "error" not in res
-    assert pulled["n"] == len(b"KV-BYTES-%d" % prefill.prompt_n)
+    assert pulled["n"] == len(prefill.kv_bytes)
     assert res["telemetry"]["transport"] == "lan"
     assert res["telemetry"]["lan_mbps"] > 0
 
