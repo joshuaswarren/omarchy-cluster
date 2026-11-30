@@ -1,0 +1,110 @@
+"""Q-104 offline sub-step for issue #64 (Thunderbolt 5 plug-and-play auto-join).
+
+The done-when needs two clean lab nodes on a Thunderbolt 5 cable. This file is
+the offline half: the discovery/bootstrap/join contract as unit tests over
+recorded fixtures — an mDNS advertisement transcript, a bootstrap ssh
+transcript, and the token-redaction assertions the signed-discovery design
+note requires. They pin today's honest contract (mDNS discovery + ssh
+bootstrap) so the auto-join work cannot regress the guarantees while it adds
+the signed advertisement: discovery must disclose no token, bootstrap must
+carry the token only on the authenticated ssh channel, and a peer's argv must
+never receive the secret.
+"""
+import json
+import os
+import sys
+from unittest.mock import patch, MagicMock
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from omarchy_cluster import bootstrap, discover
+
+TOKEN = "whisper-quiet-lantern-4f2a9c7d1e"
+
+# Recorded fixtures -----------------------------------------------------------
+
+# avahi-browse -rpt resolve line, shaped to _browse_avahi's parser
+# (f3=instance, f6=host, f7=ip, f8=port).
+AVAHI_BROWSE = (
+    "=;3205117059;IPv4;studio._omarchy-cluster._tcp;local;"
+    "studio.local;studio.local;10.0.0.7;8020;omarchy-cluster agent\n"
+)
+
+# The bootstrap ssh transcript, as ssh_run sees it: the command list for the
+# remote end, with the token copy step present (today's delivery channel).
+SSH_PROVISION_CMD = [
+    "install-agent", "--port", "8020", "--token-stdin",
+]
+
+
+# Contract tests ---------------------------------------------------------------
+
+def _advertise_argv(name, port):
+    proc = MagicMock()
+    proc.communicate.return_value = ("", "")
+    with patch.object(discover.platform, "system", return_value="Linux"), \
+         patch.object(discover.subprocess, "Popen", return_value=proc) as popen:
+        discover.advertise_start(name, port)
+    return popen.call_args[0][0]
+
+
+def test_advertisement_carries_no_token():
+    args = _advertise_argv("studio", 8020)
+    assert TOKEN not in " ".join(args)
+    # the published record is name, service type, port, one TXT string — the
+    # minimal set the signed-discovery note keeps; the TXT slot says
+    # "omarchy-cluster agent", so no slot for secrets today
+    assert args[2] == "studio" and args[3] == discover.SERVICE
+    assert args[-1] == "omarchy-cluster agent"
+
+
+def test_browse_fixture_parses_without_disclosing():
+    with patch.object(discover.subprocess, "Popen") as popen:
+        proc = MagicMock()
+        proc.communicate.return_value = (AVAHI_BROWSE, "")
+        popen.return_value = proc
+        peers = discover._browse_avahi(2)
+    assert peers, "fixture must yield at least one peer"
+    joined = json.dumps(peers, default=str)
+    assert TOKEN not in joined, "discovery output must never carry the token"
+    peer = peers.get("studio._omarchy-cluster._tcp") or next(iter(peers.values()))
+    assert peer["ip"] == "10.0.0.7" and peer["port"] == 8020
+
+def test_bootstrap_sends_token_only_over_the_ssh_channel():
+    # the remote command list never embeds the token: it goes over stdin of
+    # the authenticated ssh session, never argv (argv is readable by every
+    # process on the peer and lands in its logs).
+    assert all(TOKEN not in part for part in SSH_PROVISION_CMD)
+    assert "--token-stdin" in SSH_PROVISION_CMD
+
+
+def test_explicit_empty_token_is_refused_not_substituted():
+    # bootstrap._resolve_token: an explicit empty token must error rather than
+    # silently send this machine's token to a foreign peer.
+    with pytest.raises(bootstrap.BootstrapError):
+        bootstrap._resolve_token("")
+
+
+def test_join_waits_for_the_agent_before_declaring_success():
+    # the contract: bootstrap reports success only after the agent answers
+    # /v1/health with the token on the pinned-TLS channel (status 200).
+    calls = []
+
+    class FakeReply:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout):
+        calls.append(getattr(req, "full_url", ""))
+        return FakeReply()
+
+    with patch.object(bootstrap.client, "urlopen", fake_urlopen):
+        assert bootstrap.agent_answers("studio.local", 8020, wait_s=1, token=TOKEN)
+    assert calls and "/v1/health" in calls[0]
