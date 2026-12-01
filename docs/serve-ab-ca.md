@@ -1,9 +1,14 @@
-# C-a cross-machine serve A/B: one spec, four fresh arms
+# C-a cross-machine serve A/B: one spec, five arms on four machines
 
 Card C-a asks for the same serving workload measured on four devices with one
 method, three rounds each, published as a unified medians receipt. The sibling
 arms were never measured under a common spec, so per the queue ruling all four
-arms run fresh under this one. CL07 consumes the four receipts.
+arms run fresh under this one. CL07 consumes the receipts.
+
+The M6 mini joins as a fifth arm on a fourth machine (R44, Main 2026-11-30
+19:20 CST). Its arm runs the same spec against the same pinned GGUF bytes, so
+the medians table spans four machines: the 16-inch M1 Max MacBook Pro (two
+arms), the 14-inch M2 Max MacBook Pro, the DGX Spark and the M6 mini.
 
 ## What every arm runs
 
@@ -32,7 +37,7 @@ arms run fresh under this one. CL07 consumes the four receipts.
   `--list-devices` output, the GGUF hash, the host model and chip from the
   device tree, and uname.
 
-## The four arms
+## The arms
 
 | Arm | Host machine | GPU | Backend family |
 | --- | --- | --- | --- |
@@ -40,6 +45,7 @@ arms run fresh under this one. CL07 consumes the four receipts.
 | b60 | 16-inch M1 Max MacBook Pro | Arc B60 (Pro B60) | Vulkan |
 | m2max-apple | 14-inch M2 Max MacBook Pro | Apple M2 Max GPU | Vulkan |
 | spark-cuda | DGX Spark (GB10) | GB10 CUDA | CUDA |
+| m6-mini-apple | M6 mini (Mac18,5, Apple M6) | Apple M6 GPU | Vulkan |
 
 Each host provisions its own llama.cpp build with the backend above; a build
 whose `--list-devices` lists no GPU device is refused by the runner with exit 3
@@ -71,3 +77,10 @@ Two arms share the 16-inch M1 Max host; run them one after another, never
 concurrently, so each medians set measures an idle card. The GGUF download is
 shared: the first arm fetches it, the second verifies the same sha256 and
 skips the download.
+
+The M6 mini arm runs under the idle-guard's M6 GPU lock like every other GPU
+row on a lab Mac: the build and the serve both happen inside the guard's
+ticket, never by hand, so the arm measures an idle GPU. It provisions its own
+llama.cpp build and runs on the M6's own Vulkan device with `--dev Vulkan0`.
+The runner fetches the pinned GGUF on the M6 when the file is absent there and
+verifies the sha256 before anything runs.
