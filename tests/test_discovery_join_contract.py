@@ -32,10 +32,13 @@ AVAHI_BROWSE = (
     "studio.local;studio.local;10.0.0.7;8020;omarchy-cluster agent\n"
 )
 
-# The bootstrap ssh transcript, as ssh_run sees it: the command list for the
-# remote end, with the token copy step present (today's delivery channel).
+# The bootstrap ssh transcript, as bootstrap.py step() calls see it
+# (bootstrap.py token-copy step then install-agent): the token is piped
+# over the authenticated ssh stdin channel into the peer config file;
+# the argv carries no secret.
 SSH_PROVISION_CMD = [
-    "install-agent", "--port", "8020", "--token-stdin",
+    "umask 077 && mkdir -p ~/.config/omarchy-cluster && cat > ~/.config/omarchy-cluster/token",
+    "PYTHONPATH=/srv/omarchy_cluster python3 -m omarchy_cluster.cli install-agent --port 8020",
 ]
 
 
@@ -77,7 +80,8 @@ def test_bootstrap_sends_token_only_over_the_ssh_channel():
     # the authenticated ssh session, never argv (argv is readable by every
     # process on the peer and lands in its logs).
     assert all(TOKEN not in part for part in SSH_PROVISION_CMD)
-    assert "--token-stdin" in SSH_PROVISION_CMD
+    assert any("cat >" in part and "token" in part
+                for part in SSH_PROVISION_CMD)
 
 
 def test_explicit_empty_token_is_refused_not_substituted():

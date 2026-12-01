@@ -1,67 +1,77 @@
 # Hub first-run walkthrough (Q-104 offline sub-step for issue #63)
 
 The issue's done-when needs a clean-install hardware smoke test. This
-walkthrough is the offline-provable half: the exact first-run sequence, each
-step annotated with the gateway API call it makes, so a reviewer can verify
-the flow without a clean install and the hardware run can follow it as the
-script. Base URL throughout: `http://<hub>:8020` (the gateway port).
+walkthrough is the offline-provable half: the exact first-run sequence of the
+shipped GTK app (`omarchy_cluster/app.py`), each step annotated with the
+gateway call it actually makes, so a reviewer can verify the flow without a
+clean install and the hardware run can follow it as the script. Base URL
+throughout: `http://<hub>:8020` (the gateway port; the app's default is
+`DEFAULT_GATEWAY = http://127.0.0.1:8020`).
 
 ## 1. Launch the app
 
 Desktop launcher `Cluster.desktop` (or `omarchy-cluster app`). No terminal
-involved. On first launch the app reads the hub address from
-`~/.config/omarchy-cluster/hub.json`; if the file is missing the app shows the
-address field pre-filled with `http://127.0.0.1:8020`.
+involved. The gateway address lives in a `Gtk.Entry` prefilled with
+`DEFAULT_GATEWAY` (`app.py` line 174) — there is no hub.json config file;
+the entry is editable and every call reads it at turn time
+(`self.core.gateway = self.gateway.get_text()`).
 
-- No API call yet; the app is local until the first refresh.
+- No API call until the first refresh.
 
 ## 2. Browse available models
 
-The catalog page opens on launch and issues one call:
+The catalog refresh issues two calls:
 
-- `GET /v1/models` — the gateway merges the bundled catalog with models
-  actively served on the cluster. Rows show: repo name, size, served/not.
+- `GET /models` — the gateway's cached catalog rows (repo names).
+- `GET /v1/models` — the models actively served on the cluster.
 
-Offline expectation: with the hub unreachable the app keeps the bundled
-catalog browsable (the rows gray out the pull buttons).
+Both render: the served models fill the `Gtk.DropDown` selector, the cached
+catalog names go to the "Cached models" label (`fetch_catalog`,
+`app.py:50`). With the hub unreachable, `_request` raises
+"cannot reach the gateway at ..." and the status label shows it — the app
+stays open, nothing crashes.
 
 ## 3. Pull one
 
-Click a row's **Pull**. The app issues:
+Type a Hugging Face repo into the repo entry ("org/model") and click
+**Download**. The app issues:
 
-- `POST /v1/models/pull` with body `{"repo": "mlx-community/<name>"}`.
+- `POST /models/pull` with body `{"repo": "org/name"}` (`app.py:57`; the
+  gateway accepts `/models/pull` and `/v1/models/pull`, `gateway.py:211`).
 
-The gateway returns `200 {"repo", "path", "bytes", "weights"}` on success and
-`400` (bad repo) / `500` (pull error) / `502` (download failure) otherwise.
-The app shows progress from the streamed `bytes` field; a failed pull discards
-partial bytes and re-enables the button (the failure-path contract tests cover
-this in `tests/harbor/test_catalog_app_contract.py`).
+The gateway returns `200 {"repo", "path", "bytes", "weights"}` on success
+and `400` (bad repo) / `500` (pull error) / `502` (download failure)
+otherwise (`gateway.py:213-224`). The status label shows the outcome; a
+failed pull leaves the button enabled for a retry. Partial-download
+discard behaviour is defined by the gateway's `models.pull` — it is not
+covered by a dedicated contract test in this tree yet.
 
 ## 4. Select it
 
-Click the pulled row's **Select**. The app issues:
-
-- `POST /v1/chat/completions` probe with `"model": "<repo>"` and
-  `"max_tokens": 1`. The gateway refuses a mismatch (`400`, "gateway has X
-  loaded") or accepts when the repo matches the loaded model. The row flips
-  to **served**.
+Selection is client-side: the served models are already in the `Gtk.DropDown`
+after step 2's refresh (`app.py:184`); clicking a row selects it for the
+next turn. There is no probe request — `begin_turn` validates the chosen
+model only when a turn is actually sent, and the gateway refuses a mismatch
+with `400 "gateway has X loaded; refusing request for Y"` (`gateway.py:254`).
 
 ## 5. Chat
 
-Type in the chat pane; each turn issues:
+Type into the prompt entry and send; the app issues:
 
-- `POST /v1/chat/completions` with `{"messages": [...], "max_tokens": N,
-  "stream": true}`. Replies arrive as OpenAI-style SSE delta chunks with a
-  final usage chunk and `[DONE]`.
+- `POST /v1/chat/completions` with a NON-streaming body
+  `{"model": ..., "messages": [...], "max_tokens": N}` and reads
+  `choices[0].message.content` (`chat_turn`, `app.py:60`). The gateway's
+  SSE streaming contract exists (`gateway.py:276-313`) but the app does not
+  send `stream:true` today.
 
-Offline expectation: with the gateway down the turn fails with a visible
-"gateway unavailable" banner and the composer keeps the draft (contract test
-row 6).
+With the gateway down, `_request` raises "cannot reach the gateway at ...",
+`begin_turn` catches it and the status label shows the error with the draft
+preserved.
 
 ## Where the hardware smoke test plugs in
 
 On a clean install, run this walkthrough top to bottom; the smoke receipt
-records: app version, hub address, the pull's `bytes`/`weights`, the select
-probe's reply, one chat turn's tokens/s, and screenshots of steps 2-5. Every
-step above is clickable without a terminal — if any step needs curl or a
-terminal, that is a bug against this walkthrough.
+records: app version, the gateway address used, the pull's `bytes`/`weights`,
+the chat turn's reply text, and screenshots of steps 2-5. Every step above is
+clickable without a terminal — if any step needs curl or a terminal, that is
+a bug against this walkthrough.
