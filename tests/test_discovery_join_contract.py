@@ -76,12 +76,42 @@ def test_browse_fixture_parses_without_disclosing():
     assert peer["ip"] == "10.0.0.7" and peer["port"] == 8020
 
 def test_bootstrap_sends_token_only_over_the_ssh_channel():
-    # the remote command list never embeds the token: it goes over stdin of
-    # the authenticated ssh session, never argv (argv is readable by every
-    # process on the peer and lands in its logs).
-    assert all(TOKEN not in part for part in SSH_PROVISION_CMD)
-    assert any("cat >" in part and "token" in part
-                for part in SSH_PROVISION_CMD)
+    # wB1 round 2 on 172: drive the REAL bootstrap() with a recorded ssh
+    # double and assert the token travels in the stdin pipe, never in argv -
+    # a future argv-token regression flips this test.
+    import tempfile
+    calls = []
+
+    def fake_ssh(target, command, stdin=None):
+        calls.append((command, stdin))
+        if command == "uname -s":
+            return 0, "Linux", ""
+        if "sys.version_info" in command:
+            return 0, "ok", ""
+        if "agent.crt" in command:
+            return 0, ("-----BEGIN CERTIFICATE-----\n"
+                       "c3RhZ2VpbWl0YmFjaA==\n"
+                       "-----END CERTIFICATE-----\n"), ""
+        return 0, "", ""
+
+    src_dir = tempfile.mkdtemp()
+    os.makedirs(os.path.join(src_dir, "omarchy_cluster"))
+    with patch.object(bootstrap.discover, "_resolve",
+                      return_value="studio.local"), \
+         patch.object(bootstrap, "agent_answers", return_value=True):
+        bootstrap.bootstrap("me@studio.local", ssh=fake_ssh, src_dir=src_dir,
+                            token=TOKEN, port=8020,
+                            check=lambda host, port: True,
+                            say=lambda *a: None)
+    copy_steps = [(c, s) for c, s in calls
+                  if "cat >" in c and "token" in c]
+    assert copy_steps, "the token copy step must run"
+    stdin = copy_steps[0][1] or b""
+    if isinstance(stdin, str):
+        stdin = stdin.encode()
+    assert TOKEN.encode() in stdin, "the token must travel over ssh stdin"
+    for c, _s in calls:
+        assert TOKEN not in c, "the token must never ride argv"
 
 
 def test_explicit_empty_token_is_refused_not_substituted():
