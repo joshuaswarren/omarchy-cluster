@@ -76,8 +76,8 @@ _EXPERT_MATRICES = {"ergo": 2}
 _FP32_EMBED = {"ergo"}
 # Classes that drop the tables a pipeline rank never reads (ErgoModel.pipeline with MLX_OMARCHY_PIPELINE_PRUNE=1).
 _PRUNES_TABLES = {"ergo"}
-# Experts in flight per projection, as top_k multiples: the experts read for a call, their stacked copy, and (measured
-# on a SwitchGLU prefill) the per-chunk outputs and their reassembly.
+# Experts in flight per projection, as top_k multiples: the bytes read for a call, the arrays made from them, and
+# (measured on a SwitchGLU prefill, when experts.py still stacked them) the per-chunk outputs and their reassembly.
 IN_FLIGHT = 3
 # Microscaling formats: (bits, group) with one 8-bit scale per group.
 _MX_FORMATS = {"mxfp4": (4, 32), "mxfp8": (8, 32), "nvfp4": (4, 16)}

@@ -19,3 +19,6 @@ packages = ["omarchy_cluster"]
 
 [tool.setuptools.package-data]
 omarchy_cluster = ["com.omarchy.Cluster.desktop"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
