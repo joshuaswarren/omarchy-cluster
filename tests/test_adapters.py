@@ -53,7 +53,8 @@ def test_every_adapter_package_is_registered(tmp_path, monkeypatch):
             "def register():\n"
             "    open(os.path.join(os.path.dirname(__file__), 'called'), 'w').close()\n"
             "    return %r\n" % (name == "mlx_omarchy_ergo"))
-        monkeypatch.delitem(sys.modules, name, raising=False)
+        monkeypatch.setitem(sys.modules, name, None)  # recorded first, so the fake does not outlive this test
+        monkeypatch.delitem(sys.modules, name)
     monkeypatch.setenv("OMARCHY_MLX_SERVE", str(tmp_path))
     monkeypatch.setattr(sys, "path", list(sys.path))
     assert adapters.register_adapters() is True

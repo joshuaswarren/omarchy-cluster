@@ -43,7 +43,7 @@ def test_a_released_mxfp_checkpoint_times_quantized_experts_and_float_attention(
     assert (type(gate).__name__, gate.mode, gate.bits, gate.group_size) == ("QuantizedSwitchLinear", method, bits, 32)
     assert type(layer.self_attn.q_proj).__name__ == "Linear"
     assert type(layer.mlp.gate).__name__ == "Linear"  # the router stays float, as in the release
-    assert not mx.any(gate.weight).item() and not mx.any(gate.scales).item()
+    assert not mx.any(gate.weight).item() and (gate.scales == 127).all().item()  # E8M0 1.0
 
 
 def test_layer_timing_never_builds_the_embedding(tmp_path, monkeypatch):
@@ -161,3 +161,18 @@ def test_a_streaming_rank_streams_what_does_not_fit_and_matches_a_direct_load(tm
     assert streamed == ["StreamedSwitchMLP"] * 7
     ids = mx.array(weights.make_weights()[2].tolist())[None]
     np.testing.assert_array_equal(np.array(model(ids)), np.array(load_model(d)[0](ids)))
+
+
+def test_a_rank_refuses_an_index_with_a_missing_layer_or_its_shard_file(tmp_path, fresh_pipeline):
+    weights = _ergo()
+    d = _ergo_checkpoint(tmp_path, weights)
+    index = json.loads((d / "model.safetensors.index.json").read_text())
+    (d / "model.safetensors.index.json").write_text(json.dumps(
+        {**index, "weight_map": {k: v for k, v in index["weight_map"].items() if not k.startswith("layers.6.")}}))
+    with pytest.raises(ValueError, match=r"layers \[6\]"):
+        rank._sharded_load(str(d), FakeGroup(0, 2), counts=[3, 5])
+    (d / "model.safetensors.index.json").write_text(json.dumps(index))
+    (d / "model-00007.safetensors").unlink()  # layer 6, held by rank 0
+    with pytest.raises(FileNotFoundError, match="model-00007"):
+        rank._sharded_load(str(d), FakeGroup(0, 2), counts=[3, 5])
+    rank._sharded_load(str(d), FakeGroup(1, 2), counts=[3, 5])  # rank 1 holds layers 0-4 and never reads that file

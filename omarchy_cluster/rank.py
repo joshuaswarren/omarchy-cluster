@@ -151,7 +151,8 @@ def _sharded_load(model_ref, group, counts=None):
     if not counts:
         counts, layer_ms = _measured_split(model_ref, group)
     PipelineMixin.pipeline = lambda self, g: _pipeline_split(self, g, counts)
-    # rank 0 samples and shares the token (_share_token), so adapters may drop the embedding and head a rank never reads
+    # rank 0 samples and shares the token (_share_token), so the Ergo adapter may drop the embedding and head a rank never
+    # reads. It reads this at split time; the Muse adapter reads it at register time, above, so Muse keeps everything.
     os.environ.setdefault("MLX_OMARCHY_PIPELINE_PRUNE", "1")
     model, tokenizer = _pipeline_load(model_ref, group)
     _share_token(model)
@@ -162,6 +163,29 @@ def _stream_cache_bytes():
     """OMARCHY_STREAM_EXPERTS_GB on a node: stream the routed experts its memory cannot hold, through an expert cache of
     that many GiB (omarchy-mlx's mlx_omarchy_ergo.stream). Unset or 0: every layer is held whole."""
     return int(float(os.environ.get("OMARCHY_STREAM_EXPERTS_GB") or 0) * 2**30)
+
+
+def _check_rank_files(path, n_layers, start, end):
+    """What mlx-lm 0.32's sharded_load checks before a split load: the index names every layer (by layer number, since
+    sanitize can rename tensors; layers past the last are MTP layers, which sanitize drops), and this rank's shard files
+    are on disk. A lazy load with strict=False would otherwise run a missing tensor as its initial value."""
+    import re
+    with open(os.path.join(path, "model.safetensors.index.json")) as f:
+        weight_map = json.load(f)["weight_map"]
+    present, files = set(), set()
+    for key, name in weight_map.items():
+        m = re.search(r"(?:^|\.)layers\.(\d+)\.", key)
+        layer = int(m.group(1)) if m else None
+        if layer is not None:
+            present.add(layer)
+        if layer is None or start <= layer < end:
+            files.add(name)
+    missing = sorted(set(range(n_layers)) - present)
+    if missing:
+        raise ValueError("the checkpoint index has no weights for layers %s" % missing)
+    absent = sorted(n for n in files if not os.path.isfile(os.path.join(path, n)))
+    if absent:
+        raise FileNotFoundError("this rank's shard files are not on disk: %s" % absent)
 
 
 def _pipeline_load(model_ref, group):
@@ -181,6 +205,7 @@ def _pipeline_load(model_ref, group):
     free = facts.memory_free_bytes()
     model, config = load_model(Path(path), lazy=True, strict=False)
     model.model.pipeline(group)
+    _check_rank_files(path, len(model.model.layers), model.model.start_idx, model.model.end_idx)
     cache, info = _stream_cache_bytes(), planner.model_info_from_index(path, model_ref)
     if cache and info.get("expert_bytes"):
         held = [i for i, layer in enumerate(model.model.layers) if layer is not None and hasattr(layer.mlp, "switch_mlp")]
@@ -366,6 +391,8 @@ def _quantize_random_like_checkpoint(model, path):
             for name in ("weight", "scales", "biases"):
                 if name in module:
                     module[name] = mx.zeros(module[name].shape, module[name].dtype)
+            if getattr(module, "mode", "affine").startswith("mx"):
+                module["scales"] = mx.full(module["scales"].shape, 127, mx.uint8)  # E8M0 1.0: a 0 byte is 2^-127, slow on CPU
 
 
 def _time_layers(cfg_dir):
