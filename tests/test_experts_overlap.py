@@ -153,3 +153,57 @@ def test_overlap_and_kill_switch_match_resident_bit_exact(tmp_path, monkeypatch,
     got = switch(x, inds)
     assert mx.array_equal(got, want).item()
     assert switch.fc1.cache.reads == 2 and switch.fc2.cache.reads == 2
+
+
+@pytest.mark.parametrize("seq_len", [1, 6])
+def test_fused_switch_mlp_and_prefetched_shared_bit_exact(tmp_path, monkeypatch, seq_len):
+    mx = pytest.importorskip("mlx.core")
+    pytest.importorskip("mlx_lm")
+    import mlx.nn as nn
+    from mlx_lm.models.switch_layers import SwitchMLP
+
+    mx.random.seed(23)
+    switch = SwitchMLP(64, 96, 8, activation=lambda z: mx.square(nn.relu(z)))
+    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
+    shared_w = nn.Linear(64, 64, bias=False)
+    mx.eval(switch.parameters(), shared_w.parameters())
+
+    x = mx.random.normal((1, seq_len, 64)).astype(mx.bfloat16)
+    inds = mx.array([[[(i + k) % 8 for k in range(2)] for i in range(seq_len)]])
+    want_routed = switch(x, inds)
+    want_shared = shared_w(x)
+
+    calls = [0]
+
+    class CountingShared(nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        def __call__(self, z):
+            calls[0] += 1
+            return self.inner(z)
+
+    shard = tmp_path / "model-00003-of-00065.safetensors"
+    tensors = {
+        "layers.1.feed_forward.up_proj": switch.fc1.weight.view(mx.uint8),
+        "layers.1.feed_forward.up_proj_scale": switch.fc1.scales,
+        "layers.1.feed_forward.down_proj": switch.fc2.weight.view(mx.uint8),
+        "layers.1.feed_forward.down_proj_scale": switch.fc2.scales,
+    }
+    mx.save_safetensors(str(shard), tensors)
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    layer.mlp.shared_experts = CountingShared(shared_w)
+    experts.stream_experts([None, layer], str(tmp_path), {k: shard.name for k in tensors}, capacity=2, chunk=2)
+
+    monkeypatch.setenv("OMARCHY_EXPERT_OVERLAP", "1")
+    monkeypatch.setenv("OMARCHY_EXPERT_FUSE", "1")
+    got_routed = layer.mlp.switch_mlp(x, inds)
+    got_shared = layer.mlp.shared_experts(x)
+    assert mx.array_equal(got_routed, want_routed).item()
+    assert mx.array_equal(got_shared, want_shared).item()
+    # shared_experts must be evaluated exactly once (prefetched during switch_mlp, returned from cache)
+    assert calls[0] == 1
+
