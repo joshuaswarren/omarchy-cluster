@@ -4,6 +4,7 @@ difference in status or JSON (age_s values are compared as present, not by value
 Usage: parity_check.py <python-base-url> <go-base-url>   (start both with the same HOME so they read one links.json)"""
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -62,6 +63,11 @@ def main(py, go):
         bad += not same
         label = "%s %s %s" % (method, path, (body or b"")[:50])
         print("%s %s %s" % ("ok  " if same else "DIFF", a[0], label) + ("" if same else "\n  py=%r\n  go=%r" % (str(a)[:300], str(b)[:300])))
+    time.sleep(31)  # past EJECT_AFTER_S: both hubs must have dropped every node
+    a, b = call(py, "GET", "/v1/nodes"), call(go, "GET", "/v1/nodes")
+    n += 1
+    bad += a != b
+    print("%s %s GET /v1/nodes after 31 s silence: py=%r go=%r" % ("ok  " if a == b else "DIFF", a[0], a[1], b[1]))
     print("%d/%d steps identical" % (n - bad, n))
     return 1 if bad else 0
 
