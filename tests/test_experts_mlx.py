@@ -65,6 +65,50 @@ def test_streamed_experts_match_resident_ones(tmp_path, n_tokens):
     assert held.reads == len(set(inds.flatten().tolist()))  # one read per distinct expert of the call
 
 
+def test_the_route_plan_is_built_once_per_call_for_a_switchs_projections(tmp_path, monkeypatch):
+    """fc1 and fc2 read one pick table: the sync, the sort and the copies run once per layer, not per projection."""
+    switch = quantized_switch()
+    x, inds = routed(1)
+    weight_map = ergo_checkpoint(tmp_path, switch)
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=3, chunk=2)
+    assert switch.fc1.plan is switch.fc2.plan
+    plan = switch.fc1.plan
+    builds = []
+    of = type(plan).of
+
+    def counted(self, indices, chunk):
+        if indices is not self.key:
+            builds.append(indices)
+        return of(self, indices, chunk)
+
+    monkeypatch.setattr(type(plan), "of", counted)
+    switch(x, inds)
+    assert len(builds) == 1  # both projections used the same build of the same picks
+    x, other = routed(1, seed=9)
+    switch(x, other)
+    assert len(builds) == 2  # a new picks array rebuilds; the same one within a call does not
+
+
+def test_the_single_token_shortcut_matches_the_general_row_path(tmp_path):
+    """A decode pick of k distinct experts over one token must give the same rows the broadcast path gives."""
+    switch = quantized_switch()
+    x, inds = routed(1)
+    want = switch(x, inds)
+    weight_map = ergo_checkpoint(tmp_path, switch)
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=8, chunk=4)
+    got = switch(x, inds)
+    assert mx.array_equal(got, want).item()
+    # repeated picks still take the general path: the row counts must survive the inverse gather
+    pick = mx.array([[[3, 3]]])
+    assert switch(x, pick).shape == want.shape
+
+
 def test_the_cache_reads_an_expert_once_while_it_stays_held(tmp_path):
     switch = quantized_switch()
     weight_map = ergo_checkpoint(tmp_path, switch)
