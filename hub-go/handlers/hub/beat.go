@@ -32,6 +32,10 @@ func parseBeat(body io.Reader, headerName string) (string, int64, map[string]any
 	if err := dec.Decode(&req); err != nil {
 		return "", 0, nil, err
 	}
+	// json.loads refuses anything after the value except whitespace.
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return "", 0, nil, errors.New("extra data after the heartbeat JSON")
+	}
 	obj, ok := req.(map[string]any)
 	if !ok {
 		return "", 0, nil, errors.New("heartbeat body must be a JSON object")

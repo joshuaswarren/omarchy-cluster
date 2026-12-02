@@ -27,6 +27,7 @@ BEATS = [  # (body bytes, extra headers); from tests/test_hub.py plus the agent'
      b' "gpu_backend": "metal", "memory_total_bytes": 137438953472, "cpus": 20,'
      b' "memory_free_bytes": 1234567890, "load1": 2.25}}', {}),
     (b"", {"X-Node-Name": "empty-body"}),
+    (b'{"name": "trail"} garbage', {}), (b'{"name": "trail"}{"seq": null}', {}), (b'{"name": "ws"} \n\t ', {}),
     (b"x" * 65537, {}),
 ]
 GETS = ["/v1/nodes", "/v1/topology", "/", "/index.html", "/nope"]
