@@ -152,45 +152,74 @@ def _streamed_linear_class():
     import mlx.nn as nn
     import numpy as np
 
+    class RoutePlan:
+        """The pick tables of one routing call, shared by a switch's projections.
+
+        A SwitchGLU feeds the same `indices` array to its three projections: the host sync, the sort and the
+        host-to-device copies are done once per layer instead of three times. The key is the array object:
+        the caller holds it through the call, so a held key cannot alias a new array."""
+
+        __slots__ = ("key", "value")
+
+        def __init__(self):
+            self.key = None
+            self.value = None
+
+        def of(self, indices, chunk):
+            if indices is self.key:
+                return self.value
+            picks = np.array(indices)
+            flat = picks.reshape(-1)
+            order = np.argsort(flat, kind="stable")
+            by_expert = flat[order]
+            uniq, starts = np.unique(by_expert, return_index=True)
+            chunks = []
+            for c in range(0, len(uniq), chunk):
+                experts = uniq[c:c + chunk]
+                lo, hi = starts[c], (starts[c + chunk] if c + chunk < len(uniq) else flat.size)
+                chunks.append((experts, list(starts[c:c + len(experts)]) + [hi], mx.array(order[lo:hi])))
+            inverse = np.empty_like(order)
+            inverse[order] = np.arange(order.size)
+            self.key = indices
+            self.value = (picks, chunks, mx.array(inverse), len(uniq))
+            return self.value
+
     class StreamedSwitchLinear(nn.Module):
         """QuantizedSwitchLinear over experts that live in the checkpoint file (see the module docstring)."""
 
-        def __init__(self, like, cache, chunk):
+        def __init__(self, like, cache, chunk, plan):
             super().__init__()
             self.group_size, self.bits, self.mode = like.group_size, like.bits, like.mode
             self.cache = cache  # a plain object, so not a parameter: nothing here is evaluated at load
             self.chunk = chunk
+            self.plan = plan  # one RoutePlan per switch, shared by its projections
 
         def __call__(self, x, indices, sorted_indices=False):
             # The router's picks decide what to read, so they are evaluated here.
-            # shortcut: one host sync per projection; prefetch the next layer's picks if the sync shows in decode.
-            picks = np.array(indices)
-            flat = picks.reshape(-1)
-            # One row per (token, pick): SwitchMLP passes x as [..., 1, 1, D] against [..., k] picks, or sorted [M, 1, D]
-            rows = mx.broadcast_to(x, picks.shape + tuple(x.shape[-2:])).reshape(flat.size, *x.shape[-2:])
-            order = np.argsort(flat, kind="stable")
-            by_expert = flat[order]
-            uniq, starts = np.unique(by_expert, return_index=True)
+            picks, chunks, inverse, n_uniq = self.plan.of(indices, self.chunk)
+            # With one token row and distinct picks the broadcast copies are the same row: feed x to every
+            # expert instead of building and re-gathering them.
+            single = x.size == x.shape[-1] * x.shape[-2] and picks.size == n_uniq
+            if not single:
+                # One row per (token, pick): SwitchMLP passes x as [..., 1, 1, D] against [..., k] picks,
+                # or sorted [M, 1, D]
+                rows = mx.broadcast_to(x, picks.shape + tuple(x.shape[-2:])).reshape(picks.size, *x.shape[-2:])
             outs = []
-            for c in range(0, len(uniq), self.chunk):
-                experts = uniq[c:c + self.chunk]
-                lo, hi = starts[c], (starts[c + self.chunk] if c + self.chunk < len(uniq) else flat.size)
+            for experts, ends, order_mx in chunks:
                 parts = self.cache.get_many([int(e) for e in experts])
                 # one matmul per expert over its rows (contiguous once sorted): stacking the experts for gather_qmm
                 # would copy every one of them, held or not, on each call
-                sel = rows[mx.array(order[lo:hi])]
-                ends = list(starts[c + 1:c + len(experts)]) + [hi]
-                outs.extend(mx.quantized_matmul(sel[s - lo:t - lo], *p, transpose=True, group_size=self.group_size,
+                sel = rows[order_mx] if not single else x.reshape(1, *x.shape[-2:])
+                outs.extend(mx.quantized_matmul(sel[s - ends[0]:t - ends[0]] if not single else sel,
+                                                *p, transpose=True, group_size=self.group_size,
                                                 bits=self.bits, mode=self.mode)
-                            for p, s, t in zip(parts, starts[c:c + len(experts)], ends))
-                if len(uniq) > self.chunk:
+                            for p, s, t in zip(parts, ends[:len(experts)], ends[1:]))
+                if n_uniq > self.chunk:
                     mx.eval(outs[-len(experts):])  # a prefill: free this chunk's experts before the next is read
-            inverse = np.empty_like(order)
-            inverse[order] = np.arange(order.size)
-            y = mx.concatenate(outs)[mx.array(inverse)]
+            y = mx.concatenate(outs)[inverse]
             return y.reshape(*picks.shape, *y.shape[-2:])
 
-    return StreamedSwitchLinear
+    return StreamedSwitchLinear, RoutePlan
 
 
 def _names(index, i, projections):
@@ -204,7 +233,7 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk):
     ones reading from model_dir, each keeping `capacity` experts and reading at most `chunk` at a time. Layers without
     quantized routed experts are left as they are. Returns how many layers stream. Their resident expert arrays are
     dropped unread, so a lazy load never reads them."""
-    cls = _streamed_linear_class()
+    cls, plan_cls = _streamed_linear_class()
     index = expert_index(weight_map)
     count = 0
     for i, layer in enumerate(layers):
@@ -219,9 +248,10 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk):
         names = _names(index, i, projections)
         if names is None:
             raise KeyError("layer %d: no quantized expert tensors under a known name in the index" % i)
+        plan = plan_cls()  # the projections of this switch route the same picks: build the tables once
         for p, parts in names.items():
             sources = {part: ExpertSource(os.path.join(model_dir, weight_map[name]), name, as_uint32=part == "weight")
                        for part, name in parts.items()}
-            setattr(switch, p, cls(getattr(switch, p), ExpertCache(sources, capacity), chunk))
+            setattr(switch, p, cls(getattr(switch, p), ExpertCache(sources, capacity), chunk, plan))
         count += 1
     return count
