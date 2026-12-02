@@ -129,6 +129,8 @@ def transport_kv(name, src, dst, timeout=600):
             dst_path = os.path.join(dst.path, name)
             try:
                 shutil.copyfile(src_path, dst_path)
+            except shutil.SameFileError:
+                pass  # one --slot-save-path serves both servers: the file is already where restore reads it
             except OSError:
                 if os.path.exists(dst_path):
                     os.remove(dst_path)  # a partial copy is not a slot file
@@ -192,6 +194,11 @@ def _joint_generate_locked(cfg, req, transport):
     prompt = req.get("prompt") or ""
     max_tokens = int(req.get("max_tokens", 64))
     try:
+        if req.get("messages"):  # a chat request: both servers evaluate the templated conversation
+            try:
+                prompt = _post(cfg["decode_url"] + "/apply-template", {"messages": req["messages"]})["prompt"]
+            except (JointError, KeyError, TypeError) as e:
+                raise JointError("template", "the decode llama-server could not apply its chat template: %s" % e)
         # Phase 1 — prefill on the prefill server (one token warms the slot).
         pf = _post(cfg["prefill_url"] + "/completion",
                    {"prompt": prompt, "n_predict": PREFILL_N_PREDICT, "id_slot": slot,

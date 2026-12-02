@@ -147,6 +147,29 @@ def test_sampling_reaches_both_servers(llama_pair):
         assert req.get("seed") == 7 and req.get("temperature") == 0.4
 
 
+def test_chat_messages_reach_both_servers_as_the_templated_prompt(llama_pair):
+    """/v1/chat/completions sends messages and no prompt: both servers must evaluate the
+    chat-templated conversation, not an empty prompt."""
+    prefill, decode = llama_pair
+    res = je.joint_generate(cfg_for(prefill, decode),
+                            {"prompt": None, "messages": [{"role": "user", "content": "hi"}],
+                             "max_tokens": 4})
+    assert "error" not in res
+    for fake in (prefill, decode):
+        req = [r for p, r in fake.requests if p == "/completion"][0]
+        assert req["prompt"] == "<user>hi<assistant>"
+
+
+def test_a_kv_dir_shared_by_both_servers_keeps_the_slot_file(tmp_path):
+    """Both servers on one host with one --slot-save-path: the hop is a no-op, and the
+    saved slot file must still be there for restore."""
+    kv = je.LocalKv(str(tmp_path))
+    (tmp_path / "joint-kv.bin").write_bytes(b"KV" * 10)
+    tr = je.transport_kv("joint-kv.bin", kv, je.LocalKv(str(tmp_path)))
+    assert (tmp_path / "joint-kv.bin").read_bytes() == b"KV" * 10
+    assert tr["bytes"] == 20 and tr["path"] == "loopback"
+
+
 def test_health_checks_both(llama_pair):
     prefill, decode = llama_pair
     assert je.healthy(cfg_for(prefill, decode)) is True

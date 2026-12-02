@@ -101,6 +101,10 @@ def _handler(fake):
                                              "timings": {"restore_ms": 40.0}})
                 if action == "erase":
                     return self._reply(200, {"id_slot": 0, "n_erased": 10})
+            if parsed.path == "/apply-template":
+                fake.events.append("template")
+                return self._reply(200, {"prompt": "".join(
+                    "<%s>%s" % (m["role"], m["content"]) for m in req["messages"]) + "<assistant>"})
             if parsed.path == "/tokenize":
                 fake.events.append("tokenize")
                 return self._reply(200, {"tokens": [11, 22, 33]})
