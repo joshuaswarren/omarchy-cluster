@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import http.client
 import json
+import os
 import ssl
 import urllib.error
 import urllib.request
@@ -91,9 +92,23 @@ def post(ip, port, path, payload, timeout=60):
         return json.loads(r.read())
 
 
-def chat(url, messages, model="omarchy-cluster", max_tokens=256, token=None, timeout=600):
+def _default_stream_timeout():
+    raw = os.environ.get("OMARCHY_STREAM_TIMEOUT_S")
+    if raw:
+        try:
+            v = float(raw)
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    return 1800.0
+
+
+def chat(url, messages, model="omarchy-cluster", max_tokens=256, token=None, timeout=None):
     """One non-streaming chat completion on a cluster gateway. Returns the parsed body,
     or raises RuntimeError with the gateway's message."""
+    if timeout is None:
+        timeout = _default_stream_timeout()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -113,13 +128,15 @@ def chat(url, messages, model="omarchy-cluster", max_tokens=256, token=None, tim
         raise RuntimeError("cannot reach the gateway at %s: %s" % (url, e)) from e
 
 
-def chat_stream(url, messages, model="omarchy-cluster", max_tokens=256, token=None, timeout=600,
+def chat_stream(url, messages, model="omarchy-cluster", max_tokens=256, token=None, timeout=None,
                 on_finish=None):
     """Yield reply text pieces as they arrive over the gateway's SSE stream (issue 95).
 
     A gateway (or engine) that answers without streaming yields the whole text once, so
     callers stay correct either way. on_finish, when given, is called with the final
     event's dict (usage and timings live there). RuntimeError carries gateway errors."""
+    if timeout is None:
+        timeout = _default_stream_timeout()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token

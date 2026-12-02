@@ -184,8 +184,16 @@ def _stream_short_layers(inner, model_ref):
                            % (len(held), planner.stream_layers(free, info)))
     moe = sum(1 for layer in held if hasattr(getattr(layer, "mlp", None), "switch_mlp")) or 1
     per_layer = planner.resident_experts(free, len(held), info) // moe
+    cap_env = os.environ.get("OMARCHY_STREAM_MAX_PER_LAYER")
+    if cap_env is not None and cap_env.strip().isdigit():
+        per_layer = min(per_layer, int(cap_env.strip()))
     n = experts.stream_experts(inner.layers, info["path"], info["weight_map"], per_layer, info["top_k"])
     if n:
+        # Cap MLX's allocator cache when streaming experts so transient buffers do not push the rank into swap.
+        import mlx.core as mx
+        raw_mb = os.environ.get("OMARCHY_STREAM_CACHE_LIMIT_MB", "1024").strip()
+        if raw_mb.isdigit() and int(raw_mb) > 0 and hasattr(mx, "set_cache_limit"):
+            mx.set_cache_limit(int(raw_mb) * 1024 * 1024)
         print("rank streams the routed experts of %d layers, %d resident per layer" % (n, per_layer), flush=True)
     return n
 
