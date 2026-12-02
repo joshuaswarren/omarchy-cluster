@@ -1,0 +1,155 @@
+"""Tests for per-expert async_eval overlap, fc1->fc2 prefetch chaining, and HTTP Range expert streaming."""
+import http.server
+import json
+import os
+import re
+import socketserver
+import struct
+import threading
+
+import pytest
+
+from omarchy_cluster import experts
+
+
+class _RangeServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+def _start_range_server(root_dir):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            full = os.path.join(root_dir, self.path.lstrip("/"))
+            if not os.path.isfile(full):
+                self.send_error(404)
+                return
+            sz = os.path.getsize(full)
+            start, end = 0, sz - 1
+            status = 200
+            rng = self.headers.get("Range")
+            if rng:
+                m = re.match(r"bytes=(\d+)-(\d*)", rng)
+                if m:
+                    start = int(m.group(1))
+                    end = min(int(m.group(2)) if m.group(2) else sz - 1, sz - 1)
+                    status = 206
+            with open(full, "rb") as f:
+                f.seek(start)
+                data = f.read(end - start + 1)
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = _RangeServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def _write_safetensors(path, tensors):
+    header = {}
+    chunks = []
+    offset = 0
+    for name, (dtype, shape, payload) in tensors.items():
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + len(payload)]}
+        chunks.append(payload)
+        offset += len(payload)
+    raw_header = json.dumps(header).encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(raw_header)))
+        f.write(raw_header)
+        for c in chunks:
+            f.write(c)
+
+
+def test_http_range_expert_source_matches_local_pread(tmp_path, monkeypatch):
+    # Pure-Python safetensors shard so this runs on every CI runner (with or without mlx).
+    payload = bytes(range(256)) * 4  # 8 experts * 128 bytes each
+    shard = tmp_path / "model-00003-of-00065.safetensors"
+    _write_safetensors(str(shard), {"layers.1.feed_forward.up_proj": ("U8", [8, 4, 32], payload)})
+
+    src = experts.ExpertSource(str(shard), "layers.1.feed_forward.up_proj", as_uint32=True)
+    monkeypatch.delenv("OMARCHY_EXPERT_HTTP_URL", raising=False)
+    want0 = src.read_bytes(0)
+    want5 = src.read_bytes(5)
+    assert len(want0) == 128 and want0 != want5
+
+    srv = _start_range_server(str(tmp_path))
+    try:
+        monkeypatch.setenv("OMARCHY_EXPERT_HTTP_URL", f"http://127.0.0.1:{srv.server_port}")
+        assert src.read_bytes(0) == want0
+        assert src.read_bytes(5) == want5
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_touch_prevents_intra_chunk_eviction():
+    class _FakeSource:
+        def __init__(self):
+            self.calls = []
+
+        def _open(self):
+            return ("U8", [8, 4], 0, 4)
+
+        def read_bytes(self, e):
+            self.calls.append(e)
+            return bytes([e] * 4)
+
+        def to_array(self, raw):
+            return raw
+
+    src = _FakeSource()
+    cache = experts.ExpertCache({"weight": src}, capacity=3)
+    # Seed LRU order: oldest=2, then 0, newest=1
+    for e in (2, 0, 1):
+        cache.take(e)
+    assert cache.reads == 3
+    # Next chunk wants [3, 4, 2]: 2 is oldest in held, so without touch() taking 3 would evict 2.
+    chunk = [3, 4, 2]
+    cache.touch(chunk)
+    cache.submit(chunk)
+    got = [cache.take(e) for e in chunk]
+    assert got == [(bytes([3] * 4),), (bytes([4] * 4),), (bytes([2] * 4),)]
+    assert cache.reads == 5  # only 3 and 4 missed; 2 stayed a hit
+
+
+@pytest.mark.parametrize("overlap", ["1", "0"])
+def test_overlap_and_kill_switch_match_resident_bit_exact(tmp_path, monkeypatch, overlap):
+    mx = pytest.importorskip("mlx.core")
+    pytest.importorskip("mlx_lm")
+    import mlx.nn as nn
+    from mlx_lm.models.switch_layers import SwitchMLP
+
+    mx.random.seed(11)
+    switch = SwitchMLP(64, 96, 8, activation=lambda z: mx.square(nn.relu(z)))
+    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
+    mx.eval(switch.parameters())
+    x = mx.random.normal((1, 1, 64)).astype(mx.bfloat16)
+    inds = mx.array([[[6, 2]]])
+    want = switch(x, inds)
+
+    shard = tmp_path / "model-00003-of-00065.safetensors"
+    tensors = {
+        "layers.1.feed_forward.up_proj": switch.fc1.weight.view(mx.uint8),
+        "layers.1.feed_forward.up_proj_scale": switch.fc1.scales,
+        "layers.1.feed_forward.down_proj": switch.fc2.weight.view(mx.uint8),
+        "layers.1.feed_forward.down_proj_scale": switch.fc2.scales,
+    }
+    mx.save_safetensors(str(shard), tensors)
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    experts.stream_experts([None, layer], str(tmp_path), {k: shard.name for k in tensors}, capacity=2, chunk=2)
+    assert switch.fc1._next_cache is switch.fc2.cache
+    assert switch.fc2._next_cache is None
+
+    monkeypatch.setenv("OMARCHY_EXPERT_OVERLAP", overlap)
+    got = switch(x, inds)
+    assert mx.array_equal(got, want).item()
+    assert switch.fc1.cache.reads == 2 and switch.fc2.cache.reads == 2
