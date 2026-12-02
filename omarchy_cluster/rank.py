@@ -574,6 +574,7 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
     from mlx_lm import stream_generate
     kw = {"max_tokens": max_tokens, "sampler": _sampler(sampling, getattr(model, "omarchy_share", None),
                                           getattr(model, "omarchy_follow", False))}
+    timed_steps = marks is not None  # without marks, only the recv_like host eval below runs
     if marks is None:
         marks = []
     dist = mx.distributed
@@ -582,7 +583,7 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
 
     def timed(name, op):
         def call(x, *a, **k):
-            sampled = state["tokens"] > 0 and state["n"] % every == 0
+            sampled = timed_steps and state["tokens"] > 0 and state["n"] % every == 0
             if not sampled:
                 y = op(x, *a, **k)
                 if name == "recv_like":
