@@ -691,12 +691,20 @@ class Engine:
         try:
             import mlx.core as mx
             # world 1: plain full-model load. mlx ring cannot self-connect and
-            # sharded_load insists on a group; a replica needs neither.
+            # sharded_load insists on a group; a replica needs neither. Lazy, so a
+            # MoE this node cannot hold streams its routed experts as a split rank does.
+            # self.model is set last: wait_ready reads a None model as a failed boot.
             if self.world == 1:
                 from mlx_lm.utils import load
                 from .adapters import register_adapters
                 register_adapters()
-                self.model, self.tok = load(self.model_ref)
+                model, tok = load(self.model_ref, lazy=True)
+                inner = getattr(model, "model", None)
+                if isinstance(getattr(inner, "pipeline_rank", None), int) and any(
+                        hasattr(getattr(layer, "mlp", None), "switch_mlp") for layer in model.layers):
+                    _stream_short_layers(inner, self.model_ref)
+                mx.eval(model.parameters())
+                self.model, self.tok = model, tok
                 print("rank 0 replica load done: %s" % self.model_ref, flush=True)
             else:
                 group = _init_ring(mx)
@@ -768,7 +776,9 @@ class Engine:
         if isinstance(messages, str):
             prompt = self.tok.encode(messages, add_special_tokens=False)
         else:
-            prompt = self.tok.apply_chat_template(messages, add_generation_prompt=True)
+            from .adapters import chat_template_kwargs
+            prompt = self.tok.apply_chat_template(messages, add_generation_prompt=True,
+                                                  **chat_template_kwargs(self.model))
         marks = [] if timing or self._watch else None
         with self._cond:
             self._id += 1
@@ -935,6 +945,12 @@ class EngineHandler(BaseHTTPRequestHandler):
             if not all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < vocab for t in tokens):
                 return self._json(400, {"error": "token ids must be integers in [0, %d)" % vocab})
             return self._json(200, self.engine.score(tokens))
+        sampling = req.get("sampling") or None
+        if req.get("greedy") is False and "temperature" not in (sampling or {}):  # temperature left to the model
+            from .adapters import default_sampling
+            self.engine.wait_ready()
+            card = default_sampling(self.engine.model)
+            sampling = {**card, **(sampling or {})} if card else None
         if req.get("stream"):
             # SSE: chunk events then the final event (issue 95). The client keeps reading
             # until the socket closes; each write flushes so tokens arrive as they decode.
@@ -943,14 +959,13 @@ class EngineHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             gen = self.engine.generate(messages, max_tokens=int(req.get("max_tokens", 64)),
-                                       timing=bool(req.get("timing")),
-                                       sampling=req.get("sampling") or None, stream=True)
+                                       timing=bool(req.get("timing")), sampling=sampling, stream=True)
             for item in gen:
                 self.wfile.write(("data: %s\n\n" % json.dumps(item)).encode())
                 self.wfile.flush()
             return
         res = self.engine.generate(messages, max_tokens=int(req.get("max_tokens", 64)),
-                                   timing=bool(req.get("timing")), sampling=req.get("sampling") or None)
+                                   timing=bool(req.get("timing")), sampling=sampling)
         return self._json(200, res)
 
 

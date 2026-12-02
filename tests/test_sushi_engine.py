@@ -105,3 +105,8 @@ def test_generate_returns_error_object_when_sushi_is_unreachable():
 def test_sushi_refuses_sampling_instead_of_serving_greedy_silently():
     res = se.generate("http://127.0.0.1:9", {"prompt": "hi", "sampling": {"temperature": 0.7}})
     assert "greedy by format" in res["error"]
+
+
+def test_sushi_serves_a_seed_without_temperature_greedy():
+    res = se.generate("http://127.0.0.1:9", {"prompt": "hi", "sampling": {"seed": 3}})
+    assert "greedy by format" not in res["error"]  # it went on to the (absent) server

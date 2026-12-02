@@ -233,6 +233,15 @@ def test_temperature_zero_stays_greedy_without_sampling(monkeypatch, http_server
     assert seen[0]["greedy"] is True and "sampling" not in seen[0]
 
 
+def test_no_temperature_leaves_sampling_to_the_model(monkeypatch, http_server):
+    seen = []
+    engine = http_server(recording_engine(seen))
+    gateway = http_server(Gateway)
+    monkeypatch.setattr(Gateway, "engine", base_url(engine))
+    post(gateway, "/v1/completions", {"top_p": 0.5, "seed": 3}).close()
+    assert seen[0]["greedy"] is False and seen[0]["sampling"] == {"top_p": 0.5, "seed": 3}
+
+
 @pytest.mark.parametrize("body", [{"temperature": -1}, {"temperature": "hot"}, {"temperature": 0.5, "top_p": 0},
                                   {"temperature": 0.5, "top_p": 1.5}, {"temperature": 0.5, "seed": "x"},
                                   {"temperature": 0.5, "seed": -1}, {"temperature": 0.5, "seed": 2 ** 32}])

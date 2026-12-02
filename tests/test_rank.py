@@ -335,11 +335,11 @@ def test_stream_without_marks_forces_only_the_recv_in_decode_steps(monkeypatch):
 @pytest.mark.parametrize("method", ["generate", "score"])
 @pytest.mark.parametrize("first_fails", [False, True])
 def test_completed_request_does_not_wait_for_later_inference(monkeypatch, method, first_fails):
-    mx = SimpleNamespace()
+    mx = SimpleNamespace(eval=lambda *a: None)
     monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
     monkeypatch.setitem(sys.modules, "mlx.core", mx)
-    monkeypatch.setitem(sys.modules, "mlx_lm.utils",
-                        SimpleNamespace(load=lambda ref: (object(), object())))
+    model = SimpleNamespace(model=None, parameters=dict)
+    monkeypatch.setitem(sys.modules, "mlx_lm.utils", SimpleNamespace(load=lambda ref, lazy: (model, object())))
     first_started, finish_first = threading.Event(), threading.Event()
     second_started, finish_second = threading.Event(), threading.Event()
 

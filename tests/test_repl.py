@@ -214,11 +214,11 @@ def test_a_stream_cut_before_done_is_an_error_not_a_reply():
     assert pieces == ["Hel"]
 
 
-def test_the_repl_sends_greedy_sampling_temperature_0(gateway):
+def test_the_repl_leaves_the_temperature_to_the_model(gateway):
     url, seen, replies = gateway
     replies.append(answer("x"))
     run(url, ["hi"])
-    assert seen[0]["body"]["temperature"] == 0
+    assert "temperature" not in seen[0]["body"]
 
 
 def test_a_system_prompt_leads_every_request(gateway):

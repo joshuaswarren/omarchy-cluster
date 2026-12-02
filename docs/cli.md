@@ -246,8 +246,9 @@ A terminal chat with a running `serve`. It sends the whole conversation to
 with the cluster token if this machine has one, prints each reply, and then the
 gateway's `tokens_per_s` when the engine reports it. Replies stream into the
 terminal as SSE delta chunks; a gateway (or engine) that answers without
-streaming prints the whole reply at once. `chat` stays greedy: it sends
-`temperature` 0, though the gateway itself accepts `temperature`, `top_p` and
+streaming prints the whole reply at once. `chat` names no `temperature`, so the
+engine decides: greedy, or the model card's sampling when the model's adapter
+names one (Amazon Ergo). The gateway itself accepts `temperature`, `top_p` and
 `seed` (the gateway API below). `/reset` clears the history; `/exit`, `/quit`
 or end of input leave. A request that fails — including a 200 reply with an
 unexpected body — prints the error and leaves the conversation as it was.
@@ -272,7 +273,7 @@ install a desktop entry in the user's XDG applications directory.
   a failed download answers 502 and the next pull resumes it.
 - `POST /v1/chat/completions` serves OpenAI chat completions; the MLX engine applies the
   model's chat template to `messages`. Add `"timing": true` for per-step ring wait
-  and compute times. Sampling: The gateway accepts `temperature` (0-2), `top_p` (0-1] and an integer `seed`; 0 or absent is greedy. The llama.cpp engine and the MLX ranks sample; Sushi answers a sampled request with an error. With a seed, the MLX ranks give the same text for the same placement; a different placement (whole or split) can give different text, because chips differ in the last bits (receipt: `receipts/2026-11-14-seeded-split/`). On the MLX ranks, rank 0 is the only rank that samples (from one seeded key, then it all_gathers its token), so a split run needs no sampling-state agreement. On the MLX ranks with `0 < top_p < 1`, the nucleus is taken within the 4096 likeliest tokens and renormalised there (the nucleus is almost always far smaller; the exact full-vocabulary sort was measured at 13x greedy in #97); probabilities outside that set are dropped, so this is not full-vocabulary nucleus sampling even when the whole nucleus would fit inside 4096. An omitted `top_p` or `top_p = 1` bypasses the cap entirely.
+  and compute times. Sampling: The gateway accepts `temperature` (0-2), `top_p` (0-1] and an integer `seed`; 0 is greedy; absent is greedy too, except on a model whose omarchy-mlx adapter names its model card's sampling (Amazon Ergo: temperature 1.0, top_p 0.99), which the MLX ranks then use with the request's top_p and seed. The llama.cpp engine and the MLX ranks sample; Sushi answers a sampled request with an error. With a seed, the MLX ranks give the same text for the same placement; a different placement (whole or split) can give different text, because chips differ in the last bits (receipt: `receipts/2026-11-14-seeded-split/`). On the MLX ranks, rank 0 is the only rank that samples (from one seeded key, then it all_gathers its token), so a split run needs no sampling-state agreement. On the MLX ranks with `0 < top_p < 1`, the nucleus is taken within the 4096 likeliest tokens and renormalised there (the nucleus is almost always far smaller; the exact full-vocabulary sort was measured at 13x greedy in #97); probabilities outside that set are dropped, so this is not full-vocabulary nucleus sampling even when the whole nucleus would fit inside 4096. An omitted `top_p` or `top_p = 1` bypasses the cap entirely.
 - `POST /v1/completions` with `"raw": true` and a `prompt` string skips the template:
   the engine tokenizes exactly that text, without adding special tokens, and both
   ranks get the same ids. The engine adds no beginning-of-text token, so a raw prompt
