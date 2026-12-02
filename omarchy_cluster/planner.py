@@ -438,7 +438,7 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
                 "stages": stages, "boundaries": boundaries}
         break
     if plan is None and _disk and info.get("stream"):
-        plan = plan_stream(nodes, links, info, ctx_tokens, no_decode)
+        plan = plan_stream(nodes, links, info, ctx_tokens, no_decode, max_stages)
         if plan["mode"] != "none":
             return plan
     if plan is None and _disk and plan_placement(nodes, links, info, ctx_tokens, no_decode, max_stages, _disk=False)["mode"] != "none":
@@ -483,15 +483,22 @@ def layer_shards(weight_map, first, last, n_layers):
     return sorted(files)
 
 
-def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=()):
-    """A pipeline over every unified-memory node for a MoE model that does not fit their memory: each stage keeps
+def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(), max_stages=None):
+    """A pipeline over the unified-memory nodes for a MoE model that does not fit their memory: each stage keeps
     its layers' dense part and as many routed experts as fit, and reads the rest from disk. Ranks run in descending
     memory, rank 0 (the decode tail, the last layers) first, so the plan is the `serve --nodes --split` order.
 
     Each stage streams from its own copy of its checkpoint files, so its layers are also capped by its model volume
-    (`disk_layers`)."""
-    names = sorted((n for n, f in nodes.items() if f.get("unified_memory", True)),
+    (`disk_layers`). A node that cannot hold one streamed layer is left out; `max_stages` keeps that many of the
+    largest nodes and no plan when fewer can serve."""
+    def usable(n):
+        return min(stream_layers(nodes[n]["memory_free_bytes"], info, ctx_tokens), disk_layers(nodes[n], info)) >= 1
+    names = sorted((n for n, f in nodes.items() if f.get("unified_memory", True) and usable(n)),
                    key=lambda n: (n in no_decode, -nodes[n]["memory_total_bytes"], n))
+    if max_stages:
+        if len(names) < max_stages:
+            return {"mode": "none", "reason": "no feasible plan: fewer than %d nodes can hold a streamed layer" % max_stages}
+        names = names[:max_stages]
     if not names or names[0] in no_decode:
         return {"mode": "none", "reason": "no decode-eligible nodes"}
     # With MLX_OMARCHY_PIPELINE_PRUNE=1 rank 0 alone holds the head and the last rank alone the embedding: the
@@ -510,6 +517,9 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=())
     memory = [stream_layers(f, info, ctx_tokens) for f in free]
     disk = [disk_layers(nodes[n], info) for n in names]
     caps = [min(m, d) for m, d in zip(memory, disk)]
+    short = [n for n, c in zip(names, caps) if c < 1]  # the head or the embedding left it no room for a layer
+    if short and not max_stages and len(names) - len(short) >= 2:
+        return plan_stream({n: f for n, f in nodes.items() if n not in short}, links, info, ctx_tokens, no_decode)
     read_bps = [nodes[n].get("model_volume_read_bps") or DEFAULT_READ_BPS for n in names]
     # no ms/layer is measured yet: the split minimises the expert reads
     split = choose_stream_split([0.0] * len(names), free, caps, read_bps, info, ctx_tokens)
