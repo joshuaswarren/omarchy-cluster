@@ -308,6 +308,30 @@ def test_stream_completes_every_recv_on_the_host_before_gpu_work(monkeypatch):
     assert dist.recv_like("x") == ("recv", "x")  # original ops restored
 
 
+def test_stream_without_marks_forces_only_the_recv_in_decode_steps(monkeypatch):
+    """Without a marks list (rank 1 on a request without timing) a decode forward evaluates
+    its recv_like on the host and nothing else: forcing send and all_gather every step
+    serialises the forward, which only a timing or watch sample is meant to pay for."""
+    evald = []
+    dist = SimpleNamespace(recv_like=lambda x, *a, **k: ("recv", x),
+                           send=lambda x, *a, **k: ("send", x),
+                           all_gather=lambda x, *a, **k: ("gather", x))
+    mx = SimpleNamespace(distributed=dist, eval=lambda *a: evald.extend(a))
+
+    def stream_generate(model, tokenizer, prompt, **kw):
+        for step in range(3):  # prefill, then two decode forwards
+            h = mx.distributed.recv_like("h%d" % step, 1)
+            mx.distributed.send("o%d" % step, 0)
+            mx.distributed.all_gather(h)
+            yield SimpleNamespace(text=str(step))
+
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+    monkeypatch.setitem(sys.modules, "mlx_lm", SimpleNamespace(stream_generate=stream_generate))
+    assert [r.text for r in rank._stream(None, None, [1], 4)] == ["0", "1", "2"]
+    assert evald == [("recv", "h0"), ("recv", "h1"), ("recv", "h2")]
+
+
 @pytest.mark.parametrize("method", ["generate", "score"])
 @pytest.mark.parametrize("first_fails", [False, True])
 def test_completed_request_does_not_wait_for_later_inference(monkeypatch, method, first_fails):

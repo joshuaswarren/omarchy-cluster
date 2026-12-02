@@ -1,0 +1,233 @@
+"""omarchy-cluster bench: prefill and decode speed of a streamed mixture-of-experts split, stage by stage.
+
+Each node of the split runs its own stage (`stage`): the rank's layers loaded as serve loads them (rank.py's split and
+expert streaming), a prompt of random hidden states through them, then one-token decode steps. It reports the stage's
+prefill and per-token decode time and the part of each spent waiting on routed-expert reads (experts.ExpertCache).
+`dry` builds a stage of random MXFP4 weights in a directory and runs the same loop, so the read path can be timed on any
+machine. `combine` turns the stages' reports into the pipeline's: one request crosses every stage in turn, so a token
+costs the sum of the stage times plus one hop per boundary (`--hop-ms`, from probe's links).
+
+The inputs are random hidden states, so the routing is not a real prompt's routing: the cache hit rate, and with it the
+read time, is a stress figure, not the rate real text gets.
+"""
+import os
+import statistics
+import time
+
+STAGE_KEYS = ("prompt", "decode")
+# Exchanges a served token makes per stage boundary: the activation to the next stage, the forward's all_gather of the
+# hidden state (the Ergo class), and rank 0 sharing the sampled token (rank._share_token).
+EXCHANGES_PER_BOUNDARY = 3
+
+
+def combine(stages, hop_ms=0.0):
+    """The pipeline's numbers from one report per rank of one split (any order; rank 0 runs the last layers).
+    hop_ms is one exchange's latency between two nodes; a prompt's activations cost more than that to move, so the
+    prefill hop is a lower bound."""
+    splits = {tuple(s.get("split") or ()) for s in stages}
+    if len(splits) != 1 or not next(iter(splits)):
+        raise ValueError("stage reports must come from one model split (bench --model --split), got %s" % splits)
+    split = next(iter(splits))
+    if sorted(s["rank"] for s in stages) != list(range(len(split))):
+        raise ValueError("need one report for each rank 0..%d of split %s, got ranks %s"
+                         % (len(split) - 1, list(split), sorted(s["rank"] for s in stages)))
+    for k in STAGE_KEYS:
+        if len({s[k] for s in stages}) != 1:
+            raise ValueError("stages ran different %s lengths: %s" % (k, [s[k] for s in stages]))
+    hops = (len(stages) - 1) * EXCHANGES_PER_BOUNDARY * hop_ms / 1000.0
+    prefill = sum(s["prefill_s"] for s in stages) + hops
+    decode = sum(s["decode_s_per_token"] for s in stages) + hops
+    slowest = max(stages, key=lambda s: s["decode_s_per_token"])
+    return {"stages": len(stages), "split": list(split), "layers": sum(s["layers"] for s in stages),
+            "prompt": stages[0]["prompt"], "hop_ms": hop_ms, "prefill_s": prefill,
+            "prefill_tok_s": stages[0]["prompt"] / prefill, "decode_s_per_token": decode, "decode_tok_s": 1.0 / decode,
+            "slowest_stage": slowest["rank"],
+            "decode_read_share": sum(s["decode_read_s_per_token"] for s in stages) / decode}
+
+
+def _expert_caches(layers):
+    from .experts import ExpertCache
+    out = []
+    for layer in layers:
+        switch = getattr(getattr(layer, "mlp", None), "switch_mlp", None)
+        for p in ("fc1", "fc2", "gate_proj", "up_proj", "down_proj"):
+            cache = getattr(getattr(switch, p, None), "cache", None)
+            if isinstance(cache, ExpertCache):
+                out.append(cache)
+    return out
+
+
+def _read_totals(caches):
+    return (sum(c.read_s for c in caches), sum(c.reads for c in caches), sum(c.read_bytes for c in caches))
+
+
+def run(layers, caches, hidden, prompt, decode, seed=0, mask="causal"):
+    """Time `prompt` hidden states through the layers in one forward, then `decode` single-token steps; `caches` are the
+    KV caches. Decode reports the median step and the median step's read time. The prefill includes first-call kernel
+    compiles."""
+    import mlx.core as mx
+    if decode < 1 or prompt < 1:
+        raise ValueError("prompt and decode need at least one token")
+    streamed = _expert_caches(layers)
+    key = mx.random.key(seed)
+    dtype = mx.float32
+
+    def forward(x, m):
+        for layer, c in zip(layers, caches):
+            x = layer(x, m, c)
+        mx.eval(x)
+        return x
+
+    x = mx.random.normal((1, prompt, hidden), key=key).astype(dtype)
+    mx.eval(x)
+    r0 = _read_totals(streamed)
+    t = time.perf_counter()
+    out = forward(x, mask if prompt > 1 else None)
+    prefill_s = time.perf_counter() - t
+    r1 = _read_totals(streamed)
+    steps, step_reads, checksum = [], [], float(mx.sum(out.astype(mx.float32)).item())
+    for i in range(decode):
+        x = mx.random.normal((1, 1, hidden), key=mx.random.key(seed + 1 + i)).astype(dtype)
+        mx.eval(x)
+        before = _read_totals(streamed)[0]
+        t = time.perf_counter()
+        out = forward(x, None)
+        steps.append(time.perf_counter() - t)
+        step_reads.append(_read_totals(streamed)[0] - before)
+        checksum += float(mx.sum(out.astype(mx.float32)).item())
+    r2 = _read_totals(streamed)
+    step = statistics.median(steps)
+    return {"layers": len(layers), "prompt": prompt, "decode": decode, "prefill_s": prefill_s,
+            "prefill_tok_s": prompt / prefill_s, "decode_s_per_token": step, "decode_tok_s": 1.0 / step,
+            "prefill_read_s": r1[0] - r0[0], "decode_read_s_per_token": statistics.median(step_reads),
+            "reads": r2[1] - r0[1], "read_bytes": r2[2] - r0[2], "checksum": checksum}
+
+
+def drop_page_cache(paths):
+    """Evict the files' pages, so the next reads come from the disk (posix_fadvise; needs no root). Each file is synced
+    first: Linux keeps dirty pages, so a file copied in just before the run would stay cached."""
+    if not hasattr(os, "posix_fadvise"):
+        raise OSError("--cold needs posix_fadvise, which this platform (%s) lacks" % os.uname().sysname)
+    for p in paths:
+        fd = os.open(p, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+
+
+def dry_stage(path, layers, experts, top_k, hidden, inter, capacity, seed=0):
+    """A stage of `layers` random MoE layers (a quantized dense projection, a router and MXFP4 ReLU^2 experts, as Ergo's
+    are stored) whose experts are written to `path` and streamed from there. Returns the layers and their files."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx_lm.models.switch_layers import SwitchMLP
+    from . import experts as ex
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = nn.RMSNorm(hidden)
+            self.dense = nn.Linear(hidden, hidden, bias=False)
+            self.mlp = nn.Module()
+            self.mlp.gate = nn.Linear(hidden, experts, bias=False)
+            self.mlp.switch_mlp = SwitchMLP(hidden, inter, experts, activation=lambda v: mx.square(nn.relu(v)))
+
+        def __call__(self, x, mask=None, cache=None):
+            x = x + self.dense(self.norm(x))
+            h = self.norm(x)
+            inds = mx.stop_gradient(mx.argpartition(-self.mlp.gate(h), kth=top_k - 1, axis=-1)[..., :top_k])
+            return x + self.mlp.switch_mlp(h, inds).sum(axis=-2) / top_k
+
+    os.makedirs(path, exist_ok=True)
+    mx.random.seed(seed)
+    stage = [Layer() for _ in range(layers)]
+    weight_map, files = {}, []
+    for i, layer in enumerate(stage):
+        nn.quantize(layer.mlp.switch_mlp, group_size=32, bits=4, mode="mxfp4")
+        nn.quantize(layer.dense, group_size=64, bits=4)
+        mx.eval(layer.parameters())
+        tensors = {}
+        for fc, stem in (("fc1", "up_proj"), ("fc2", "down_proj")):
+            q = getattr(layer.mlp.switch_mlp, fc)
+            tensors["layers.%d.feed_forward.%s" % (i, stem)] = q.weight.view(mx.uint8)
+            tensors["layers.%d.feed_forward.%s_scale" % (i, stem)] = q.scales
+        name = "model-%05d.safetensors" % (i + 1)
+        mx.save_safetensors(os.path.join(path, name), tensors)
+        files.append(os.path.join(path, name))
+        weight_map.update({k: name for k in tensors})
+    ex.stream_experts(stage, path, weight_map, capacity, top_k)
+    expert_bytes = (inter * hidden // 2) + (inter * hidden // 32)  # MXFP4 codes and one E8M0 scale per 32
+    return stage, files, expert_bytes
+
+
+def dry(path, layers=4, experts=256, top_k=8, hidden=1024, inter=1024, capacity=16, prompt=64, decode=8, seed=0,
+        cold=False):
+    """One dry stage built in `path` and timed. cold drops its files from the page cache before the run."""
+    stage, files, expert_bytes = dry_stage(path, layers, experts, top_k, hidden, inter, capacity, seed)
+    if cold:
+        drop_page_cache(files)
+    out = run(stage, [None] * len(stage), hidden, prompt, decode, seed)
+    return dict(out, mode="dry", rank=0, experts=experts, top_k=top_k, hidden=hidden, inter=inter,
+                capacity=capacity, expert_bytes=expert_bytes)
+
+
+class _Group:
+    def __init__(self, rank, size):
+        self._rank, self._size = rank, size
+
+    def rank(self):
+        return self._rank
+
+    def size(self):
+        return self._size
+
+
+# mlx-lm's stream_generate prefills in chunks of this many tokens; one forward times one chunk as serve runs it.
+PREFILL_CHUNK = 2048
+
+
+def stage(model_dir, split, rank_index, prompt=64, decode=8, seed=0, free_gb=None, cold=False):
+    """This node's stage of `split` (layers per rank in rank order; rank 0 runs the last layers), loaded as a serve
+    rank loads it, and timed. free_gb sets the memory budget the rank sizes its expert cache from (default: the node's
+    free memory)."""
+    import json
+    if not 0 <= rank_index < len(split):
+        raise ValueError("rank %d is not a rank of split %s" % (rank_index, list(split)))
+    if cold and not hasattr(os, "posix_fadvise"):
+        raise OSError("--cold needs posix_fadvise, which this platform (%s) lacks" % os.uname().sysname)
+    with open(os.path.join(model_dir, "config.json")) as f:
+        cfg = json.load(f)
+    window = cfg.get("local_attention_window") or cfg.get("text_config", {}).get("local_attention_window")
+    cap = min(PREFILL_CHUNK, window or PREFILL_CHUNK)
+    if prompt > cap:  # every layer gets a plain causal mask: past the window, sliding layers would attend too far
+        raise ValueError("--prompt %d is over %d (the sliding window or one prefill chunk)" % (prompt, cap))
+    import mlx.core as mx
+    from pathlib import Path
+    from mlx_lm.models.pipeline import PipelineMixin
+    from mlx_lm.utils import load_model
+    from . import facts, rank as rank_mod
+    from .adapters import register_adapters
+    os.environ.setdefault("MLX_OMARCHY_PIPELINE_PRUNE", "1")
+    if free_gb is not None:
+        facts.memory_free_bytes = lambda: int(free_gb * 2 ** 30)
+    register_adapters()
+
+    def pipeline(self, g):
+        rank_mod._pipeline_split(self, g, split)
+        rank_mod._stream_short_layers(self, model_dir)
+    PipelineMixin.pipeline = pipeline
+    t = time.perf_counter()
+    model, _ = load_model(Path(model_dir), lazy=True, strict=False)
+    model.model.pipeline(_Group(rank_index, len(split)))
+    mx.eval(model.parameters())
+    load_s = time.perf_counter() - t
+    layers = [layer for layer in model.model.layers if layer is not None]
+    caches = model.make_cache()  # the model's layers property holds only this rank's layers
+    if len(caches) != len(layers):
+        raise RuntimeError("make_cache gave %d caches for %d held layers" % (len(caches), len(layers)))
+    if cold:
+        drop_page_cache(sorted({c.sources[k].path for c in _expert_caches(layers) for k in c.sources}))
+    out = run(layers, caches, model.args.hidden_size, prompt, decode, seed)
+    return dict(out, mode="model", rank=rank_index, split=list(split), load_s=load_s)

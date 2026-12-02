@@ -238,6 +238,8 @@ class Gateway(BaseHTTPRequestHandler):
                        "max_tokens": int(req.get("max_tokens", 64)),
                        "timing": bool(req.get("timing")), "raw": bool(req.get("raw")),
                        "stream": bool(req.get("stream"))}
+            if payload["max_tokens"] < 1:  # the engines read -1 as no limit: one request would hold the engine
+                raise ValueError("max_tokens must be at least 1")
             sampling = _sampling(req)
             payload["greedy"] = sampling is None
             if sampling:
@@ -280,36 +282,28 @@ class Gateway(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 now = int(time.time())
-                with urllib.request.urlopen(rq, timeout=600) as r:
-                    if "text/event-stream" in r.headers.get("Content-Type", ""):
-                        items = _sse_items(r)
+                for item in _engine_items(rq, self.engine):
+                    if "chunk" in item:
+                        body = json.dumps({"id": "chatcmpl-omarchy-%d" % now, "created": now,
+                                           "model": req.get("model", "omarchy-cluster"),
+                                           "object": "chat.completion.chunk",
+                                           "choices": [{"index": 0,
+                                                        "delta": {"content": item["chunk"]}}]})
                     else:
-                        # JSON-only engines (llama.cpp, sushi) ignore `stream`; replay
-                        # their reply as a chunk + final event so callers still get the
-                        # completion (issue 120).
-                        items = _json_reply_items(json.loads(r.read()), self.engine)
-                    for item in items:
-                        if "chunk" in item:
+                        if item.get("error"):
+                            body = json.dumps({"error": item["error"]})
+                        else:
+                            self._record_rate(admitted, item.get("completion_tokens", 0))
                             body = json.dumps({"id": "chatcmpl-omarchy-%d" % now, "created": now,
                                                "model": req.get("model", "omarchy-cluster"),
                                                "object": "chat.completion.chunk",
-                                               "choices": [{"index": 0,
-                                                            "delta": {"content": item["chunk"]}}]})
-                        else:
-                            if item.get("error"):
-                                body = json.dumps({"error": item["error"]})
-                            else:
-                                self._record_rate(admitted, item.get("completion_tokens", 0))
-                                body = json.dumps({"id": "chatcmpl-omarchy-%d" % now, "created": now,
-                                                   "model": req.get("model", "omarchy-cluster"),
-                                                   "object": "chat.completion.chunk",
-                                                   "usage": {"prompt_tokens": item.get("prompt_tokens", 0),
-                                                             "completion_tokens": item.get("completion_tokens", 0)},
-                                                   "timings": {"prefill_ms": item.get("prefill_ms"),
-                                                               "decode_ms": item.get("decode_ms"),
-                                                               "tokens_per_s": item.get("tokps")}})
-                        self.wfile.write(("data: %s\n\n" % body).encode())
-                        self.wfile.flush()
+                                               "usage": {"prompt_tokens": item.get("prompt_tokens", 0),
+                                                         "completion_tokens": item.get("completion_tokens", 0)},
+                                               "timings": {"prefill_ms": item.get("prefill_ms"),
+                                                           "decode_ms": item.get("decode_ms"),
+                                                           "tokens_per_s": item.get("tokps")}})
+                    self.wfile.write(("data: %s\n\n" % body).encode())
+                    self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
                 return
@@ -363,6 +357,28 @@ def _error_text(http_error):
         return json.loads(http_error.read())["error"]
     except (ValueError, KeyError, TypeError):
         return str(http_error)
+
+
+def _engine_items(rq, engine):
+    """The engine's reply to a streamed request as items. The client already has its 200, so an engine
+    that refuses, fails or breaks off mid-reply ends the stream with one error item, never in silence."""
+    try:
+        with urllib.request.urlopen(rq, timeout=600) as r:
+            if "text/event-stream" in r.headers.get("Content-Type", ""):
+                final = False
+                for item in _sse_items(r):
+                    final = "chunk" not in item
+                    yield item
+                if not final:
+                    raise ConnectionError("the stream ended before its final event")
+            else:
+                # JSON-only engines (llama.cpp, sushi) ignore `stream`; replay their reply as a
+                # chunk + final event so callers still get the completion (issue 120).
+                yield from _json_reply_items(json.loads(r.read()), engine)
+    except urllib.error.HTTPError as e:
+        yield {"error": _error_text(e) if e.code == 400 else "engine: %s" % e}
+    except Exception as e:  # noqa: BLE001 - the reason goes to the client as an event
+        yield {"error": "engine: %s" % e}
 
 
 def _sse_items(response):

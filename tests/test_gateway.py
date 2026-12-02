@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import sys
 import threading
 import urllib.error
@@ -57,6 +58,7 @@ def base_url(server):
     b"[]", b"null", b"42", b"{",
     b'{"max_tokens": null}', b'{"max_tokens": "invalid"}',
     b'{"max_tokens": []}', b'{"max_tokens": 1e1000}',
+    b'{"max_tokens": 0}', b'{"max_tokens": -1}',
 ])
 def test_invalid_completion_request_returns_http_400(path, body, monkeypatch, http_server):
     server = http_server(Gateway)
@@ -468,7 +470,8 @@ def test_an_engine_refusal_reaches_the_client_as_a_400_with_its_text(code, reply
 
 
 def sse_engine(chunks, final):
-    """An engine whose /generate answers chunked SSE: chunk events then the final event."""
+    """An engine whose /generate answers chunked SSE: chunk events then the final event
+    (final None: the engine dies after its chunks and never sends one)."""
 
     class Engine(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -494,8 +497,9 @@ def sse_engine(chunks, final):
             for text in chunks:
                 self.wfile.write(("data: %s\n\n" % json.dumps({"chunk": text})).encode())
                 self.wfile.flush()
-            self.wfile.write(("data: %s\n\n" % json.dumps(final)).encode())
-            self.wfile.flush()
+            if final is not None:
+                self.wfile.write(("data: %s\n\n" % json.dumps(final)).encode())
+                self.wfile.flush()
 
     return Engine
 
@@ -610,6 +614,35 @@ def test_stream_over_a_json_only_engine_relays_an_engine_error(monkeypatch, http
     events = [json.loads(line[6:]) for line in lines
               if line.startswith("data: ") and line != "data: [DONE]"]
     assert events[0]["error"] == "llama-server: out of slots"
+    assert lines[-1] == "data: [DONE]"
+
+
+def test_stream_with_an_unreachable_engine_sends_an_error_event_then_done(monkeypatch, http_server):
+    """The 200 and SSE headers are out before the engine call: a refused connection must still
+    reach the client as an error event and [DONE], not as an empty stream."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        closed = "http://127.0.0.1:%d" % s.getsockname()[1]
+    gateway = http_server(Gateway)
+    monkeypatch.setattr(Gateway, "engine", closed)
+    lines = _stream_lines(gateway)
+    events = [json.loads(line[6:]) for line in lines
+              if line.startswith("data: ") and line != "data: [DONE]"]
+    assert events and events[0]["error"].startswith("engine: ")
+    assert lines[-1] == "data: [DONE]"
+
+
+def test_an_engine_stream_cut_before_its_final_event_ends_in_an_error(monkeypatch, http_server):
+    """A rank that dies mid-decode closes the engine socket after some chunks: the client must
+    get an error event, not a [DONE] that passes the partial text off as the whole reply."""
+    engine = http_server(sse_engine(["Hel"], None))
+    gateway = http_server(Gateway)
+    monkeypatch.setattr(Gateway, "engine", base_url(engine))
+    lines = _stream_lines(gateway)
+    events = [json.loads(line[6:]) for line in lines
+              if line.startswith("data: ") and line != "data: [DONE]"]
+    assert events[0]["choices"][0]["delta"]["content"] == "Hel"
+    assert events[-1]["error"].startswith("engine: ")
     assert lines[-1] == "data: [DONE]"
 
 
