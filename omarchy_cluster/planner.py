@@ -50,12 +50,16 @@ def attention_layers(tc):
 
 def window_pattern(tc):
     """(flags, window): flags[i] is True when layer i is a sliding-window layer, whose cache mlx-lm caps at `window`
-    tokens (RotatingKVCache). Needs `layer_types` and `sliding_window`; otherwise no layer is a window layer."""
+    tokens (RotatingKVCache). Needs `layer_types` and `sliding_window`, or Ergo's `global_attention_every_n_layers` and
+    `local_attention_window` (every n-th layer global, the rest windowed); otherwise no layer is a window layer."""
     total = int(tc.get("num_hidden_layers", 0))
     types = tc.get("layer_types")
     window = int(tc.get("sliding_window") or 0)
     if window and isinstance(types, list) and len(types) == total:
         return [t == "sliding_attention" for t in types], window
+    every, local = int(tc.get("global_attention_every_n_layers") or 0), int(tc.get("local_attention_window") or 0)
+    if every > 1 and local:
+        return [(i + 1) % every != 0 for i in range(total)], local
     return [False] * total, 0
 
 
