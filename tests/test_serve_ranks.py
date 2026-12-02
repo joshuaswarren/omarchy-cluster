@@ -204,6 +204,10 @@ def test_an_explicit_streamed_split_is_checked_against_the_tables_each_rank_hold
         cli._explicit_plan(serve_args("m", nodes="studio,m2", split="4,4"))
     plan = cli._explicit_plan(serve_args("m", nodes="m2,studio", split="4,4", no_fit_check=True))
     assert [s["max_layers"] for s in plan["stages"]] == [4, 0]
+    # the ranks keep both tables when the run turns pruning off, as the rank's own charge does
+    off = cli._explicit_plan(serve_args("m", nodes="m2,studio", split="4,4", no_fit_check=True,
+                                        rank_env=["MLX_OMARCHY_PIPELINE_PRUNE=0"]))
+    assert [s["max_layers"] for s in off["stages"]] == [0, 0]
 
 
 def test_one_rank_is_held_to_resident_memory(monkeypatch, cluster):

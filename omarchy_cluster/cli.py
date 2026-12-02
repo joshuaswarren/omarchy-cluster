@@ -553,7 +553,9 @@ def _explicit_plan(args):
         # a rank of a pipeline streams the routed experts it cannot hold (rank._stream_short_layers), beside the tables
         # it holds (the rank prunes with MLX_OMARCHY_PIPELINE_PRUNE=1 by default); one rank does not stream
         if len(names) > 1:
-            cap = planner.stage_cap(free - planner.table_bytes(info, r, len(names)) / 0.9, info, args.ctx)
+            env = _name_values(getattr(args, "rank_env", None), "--rank-env")
+            prune = env.get("MLX_OMARCHY_PIPELINE_PRUNE", "1") == "1"  # the rank's default (_sharded_load)
+            cap = planner.stage_cap(free - planner.table_bytes(info, r, len(names), prune) / 0.9, info, args.ctx)
         else:
             cap = planner.max_layers(free, info, args.ctx)
         first = sum(counts[r + 1:])
