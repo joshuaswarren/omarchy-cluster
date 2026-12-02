@@ -8,12 +8,12 @@ import os
 import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from omarchy_cluster import adapters, rank  # noqa: E402
 
+np = pytest.importorskip("numpy")
 mx = pytest.importorskip("mlx.core")
 pytest.importorskip("mlx_lm")
 
