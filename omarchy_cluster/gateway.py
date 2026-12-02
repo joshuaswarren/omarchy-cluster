@@ -403,13 +403,14 @@ def _number(req, key, lo, hi, lo_open=False):
 
 
 def _sampling(req):
-    """Sampling settings from an OpenAI-style request, or None for greedy (temperature 0 or absent)."""
+    """Sampling settings from an OpenAI-style request: None for greedy (temperature 0). Without a temperature the
+    engine picks it: the model card's sampling, with this request's top_p and seed, or greedy for a model without one."""
     temperature = _number(req, "temperature", 0, 2)
     top_p = _number(req, "top_p", 0, 1, lo_open=True)
     seed = req.get("seed")
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2 ** 32):
         raise ValueError("seed must be an integer in [0, 2**32)")
-    if not temperature:
+    if temperature == 0:
         return None
     return {k: v for k, v in (("temperature", temperature), ("top_p", top_p), ("seed", seed)) if v is not None}
 

@@ -119,12 +119,12 @@ def chat_stream(url, messages, model="omarchy-cluster", max_tokens=256, token=No
 
     A gateway (or engine) that answers without streaming yields the whole text once, so
     callers stay correct either way. on_finish, when given, is called with the final
-    event's dict (usage and timings live there). RuntimeError carries gateway errors."""
+    event's dict (usage and timings live there). RuntimeError carries gateway errors.
+    The request names no temperature: the engine samples as the model card says, or greedy."""
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
-    body = json.dumps({"model": model, "messages": messages, "max_tokens": max_tokens,
-                       "temperature": 0, "stream": True}).encode()
+    body = json.dumps({"model": model, "messages": messages, "max_tokens": max_tokens, "stream": True}).encode()
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions", data=body, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:

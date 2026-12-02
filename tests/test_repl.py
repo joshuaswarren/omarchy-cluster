@@ -186,11 +186,11 @@ def test_a_mid_stream_error_terminates_the_partial_reply_line(monkeypatch):
     assert out == ["partial", "\n", "error: engine: died\n"]
 
 
-def test_the_repl_sends_greedy_sampling_temperature_0(gateway):
+def test_the_repl_leaves_the_temperature_to_the_model(gateway):
     url, seen, replies = gateway
     replies.append(answer("x"))
     run(url, ["hi"])
-    assert seen[0]["body"]["temperature"] == 0
+    assert "temperature" not in seen[0]["body"]
 
 
 def test_a_system_prompt_leads_every_request(gateway):
