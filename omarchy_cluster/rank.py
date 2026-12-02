@@ -147,7 +147,6 @@ def _sharded_load(model_ref, group, counts=None):
     from .adapters import register_adapters
     register_adapters()
     from mlx_lm.models.pipeline import PipelineMixin
-    from mlx_lm.utils import sharded_load
     layer_ms = None
     if not counts:
         counts, layer_ms = _measured_split(model_ref, group)
@@ -156,7 +155,10 @@ def _sharded_load(model_ref, group, counts=None):
         _pipeline_split(self, g, counts)
         _stream_short_layers(self, model_ref)
     PipelineMixin.pipeline = pipeline
-    model, tokenizer = sharded_load(model_ref, group, None)
+    # rank 0 samples and shares the token (_share_token), so the Ergo adapter may drop the embedding and head a rank never
+    # reads. It reads this at split time; the Muse adapter reads it at register time, above, so Muse keeps everything.
+    os.environ.setdefault("MLX_OMARCHY_PIPELINE_PRUNE", "1")
+    model, tokenizer = _pipeline_load(model_ref, group)
     _share_token(model)
     return model, tokenizer, counts, layer_ms
 
@@ -164,7 +166,7 @@ def _sharded_load(model_ref, group, counts=None):
 def _stream_short_layers(inner, model_ref):
     """When this rank's layers do not fit its free memory and the model's routed experts are quantized, leave them in
     the checkpoint and read them as the router picks them (experts.py), within the planner's resident budget. Runs
-    inside the split, before sharded_load evaluates the parameters, so the experts are never loaded whole. Only an
+    inside the split, before the load evaluates the parameters, so the experts are never loaded whole. Only an
     explicit split (serve --nodes --split) gives a rank more layers than its memory holds; the measured split does not.
     Returns the layers that stream."""
     from . import experts, facts, planner
@@ -187,26 +189,82 @@ def _stream_short_layers(inner, model_ref):
     return n
 
 
+def _check_rank_files(path, n_layers, start, end):
+    """What mlx-lm 0.32's sharded_load checks before a split load: the index names every layer (by layer number, since
+    sanitize can rename tensors; layers past the last are MTP layers, which sanitize drops), and this rank's shard files
+    are on disk. A lazy load with strict=False would otherwise run a missing tensor as its initial value."""
+    import re
+    with open(os.path.join(path, "model.safetensors.index.json")) as f:
+        weight_map = json.load(f)["weight_map"]
+    present, files = set(), set()
+    for key, name in weight_map.items():
+        m = re.search(r"(?:^|\.)layers\.(\d+)\.", key)
+        layer = int(m.group(1)) if m else None
+        if layer is not None:
+            present.add(layer)
+        if layer is None or start <= layer < end:
+            files.add(name)
+    missing = sorted(set(range(n_layers)) - present)
+    if missing:
+        raise ValueError("the checkpoint index has no weights for layers %s" % missing)
+    absent = sorted(n for n in files if not os.path.isfile(os.path.join(path, n)))
+    if absent:
+        raise FileNotFoundError("this rank's shard files are not on disk: %s" % absent)
+
+
+def _pipeline_load(model_ref, group):
+    """mlx-lm's sharded_load for a model on local disk, without its shard-file choice. Before mlx-lm 0.32 that choice
+    looks the model's parameter names up in the index, so a checkpoint in its own tensor names (Ergo's released
+    shards, renamed by sanitize) refuses to load. A local model needs no choice: the lazy load reads every file's
+    header, the split drops the other ranks' layers, and the eval reads only this rank's tensors. A hub id still goes
+    through sharded_load, which downloads only this rank's shards."""
+    from pathlib import Path
+
+    import mlx.core as mx
+    from mlx_lm.utils import load_model, load_tokenizer, sharded_load
+    from . import planner
+    path = planner.find_model_path(model_ref)
+    if not path or not os.path.isfile(os.path.join(path, "model.safetensors.index.json")):
+        return sharded_load(model_ref, group, None)
+    model, config = load_model(Path(path), lazy=True, strict=False)
+    model.model.pipeline(group)
+    _check_rank_files(path, len(model.model.layers), model.model.start_idx, model.model.end_idx)
+    mx.eval(model.parameters())
+    tokenizer = load_tokenizer(Path(path), {"trust_remote_code": True}, eos_token_ids=config.get("eos_token_id"))
+    mx.eval(mx.distributed.all_sum(mx.array(1.0), stream=mx.cpu))  # the same barrier sharded_load ends with
+    return model, tokenizer
+
+
 def _layer_ms(model, n=4, steps=8):
     """This node's decode ms per decoder layer: 1-token steps through 1 and
     through n of the model's last layers (KV prefilled with 16 tokens),
     alternated, fastest of `steps` each. The slope leaves out the embed and
     sync cost every step pays once; alternating and taking the fastest keep
-    bursts of other GPU work from landing on one side only."""
+    bursts of other GPU work from landing on one side only. The input is a
+    random hidden state, so the embedding table is never built (Ergo's float32
+    table is 8.6 GB), and n drops to 2 when n layers would not fit in half the
+    free memory (an Ergo MXFP4 layer is about 9 GB)."""
     import mlx.core as mx
+    from mlx.utils import tree_flatten
     from mlx_lm.models.cache import KVCache
+    from . import facts
     inner = model.model
+    per_layer = sum(v.nbytes for _, v in tree_flatten(inner.layers[-1].parameters()))
+    n = max(2, min(n, int(facts.memory_free_bytes() * 0.5 // max(per_layer, 1))))
     layers = inner.layers[-n:]
-    mx.eval(inner.embed_tokens.parameters(), [layer.parameters() for layer in layers])
+    mx.eval([layer.parameters() for layer in layers])
     caches = [KVCache() for _ in layers]
-    h = inner.embed_tokens(mx.arange(1000, 1016)[None])
+    hidden = inner.norm.weight.shape[-1]
+    h = mx.random.normal((1, 16, hidden), key=mx.random.key(0))
     for layer, cache in zip(layers, caches):
         h = layer(h, "causal", cache)
     mx.eval(h)
+    token = mx.random.normal((1, 1, hidden), key=mx.random.key(1))
+    mx.eval(token)
 
     def step_s(k):
         t0 = time.perf_counter()
-        h = inner.embed_tokens(mx.array([[1000]]))
+        h = token
         for layer, cache in zip(layers[:k], caches[:k]):
             h = layer(h, None, cache)
         mx.eval(h)
@@ -305,12 +363,22 @@ def _quantize_random_like_checkpoint(model, path):
     """Quantize a config-only load the way the real checkpoint is quantized: the config's default bits/group for
     every quantizable module, its explicit per-path entries where it names them. mlx-lm's loader predicate refuses
     the default for a module with no `.scales` in the loaded weights, so an empty checkpoint would otherwise stay
-    float32 and time the wrong operators and memory (issue 96 review)."""
+    float32 and time the wrong operators and memory (issue 96 review). A released MXFP4/MXFP8 checkpoint (Ergo,
+    gpt-oss) names only `quantization_config.quant_method`, and quantizes only its routed experts.
+    The quantized tensors are zeros: the random float32 copy they would be quantized from is never built (one
+    Ergo expert tensor is 34 GB in float32), and a kernel reads zeros as fast as any other weights."""
     from pathlib import Path
 
+    import mlx.core as mx
     import mlx.nn as nn
+    from mlx_lm.models.switch_layers import SwitchLinear
     from mlx_lm.utils import load_config
-    q = load_config(Path(path)).get("quantization") or {}
+    config = load_config(Path(path))
+    q = config.get("quantization") or {}
+    method = (config.get("quantization_config") or {}).get("quant_method")
+    experts_only = not q and method in ("mxfp4", "mxfp8")
+    if experts_only:
+        q = {"group_size": 32, "bits": 4 if method == "mxfp4" else 8, "mode": method}
     if not q:
         return model  # no quantization config: the real checkpoint is float32 and so is this copy
     group_size, bits = q.get("group_size", 64), q.get("bits", 4)
@@ -319,12 +387,21 @@ def _quantize_random_like_checkpoint(model, path):
     def predicate(p, module):
         if not hasattr(module, "to_quantized"):
             return False
+        if experts_only:
+            return isinstance(module, SwitchLinear)
         if p in q:
             entry = q[p]
             return dict(entry) if isinstance(entry, dict) else bool(entry)
         return module.weight.shape[-1] % group_size == 0
 
     nn.quantize(model, group_size=group_size, bits=bits, mode=mode, class_predicate=predicate)
+    for _, module in model.named_modules():
+        if "scales" in module:
+            for name in ("weight", "scales", "biases"):
+                if name in module:
+                    module[name] = mx.zeros(module[name].shape, module[name].dtype)
+            if getattr(module, "mode", "affine").startswith("mx"):
+                module["scales"] = mx.full(module["scales"].shape, 127, mx.uint8)  # E8M0 1.0: a 0 byte is 2^-127, slow on CPU
 
 
 def _time_layers(cfg_dir):
