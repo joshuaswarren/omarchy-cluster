@@ -5,6 +5,12 @@ every stage can hold at least one layer and that together they hold the model
 (weights + KV) in free memory, and weighs each boundary by the pinned route's
 measured bandwidth and RTT. The split itself is chosen at rank start
 (`choose_split`) from each rank's measured ms per layer.
+
+A mixture-of-experts model larger than the nodes' free memory is placed with
+streamed experts: each stage keeps the dense part of its layers (attention,
+router, shared expert) and as many routed experts as fit in memory, and reads
+the rest from its own model volume when the router picks them
+(`choose_stream_split`, `resident_experts`).
 """
 from __future__ import annotations
 
@@ -57,11 +63,43 @@ def window_pattern(tc):
     if window and isinstance(types, list) and len(types) == total:
         return [t == "sliding_attention" for t in types], window
     return [False] * total, 0
+# Routed-expert matrices: ReLU^2 experts (Ergo) have up and down only; SwiGLU experts add a gate.
+_EXPERT_MATRICES = {"ergo": 2}
+# Classes that keep the embedding float32 in memory (Ergo's cast_predicate); the checkpoint stores it bfloat16.
+_FP32_EMBED = {"ergo"}
+# Microscaling formats: (bits, group) with one 8-bit scale per group.
+_MX_FORMATS = {"mxfp4": (4, 32), "mxfp8": (8, 32), "nvfp4": (4, 16)}
+DEFAULT_READ_BPS = 2e9  # a node's model-volume read rate when its facts do not report one
+
+
+def bits_per_weight(cfg):
+    """Stored bits per routed-expert weight, scales included, from the checkpoint's quantization config."""
+    q = cfg.get("quantization") or cfg.get("quantization_config") or {}
+    mode = q.get("mode") or q.get("quant_method")
+    if mode in _MX_FORMATS:
+        bits, group = _MX_FORMATS[mode]
+        return q.get("bits", bits) + 8 / q.get("group_size", group)
+    if "bits" in q:
+        return q["bits"] + 32 / q.get("group_size", 64)  # mlx affine: a 16-bit scale and bias per group
+    return 16
+
+
+def expert_shape(cfg):
+    """(experts, top_k, bytes of one routed expert, MoE layers), or None for a dense model."""
+    tc = cfg.get("text_config", cfg)
+    experts = int(tc.get("num_experts") or tc.get("n_routed_experts") or tc.get("num_local_experts") or 0)
+    top_k = int(tc.get("num_experts_per_tok") or 0)
+    if experts < 2 or top_k < 1:
+        return None
+    inter = int(tc.get("moe_intermediate_size") or tc.get("intermediate_size") or 0)
+    params = _EXPERT_MATRICES.get(tc.get("model_type", cfg.get("model_type")), 3) * int(tc.get("hidden_size", 0)) * inter
+    dense = int(tc.get("num_dense_blocks") or tc.get("first_k_dense_replace") or 0)
+    return experts, top_k, int(params * bits_per_weight(cfg) / 8), int(tc.get("num_hidden_layers", 0)) - dense
 
 
 def _info(ref, path, cfg, weights):
     tc = cfg.get("text_config", cfg)  # qwen3_5-style multimodal wrappers nest the LM
-    return {
+    info = {
         "ref": ref,
         "path": path,
         "layers": int(tc.get("num_hidden_layers", 0)),
@@ -75,6 +113,16 @@ def _info(ref, path, cfg, weights):
         "kv_window": window_pattern(tc)[1],
         "weights_bytes": weights,
     }
+    shape = expert_shape(cfg)
+    if shape:
+        experts, top_k, expert_bytes, moe_layers = shape
+        table = int(tc.get("vocab_size", 0)) * info["hidden"]  # embedding and head entries; bfloat16 on disk
+        fp32 = tc.get("model_type", cfg.get("model_type")) in _FP32_EMBED
+        info.update(experts=experts, top_k=top_k, expert_bytes=expert_bytes, moe_layers=moe_layers,
+                    embed_bytes=table * (4 if fp32 else 2), head_bytes=table * 2,
+                    dense_bytes_per_layer=max(weights - moe_layers * experts * expert_bytes - 2 * table * 2, 0)
+                    / max(info["layers"], 1))
+    return info
 
 
 def model_info(model_ref):
@@ -98,12 +146,19 @@ def model_info_from_index(path, ref):
     total = None
     try:
         with open(os.path.join(path, "model.safetensors.index.json")) as f:
-            total = json.load(f).get("metadata", {}).get("total_size")
+            index = json.load(f)
+        total = index.get("metadata", {}).get("total_size")
     except (OSError, ValueError, AttributeError):
-        pass
+        index = None
     if not isinstance(total, int) or total <= 0:
         total = sum(os.path.getsize(os.path.join(path, f)) for f in os.listdir(path) if f.endswith(".safetensors"))
-    return _info(ref, path, cfg, total)
+    return _with_map(_info(ref, path, cfg, total), index)
+
+
+def _with_map(info, index):
+    """info with the index's weight_map, which names each stage's checkpoint files, when the index has one."""
+    wm = index.get("weight_map") if isinstance(index, dict) else None
+    return dict(info, weight_map=wm) if isinstance(wm, dict) else info
 
 
 HUB = "https://huggingface.co"
@@ -134,7 +189,10 @@ def model_info_or_hub(model_ref, fetch=_hub_fetch):
         return None
     if not weights or min(info["layers"], info["hidden"], info["kv_heads"], info["head_dim"]) <= 0:
         return None
-    return info
+    try:  # only names the shards: a model with one file has no index, and placing does not need it
+        return _with_map(info, json.loads(fetch("%s/%s/resolve/main/model.safetensors.index.json" % (HUB, model_ref))))
+    except (OSError, ValueError, KeyError, TypeError):
+        return info
 
 
 def kv_bytes_per_token(info):
@@ -151,27 +209,88 @@ def worst_attention_layers(pattern, n):
     return best
 
 
-def max_layers(free_bytes, info, ctx_tokens=DEFAULT_CTX_TOKENS):
-    """Decoder layers (weights + KV for ctx_tokens) that fit in 90 % of free_bytes.
+def _kv_bytes(info, n, ctx_tokens):
+    """KV bytes of n contiguous layers for ctx_tokens.
 
     A pipeline stage owns contiguous layers, and in a hybrid model their attention layers are not spread evenly,
     so the KV of n layers is charged for the n contiguous layers that hold the most cached tokens. A sliding-window
     layer holds at most its window (mlx-lm's RotatingKVCache), a full-attention layer the whole context."""
     layers = max(info["layers"], 1)
     pattern = info.get("kv_pattern")
+    if not (pattern and len(pattern) == info["layers"]):
+        return n * kv_bytes_per_token(info) * ctx_tokens / layers
+    per_token = 2 * info["kv_heads"] * info["head_dim"] * BYTES_PER_KV_ELEMENT
+    flags = info.get("kv_window_layers") or [False] * layers
+    window = info.get("kv_window") or 0
+    peak = window + PREFILL_STEP - 1  # RotatingKVCache._update_concat keeps up to max_size + S - 1 entries during a prefill chunk
+    tokens = [(min(ctx_tokens, peak) if flags[i] else ctx_tokens) if pattern[i] else 0 for i in range(layers)]
+    return per_token * worst_attention_layers(tokens, n)
+
+
+def max_layers(free_bytes, info, ctx_tokens=DEFAULT_CTX_TOKENS, weights_per_layer=None, reserve=0):
+    """Decoder layers (weights_per_layer, by default weights_bytes / layers, plus KV for ctx_tokens) that fit in 90 %
+    of free_bytes less `reserve`."""
+    layers = max(info["layers"], 1)
+    per_weights = info["weights_bytes"] / layers if weights_per_layer is None else weights_per_layer
+    budget = free_bytes * 0.9 - reserve
+    pattern = info.get("kv_pattern")
     if pattern and len(pattern) == info["layers"]:
-        per_token = 2 * info["kv_heads"] * info["head_dim"] * BYTES_PER_KV_ELEMENT
-        flags = info.get("kv_window_layers") or [False] * layers
-        window = info.get("kv_window") or 0
-        peak = window + PREFILL_STEP - 1  # RotatingKVCache._update_concat keeps up to max_size + S - 1 entries during a prefill chunk
-        tokens = [(min(ctx_tokens, peak) if flags[i] else ctx_tokens) if pattern[i] else 0 for i in range(layers)]
-        budget = free_bytes * 0.9
         for n in range(layers, 0, -1):
-            if n * info["weights_bytes"] / layers + per_token * worst_attention_layers(tokens, n) <= budget:
+            if n * per_weights + _kv_bytes(info, n, ctx_tokens) <= budget:
                 return n
         return 0
-    per_layer = (info["weights_bytes"] + kv_bytes_per_token(info) * ctx_tokens) / layers
-    return int(free_bytes * 0.9 // per_layer)
+    return max(int(budget // (per_weights + kv_bytes_per_token(info) * ctx_tokens / layers)), 0)
+
+
+def stream_layers(free_bytes, info, ctx_tokens=DEFAULT_CTX_TOKENS):
+    """Layers a node can serve when it streams routed experts: their dense part and KV in memory, plus room for one
+    layer's top_k experts read from disk."""
+    return max_layers(free_bytes, info, ctx_tokens, info["dense_bytes_per_layer"], info["top_k"] * info["expert_bytes"])
+
+
+def stage_cap(free_bytes, info, ctx_tokens=DEFAULT_CTX_TOKENS):
+    """Layers a rank can serve: all resident, or for a MoE model with its routed experts streamed (rank.py streams
+    them when its layers do not fit)."""
+    cap = max_layers(free_bytes, info, ctx_tokens)
+    return max(cap, stream_layers(free_bytes, info, ctx_tokens)) if "experts" in info else cap
+
+
+def resident_experts(free_bytes, n, info, ctx_tokens=DEFAULT_CTX_TOKENS):
+    """Routed experts (summed over its MoE layers) a node holding n layers keeps in memory: what is left of 90 % of
+    free_bytes after the dense part, the KV and one layer's top_k experts in flight.
+    shortcut: n layers count as min(n, moe_layers) MoE layers, one too many on the stage that holds a dense layer;
+    count the dense layers by index if a model with several of them is placed."""
+    eb = info["expert_bytes"]
+    left = free_bytes * 0.9 - n * info["dense_bytes_per_layer"] - _kv_bytes(info, n, ctx_tokens) - info["top_k"] * eb
+    return max(0, min(min(n, info["moe_layers"]) * info["experts"], int(left // eb)))
+
+
+def stream_bytes_per_token(free_bytes, n, info, ctx_tokens=DEFAULT_CTX_TOKENS):
+    """Expert bytes a node holding n layers reads from disk per decoded token when routing is uniform: each MoE layer
+    picks top_k experts and misses in the share it does not hold. Skewed routing and the page cache read less."""
+    total = min(n, info["moe_layers"]) * info["experts"]
+    missing = total - resident_experts(free_bytes, n, info, ctx_tokens)
+    return info["top_k"] * missing / info["experts"] * info["expert_bytes"]
+
+
+def choose_stream_split(layer_ms, free, caps, read_bps, info, ctx_tokens=DEFAULT_CTX_TOKENS):
+    """Per-rank layer counts (rank order) for a model whose experts stream, minimising the decode step: the sum over
+    ranks of layers x ms per layer plus the rank's expert reads at its read rate. Each layer goes to the rank whose
+    step grows least; both terms are convex in the layer count, so the greedy order is optimal. None when the caps
+    cannot hold the layers."""
+    size, n_layers = len(layer_ms), info["layers"]
+    if n_layers < size or min(caps) < 1 or sum(caps) < n_layers:
+        return None
+
+    def step_ms(r, n):
+        return n * layer_ms[r] + 1000 * stream_bytes_per_token(free[r], n, info, ctx_tokens) / read_bps[r]
+
+    split = [1] * size
+    for _ in range(n_layers - size):
+        r = min((r for r in range(size) if split[r] < caps[r]),
+                key=lambda r: (step_ms(r, split[r] + 1) - step_ms(r, split[r]), r))
+        split[r] += 1
+    return split
 
 
 def disk_layers(facts, info):
@@ -290,24 +409,8 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
         if min(caps.values()) < 1 or sum(caps.values()) < L:
             continue
         stages = [{"node": n, "max_layers": min(caps[n], L - n_stages + 1)} for n in chosen]
-        ok = True
-        boundaries = []
-        for i in range(n_stages - 1):
-            route = pinned_route(links, stages[i]["node"], stages[i + 1]["node"])
-            if not route:
-                ok = False
-                break
-            gbps = probe.measured_gbps(route)
-            act_bytes = 2 * info["hidden"] * 2  # 1 token, bf16 hidden states
-            rtt = route.get("rtt_tcp_ms") or 0.0
-            boundaries.append({
-                "from": stages[i]["node"], "to": stages[i + 1]["node"],
-                "route": "%s:%s -> %s:%s" % (route["a_iface"], route["a_ip"],
-                                             route["b_iface"], route["b_ip"]),
-                "gbps": gbps, "rtt_ms": round(rtt, 3),
-                "per_token_ms": round(act_bytes * 8 / 1e9 / gbps * 1000 + rtt, 4),
-            })
-        if not ok:
+        boundaries = _boundaries(links, chosen, info)
+        if boundaries is None:
             route_missing = True
             continue
         plan = {"mode": "pipeline" if n_stages > 1 else "replica",
@@ -317,6 +420,10 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
                 "decode_tail": stages[-1]["node"],
                 "stages": stages, "boundaries": boundaries}
         break
+    if plan is None and _disk and "experts" in info:
+        plan = plan_stream(nodes, links, info, ctx_tokens, no_decode)
+        if plan["mode"] != "none":
+            return plan
     if plan is None and _disk and plan_placement(nodes, links, info, ctx_tokens, no_decode, max_stages, _disk=False)["mode"] != "none":
         return {"mode": "none", "reason": "no feasible plan: not enough free disk for the model files on the candidate nodes"}
     if plan is None:
@@ -324,6 +431,96 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
                 "reason": "no feasible plan: a boundary lacks a measured pinned route" if route_missing
                 else "no feasible plan: the candidate stages cannot hold the model in free memory"}
     return plan
+
+
+def _boundaries(links, names, info):
+    """One boundary per neighbouring pair of `names` over its pinned route, or None when a pair has none."""
+    out = []
+    for a, b in zip(names, names[1:]):
+        route = pinned_route(links, a, b)
+        if not route:
+            return None
+        gbps = probe.measured_gbps(route)
+        act_bytes = 2 * info["hidden"] * 2  # 1 token, bf16 hidden states
+        rtt = route.get("rtt_tcp_ms") or 0.0
+        out.append({
+            "from": a, "to": b,
+            "route": "%s:%s -> %s:%s" % (route["a_iface"], route["a_ip"], route["b_iface"], route["b_ip"]),
+            "gbps": gbps, "rtt_ms": round(rtt, 3),
+            "per_token_ms": round(act_bytes * 8 / 1e9 / gbps * 1000 + rtt, 4),
+        })
+    return out
+
+
+def layer_shards(weight_map, first, last, n_layers):
+    """The checkpoint files that hold layers first..last, from the index's weight_map (`layers.N.` or
+    `model.layers.N.` names), plus the files of the embedding, final norm and head on a stage at either end."""
+    files = set()
+    for name, f in weight_map.items():
+        parts = name.split(".")
+        i = parts.index("layers") + 1 if "layers" in parts[:2] else None
+        if i is None or not parts[i].isdigit():
+            if first == 0 or last == n_layers - 1:
+                files.add(f)
+        elif first <= int(parts[i]) <= last:
+            files.add(f)
+    return sorted(files)
+
+
+def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=()):
+    """A pipeline over every unified-memory node for a MoE model that does not fit their memory: each stage keeps
+    its layers' dense part and as many routed experts as fit, and reads the rest from disk. Ranks run in descending
+    memory, rank 0 (the decode tail, the last layers) first, so the plan is the `serve --nodes --split` order.
+
+    Each stage's checkpoint files come from its own model volume when they fit there, else from the bulk store.
+    shortcut: both sources are charged the node's model-volume read rate; give bulk-store nodes their own rate once
+    the facts report one."""
+    names = sorted((n for n, f in nodes.items() if f.get("unified_memory", True)),
+                   key=lambda n: (n in no_decode, -nodes[n]["memory_total_bytes"], n))
+    if not names or names[0] in no_decode:
+        return {"mode": "none", "reason": "no decode-eligible nodes"}
+    # With MLX_OMARCHY_PIPELINE_PRUNE=1 rank 0 alone holds the head and the last rank alone the embedding: the
+    # smallest node that can hold the embedding and one layer is the last rank.
+    head, embed = info.get("head_bytes", 0) / 0.9, info.get("embed_bytes", 0) / 0.9  # charged inside the 90 % budget
+    free = {n: nodes[n]["memory_free_bytes"] for n in names}
+    if len(names) > 1:
+        last = next((n for n in reversed(names[1:]) if stream_layers(free[n] - embed, info, ctx_tokens) >= 1), None)
+        if last is None:
+            return {"mode": "none", "reason": "no feasible plan: no node holds the embedding and a layer"}
+        names = [n for n in names if n != last] + [last]
+        free[names[0]] -= head
+        free[last] -= embed
+    else:
+        free[names[0]] -= head + embed
+    free = [free[n] for n in names]
+    caps = [stream_layers(f, info, ctx_tokens) for f in free]
+    read_bps = [nodes[n].get("model_volume_read_bps") or DEFAULT_READ_BPS for n in names]
+    # rank start re-chooses from measured ms/layer; with none yet, the split minimises the expert reads
+    split = choose_stream_split([0.0] * len(names), free, caps, read_bps, info, ctx_tokens)
+    if split is None:
+        return {"mode": "none", "reason": "no feasible plan: the nodes cannot hold even the dense part of the layers"}
+    boundaries = _boundaries(links, names, info)
+    if boundaries is None:
+        return {"mode": "none", "reason": "no feasible plan: a boundary lacks a measured pinned route"}
+    L, per_layer = info["layers"], info["weights_bytes"] / max(info["layers"], 1)
+    stages = []
+    for r, (n, count) in enumerate(zip(names, split)):
+        first = sum(split[r + 1:])
+        streamed = stream_bytes_per_token(free[r], count, info, ctx_tokens)
+        stage = {"node": n, "max_layers": caps[r], "layers": [first, first + count - 1],
+                 "resident_experts": resident_experts(free[r], count, info, ctx_tokens),
+                 "experts_total": min(count, info["moe_layers"]) * info["experts"],
+                 "stream_bytes_per_token": int(streamed),
+                 "stream_ms_per_token": round(1000 * streamed / read_bps[r], 2),
+                 "shard_bytes": int(count * per_layer),
+                 "source": "local" if disk_layers(nodes[n], info) >= count else "bulk"}
+        if info.get("weight_map"):
+            stage["shards"] = layer_shards(info["weight_map"], first, first + count - 1, L)
+        stages.append(stage)
+    return {"mode": "stream", "model": info["ref"], "layers": L, "ctx_tokens": ctx_tokens,
+            "kv_layers": info.get("kv_layers") or L, "kv_bytes_per_token": kv_bytes_per_token(info),
+            "experts": info["experts"], "top_k": info["top_k"], "expert_bytes": info["expert_bytes"],
+            "decode_tail": names[0], "split": split, "stages": stages, "boundaries": boundaries}
 
 
 def plan_table(plan):
@@ -340,8 +537,18 @@ def plan_table(plan):
         lines.append("  rank %d  %-16s fits up to %d layers%s"
                      % (i, s["node"], s["max_layers"],
                         "  (engine; samples, runs the last layers)" if i == 0 else ""))
+        if plan["mode"] == "stream":
+            lines.append("          layers %d-%d, %d of %d experts resident, reads %.2f GB/token (~%.0f ms), "
+                         "%.1f GB of shards from %s"
+                         % (s["layers"][0], s["layers"][1], s["resident_experts"],
+                            s["experts_total"], s["stream_bytes_per_token"] / 1e9,
+                            s["stream_ms_per_token"], s["shard_bytes"] / 1e9,
+                            "its model volume" if s["source"] == "local" else "the bulk store"))
     if plan["mode"] == "pipeline":
         lines.append("  split: chosen at rank start from measured ms/layer (serve --split overrides)")
+    if plan["mode"] == "stream":
+        lines.append("  serve --rank-env MLX_OMARCHY_PIPELINE_PRUNE=1 --nodes %s --split %s" % (",".join(s["node"] for s in plan["stages"]),
+                                                       ",".join(str(n) for n in plan["split"])))
     for b in plan["boundaries"]:
         lines.append("  boundary %s -> %s via %s  %.1f Gb/s rtt %.2f ms  ~%.3f ms/token"
                      % (b["from"], b["to"], b["route"], b["gbps"], b["rtt_ms"],

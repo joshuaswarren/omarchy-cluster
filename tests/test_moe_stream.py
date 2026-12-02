@@ -1,0 +1,155 @@
+"""Placement of a mixture-of-experts model larger than the cluster's free memory: streamed routed experts."""
+import itertools
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from omarchy_cluster import planner
+
+GB = 10 ** 9
+MB = 10 ** 6
+
+# Amazon-FMR/Ergo config.json fields the planner reads (hub, 2026-12-02); total_size from its index: 625993710592.
+ERGO = {"model_type": "ergo", "num_hidden_layers": 64, "hidden_size": 8192, "num_attention_heads": 64,
+        "num_key_value_heads": 8, "head_dim": 128, "num_experts": 256, "num_experts_per_tok": 8,
+        "moe_intermediate_size": 4096, "num_dense_blocks": 1, "quantization_config": {"quant_method": "mxfp4"}}
+
+
+def test_ergo_mxfp4_experts_are_sized_from_its_config():
+    info = planner._info("Amazon-FMR/Ergo", None, ERGO, 625993710592)
+    # up and down only (ReLU^2), 4 bits plus one 8-bit scale per 32 weights
+    assert info["expert_bytes"] == 2 * 8192 * 4096 * (4 + 8 / 32) / 8 == 35651584
+    assert (info["experts"], info["top_k"], info["moe_layers"]) == (256, 8, 63)
+    routed = 63 * 256 * info["expert_bytes"]
+    assert 570 * GB < routed < 580 * GB  # the class PR measures 573 GB of routed experts on disk
+    assert info["dense_bytes_per_layer"] * 64 == 625993710592 - routed  # ERGO here has no vocab_size
+
+
+def test_swiglu_experts_and_affine_quantization_count_three_matrices_and_scale_and_bias():
+    cfg = {"model_type": "qwen3_moe", "num_hidden_layers": 4, "hidden_size": 64, "num_experts": 8,
+           "num_experts_per_tok": 2, "moe_intermediate_size": 32, "quantization": {"bits": 4, "group_size": 64}}
+    assert planner.expert_shape(cfg) == (8, 2, int(3 * 64 * 32 * 4.5 / 8), 4)
+    assert planner.expert_shape({"num_hidden_layers": 4, "hidden_size": 64}) is None  # dense
+
+
+def tiny_info(layers=8, experts=16, top_k=2, expert_bytes=10 * MB, dense=20 * MB, weight_map=None):
+    """A MoE whose layer 0 is dense; KV is negligible (1 head of 8 dims)."""
+    info = {"ref": "t/moe", "path": None, "layers": layers, "hidden": 64, "kv_heads": 1, "head_dim": 8,
+            "kv_layers": layers, "kv_pattern": [True] * layers, "kv_window_layers": [False] * layers, "kv_window": 0,
+            "experts": experts, "top_k": top_k, "expert_bytes": expert_bytes, "moe_layers": layers - 1,
+            "dense_bytes_per_layer": dense, "weights_bytes": layers * dense + (layers - 1) * experts * expert_bytes}
+    return dict(info, weight_map=weight_map) if weight_map else info
+
+
+def node(free, total=None, disk=None):
+    f = {"memory_free_bytes": free, "memory_total_bytes": total or free, "unified_memory": True}
+    if disk is not None:
+        f["model_volume_free_bytes"] = disk
+    return f
+
+
+ROUTE = {"a_iface": "e", "a_ip": "1", "b_iface": "e", "b_ip": "2", "rtt_tcp_ms": 0.2, "gbps_a2b": 10, "gbps_b2a": 10}
+
+
+def links(names):
+    return {"pairs": [{"a": a, "b": b, "pinned": ROUTE} for a, b in itertools.combinations(names, 2)]}
+
+
+def test_resident_experts_fill_what_the_dense_part_and_kv_leave():
+    info = tiny_info()
+    # 4 layers of 600 MB free: 540 MB usable, 80 MB dense, 2 experts in flight (20 MB), 1 KB of KV;
+    # the 440 MB left less the KV holds 43 experts of 10 MB
+    assert planner.resident_experts(600 * MB, 4, info, 16) == 43
+    assert planner.resident_experts(10 * GB, 4, info, 16) == 4 * 16  # never more than the layers hold
+    assert planner.stream_bytes_per_token(10 * GB, 4, info, 16) == 0
+    # 4 MoE layers hold 64 experts; at 300 MB free 16 are resident, so each layer misses 2 x 48/64 per token
+    assert planner.stream_bytes_per_token(300 * MB, 4, info, 16) == 2 * (64 - 16) / 16 * 10 * MB
+
+
+def test_a_moe_that_no_node_set_holds_is_placed_with_streamed_experts():
+    info = tiny_info(weight_map={"embed.weight": "m-1.st", "norm.weight": "m-1.st",
+                                 **{"layers.%d.w" % i: "m-%d.st" % (i + 2) for i in range(8)}})
+    nodes = {"small": node(200 * MB, disk=10 * GB), "big": node(600 * MB, disk=100 * MB), "mid": node(400 * MB)}
+    plan = planner.plan_placement(nodes, links(nodes), info, ctx_tokens=16)
+    assert [s["node"] for s in plan["stages"]] == ["big", "mid", "small"]  # rank 0 (the last layers) first
+    assert plan["decode_tail"] == "big"
+    assert sum(plan["split"]) == 8 and min(plan["split"]) >= 1
+    spans = [s["layers"] for s in plan["stages"]]
+    assert spans[0][1] == 7 and spans[-1][0] == 0
+    assert all(a[0] == b[1] + 1 for a, b in zip(spans, spans[1:]))  # contiguous, rank 0 runs the last layers
+    for s, n in zip(plan["stages"], plan["split"]):
+        assert s["layers"][1] - s["layers"][0] + 1 == n <= s["max_layers"]
+        assert 0 <= s["resident_experts"] <= s["experts_total"]
+    assert plan["stages"][-1]["source"] == "local"  # the small node has room for its files
+    assert plan["stages"][0]["source"] == "bulk"  # the big node's volume holds 100 MB, not its shards
+    first, last = plan["stages"][-1], plan["stages"][0]
+    assert "m-1.st" in first["shards"] and "m-1.st" in last["shards"]  # embedding and head at the two ends
+    assert "m-1.st" not in plan["stages"][1]["shards"]
+    assert last["shards"][-1] == "m-9.st"
+    assert "--split %s" % ",".join(map(str, plan["split"])) in planner.plan_table(plan)
+
+
+def test_a_dense_model_that_does_not_fit_still_has_no_plan():
+    info = tiny_info()
+    for k in ("experts", "top_k", "expert_bytes", "moe_layers", "dense_bytes_per_layer"):
+        info.pop(k)
+    nodes = {"a": node(200 * MB), "b": node(300 * MB)}
+    assert planner.plan_placement(nodes, links(nodes), info, ctx_tokens=16)["mode"] == "none"
+
+
+def test_a_moe_that_fits_stays_a_resident_pipeline():
+    info = tiny_info()
+    nodes = {"a": node(10 * GB)}
+    assert planner.plan_placement(nodes, links(nodes), info, ctx_tokens=16)["mode"] == "replica"
+
+
+def test_the_stream_split_is_the_cheapest_split():
+    info = tiny_info(layers=9)
+    free, ms, bps = [700 * MB, 250 * MB, 400 * MB], [3.0, 1.0, 2.0], [2e9, 0.5e9, 1e9]
+    caps = [planner.stream_layers(f, info, 16) for f in free]
+
+    def cost(split):
+        return sum(n * ms[r] + 1000 * planner.stream_bytes_per_token(free[r], n, info, 16) / bps[r]
+                   for r, n in enumerate(split))
+
+    split = planner.choose_stream_split(ms, free, caps, bps, info, 16)
+    every = [s for s in itertools.product(range(1, 10), repeat=3)
+             if sum(s) == 9 and all(n <= c for n, c in zip(s, caps))]
+    assert abs(cost(split) - min(cost(s) for s in every)) < 1e-9
+    assert planner.choose_stream_split(ms, free, [1, 1, 1], bps, info, 16) is None
+
+
+def test_the_hub_index_names_the_shards_and_is_optional():
+    ref = "example/moe"
+    base = "https://huggingface.co/"
+    files = {base + ref + "/resolve/main/config.json": json.dumps(ERGO).encode(),
+             base + "api/models/" + ref + "?blobs=true":
+                 json.dumps({"siblings": [{"rfilename": "model-00001-of-00001.safetensors", "size": 10 ** 12}]}).encode()}
+
+    def fetch(url):
+        if url not in files:
+            raise OSError(url)
+        return files[url]
+    assert "weight_map" not in planner.model_info_or_hub(ref, fetch)
+    files[base + ref + "/resolve/main/model.safetensors.index.json"] = json.dumps(
+        {"weight_map": {"layers.0.w": "model-00001-of-00001.safetensors"}}).encode()
+    assert planner.model_info_or_hub(ref, fetch)["weight_map"] == {"layers.0.w": "model-00001-of-00001.safetensors"}
+
+
+def test_the_embedding_goes_to_the_smallest_node_that_can_hold_it_and_the_head_to_rank_0():
+    info = dict(tiny_info(), embed_bytes=300 * MB, head_bytes=100 * MB)
+    nodes = {"big": node(600 * MB), "mid": node(450 * MB), "tiny": node(250 * MB)}
+    plan = planner.plan_placement(nodes, links(nodes), info, ctx_tokens=16)
+    assert plan["mode"] == "stream"
+    # tiny cannot hold the 300 MB embedding beside a layer, so mid is the first stage (the last rank)
+    assert [s["node"] for s in plan["stages"]] == ["big", "tiny", "mid"]
+    assert plan["stages"][-1]["layers"][0] == 0
+    small = {"big": node(900 * MB), "tiny": node(250 * MB)}
+    assert planner.plan_placement(small, links(small), dict(info, embed_bytes=900 * MB), ctx_tokens=16)["mode"] == "none"
+
+
+def test_ergo_charges_its_float32_embedding_and_bfloat16_head():
+    info = planner._info("Amazon-FMR/Ergo", None, dict(ERGO, vocab_size=262144), 625993710592)
+    assert (info["embed_bytes"], info["head_bytes"]) == (262144 * 8192 * 4, 262144 * 8192 * 2)
