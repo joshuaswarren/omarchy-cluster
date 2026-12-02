@@ -15,22 +15,33 @@ import statistics
 import time
 
 STAGE_KEYS = ("prompt", "decode")
+# Exchanges a served token makes per stage boundary: the activation to the next stage, the forward's all_gather of the
+# hidden state (the Ergo class), and rank 0 sharing the sampled token (rank._share_token).
+EXCHANGES_PER_BOUNDARY = 3
 
 
 def combine(stages, hop_ms=0.0):
-    """The pipeline's numbers from one report per stage (any order; rank 0 runs the last layers)."""
-    if len({s["rank"] for s in stages}) != len(stages):
-        raise ValueError("two reports for one rank")
+    """The pipeline's numbers from one report per rank of one split (any order; rank 0 runs the last layers).
+    hop_ms is one exchange's latency between two nodes; a prompt's activations cost more than that to move, so the
+    prefill hop is a lower bound."""
+    splits = {tuple(s.get("split") or ()) for s in stages}
+    if len(splits) != 1 or not next(iter(splits)):
+        raise ValueError("stage reports must come from one model split (bench --model --split), got %s" % splits)
+    split = next(iter(splits))
+    if sorted(s["rank"] for s in stages) != list(range(len(split))):
+        raise ValueError("need one report for each rank 0..%d of split %s, got ranks %s"
+                         % (len(split) - 1, list(split), sorted(s["rank"] for s in stages)))
     for k in STAGE_KEYS:
         if len({s[k] for s in stages}) != 1:
             raise ValueError("stages ran different %s lengths: %s" % (k, [s[k] for s in stages]))
-    hops = (len(stages) - 1) * hop_ms / 1000.0
+    hops = (len(stages) - 1) * EXCHANGES_PER_BOUNDARY * hop_ms / 1000.0
     prefill = sum(s["prefill_s"] for s in stages) + hops
     decode = sum(s["decode_s_per_token"] for s in stages) + hops
     slowest = max(stages, key=lambda s: s["decode_s_per_token"])
-    return {"stages": len(stages), "layers": sum(s["layers"] for s in stages), "prompt": stages[0]["prompt"],
-            "hop_ms": hop_ms, "prefill_s": prefill, "prefill_tok_s": stages[0]["prompt"] / prefill,
-            "decode_s_per_token": decode, "decode_tok_s": 1.0 / decode, "slowest_stage": slowest["rank"],
+    return {"stages": len(stages), "split": list(split), "layers": sum(s["layers"] for s in stages),
+            "prompt": stages[0]["prompt"], "hop_ms": hop_ms, "prefill_s": prefill,
+            "prefill_tok_s": stages[0]["prompt"] / prefill, "decode_s_per_token": decode, "decode_tok_s": 1.0 / decode,
+            "slowest_stage": slowest["rank"],
             "decode_read_share": sum(s["decode_read_s_per_token"] for s in stages) / decode}
 
 
@@ -51,8 +62,12 @@ def _read_totals(caches):
 
 
 def run(layers, caches, hidden, prompt, decode, seed=0, mask="causal"):
-    """Time `prompt` hidden states through the layers, then `decode` single-token steps; `caches` are the KV caches."""
+    """Time `prompt` hidden states through the layers in one forward, then `decode` single-token steps; `caches` are the
+    KV caches. Decode reports the median step and the median step's read time. The prefill includes first-call kernel
+    compiles."""
     import mlx.core as mx
+    if decode < 1 or prompt < 1:
+        raise ValueError("prompt and decode need at least one token")
     streamed = _expert_caches(layers)
     key = mx.random.key(seed)
     dtype = mx.float32
@@ -70,27 +85,33 @@ def run(layers, caches, hidden, prompt, decode, seed=0, mask="causal"):
     out = forward(x, mask if prompt > 1 else None)
     prefill_s = time.perf_counter() - t
     r1 = _read_totals(streamed)
-    steps, checksum = [], float(mx.sum(out.astype(mx.float32)).item())
+    steps, step_reads, checksum = [], [], float(mx.sum(out.astype(mx.float32)).item())
     for i in range(decode):
         x = mx.random.normal((1, 1, hidden), key=mx.random.key(seed + 1 + i)).astype(dtype)
         mx.eval(x)
+        before = _read_totals(streamed)[0]
         t = time.perf_counter()
         out = forward(x, None)
         steps.append(time.perf_counter() - t)
+        step_reads.append(_read_totals(streamed)[0] - before)
         checksum += float(mx.sum(out.astype(mx.float32)).item())
     r2 = _read_totals(streamed)
+    step = statistics.median(steps)
     return {"layers": len(layers), "prompt": prompt, "decode": decode, "prefill_s": prefill_s,
-            "prefill_tok_s": prompt / prefill_s, "decode_s_per_token": statistics.median(steps),
-            "decode_tok_s": 1.0 / statistics.median(steps), "prefill_read_s": r1[0] - r0[0],
-            "decode_read_s_per_token": (r2[0] - r1[0]) / max(decode, 1), "reads": r2[1] - r0[1],
-            "read_bytes": r2[2] - r0[2], "checksum": checksum}
+            "prefill_tok_s": prompt / prefill_s, "decode_s_per_token": step, "decode_tok_s": 1.0 / step,
+            "prefill_read_s": r1[0] - r0[0], "decode_read_s_per_token": statistics.median(step_reads),
+            "reads": r2[1] - r0[1], "read_bytes": r2[2] - r0[2], "checksum": checksum}
 
 
 def drop_page_cache(paths):
-    """Evict the files' clean pages, so the next reads come from the disk (posix_fadvise; needs no root)."""
+    """Evict the files' pages, so the next reads come from the disk (posix_fadvise; needs no root). Each file is synced
+    first: Linux keeps dirty pages, so a file copied in just before the run would stay cached."""
+    if not hasattr(os, "posix_fadvise"):
+        raise OSError("--cold needs posix_fadvise, which this platform (%s) lacks" % os.uname().sysname)
     for p in paths:
         fd = os.open(p, os.O_RDONLY)
         try:
+            os.fsync(fd)
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         finally:
             os.close(fd)
@@ -136,10 +157,6 @@ def dry_stage(path, layers, experts, top_k, hidden, inter, capacity, seed=0):
         mx.save_safetensors(os.path.join(path, name), tensors)
         files.append(os.path.join(path, name))
         weight_map.update({k: name for k in tensors})
-    for f in files:  # written pages are dirty until synced, and a dirty page cannot be dropped
-        fd = os.open(f, os.O_RDONLY)
-        os.fsync(fd)
-        os.close(fd)
     ex.stream_experts(stage, path, weight_map, capacity, top_k)
     expert_bytes = (inter * hidden // 2) + (inter * hidden // 32)  # MXFP4 codes and one E8M0 scale per 32
     return stage, files, expert_bytes
@@ -167,10 +184,25 @@ class _Group:
         return self._size
 
 
+# mlx-lm's stream_generate prefills in chunks of this many tokens; one forward times one chunk as serve runs it.
+PREFILL_CHUNK = 2048
+
+
 def stage(model_dir, split, rank_index, prompt=64, decode=8, seed=0, free_gb=None, cold=False):
     """This node's stage of `split` (layers per rank in rank order; rank 0 runs the last layers), loaded as a serve
     rank loads it, and timed. free_gb sets the memory budget the rank sizes its expert cache from (default: the node's
     free memory)."""
+    import json
+    if not 0 <= rank_index < len(split):
+        raise ValueError("rank %d is not a rank of split %s" % (rank_index, list(split)))
+    if cold and not hasattr(os, "posix_fadvise"):
+        raise OSError("--cold needs posix_fadvise, which this platform (%s) lacks" % os.uname().sysname)
+    with open(os.path.join(model_dir, "config.json")) as f:
+        cfg = json.load(f)
+    window = cfg.get("local_attention_window") or cfg.get("text_config", {}).get("local_attention_window")
+    cap = min(PREFILL_CHUNK, window or PREFILL_CHUNK)
+    if prompt > cap:  # every layer gets a plain causal mask: past the window, sliding layers would attend too far
+        raise ValueError("--prompt %d is over %d (the sliding window or one prefill chunk)" % (prompt, cap))
     import mlx.core as mx
     from pathlib import Path
     from mlx_lm.models.pipeline import PipelineMixin

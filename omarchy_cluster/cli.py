@@ -1165,6 +1165,8 @@ def cmd_bench(args):
     """Time a stage of a streamed MoE split (or a dry stage of random weights), or combine stage reports into the
     pipeline's prefill and decode tok/s. Prints one JSON object."""
     from . import bench
+    if args.decode < 1 or args.prompt < 1:  # checked before a model load that can take minutes
+        sys.exit("bench needs --prompt and --decode of at least 1")
     if args.combine:
         stages = []
         for path in args.combine:
@@ -1467,7 +1469,8 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--cold", action="store_true", help="drop the expert files from the page cache before the run")
     p.add_argument("--combine", nargs="+", metavar="REPORT", help="stage reports (each the JSON line bench printed)")
-    p.add_argument("--hop-ms", type=float, default=0.0, help="combine: one activation hop between stages, in ms")
+    p.add_argument("--hop-ms", type=float, default=0.0,
+                   help="combine: one exchange between two nodes, in ms (a token makes 3 per stage boundary)")
     p.set_defaults(fn=cmd_bench)
 
     p = sub.add_parser("hub", help="run the heartbeat hub")

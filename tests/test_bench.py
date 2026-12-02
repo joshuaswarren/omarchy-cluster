@@ -10,27 +10,31 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from omarchy_cluster import bench  # noqa: E402
 
 
-def stage(rank, prefill_s, decode_s, read_s):
-    return {"rank": rank, "layers": 4, "prompt": 64, "decode": 8, "prefill_s": prefill_s,
+def stage(rank, prefill_s, decode_s, read_s, split=(32, 32)):
+    return {"rank": rank, "split": list(split), "layers": 4, "prompt": 64, "decode": 8, "prefill_s": prefill_s,
             "decode_s_per_token": decode_s, "prefill_read_s": read_s, "decode_read_s_per_token": read_s / 8}
 
 
 def test_combine_adds_every_stage_and_each_hop():
     got = bench.combine([stage(0, 2.0, 0.5, 0.8), stage(1, 6.0, 1.5, 4.0)], hop_ms=10.0)
-    # one request crosses both stages in turn: 2 + 6 s plus one hop; decode 0.5 + 1.5 s plus one hop a token
-    assert got["prefill_s"] == pytest.approx(8.01)
-    assert got["prefill_tok_s"] == pytest.approx(64 / 8.01)
-    assert got["decode_s_per_token"] == pytest.approx(2.01)
-    assert got["decode_tok_s"] == pytest.approx(1 / 2.01)
+    # one request crosses both stages in turn: 2 + 6 s plus the boundary's 3 exchanges; decode 0.5 + 1.5 s plus 3
+    assert got["prefill_s"] == pytest.approx(8.03)
+    assert got["prefill_tok_s"] == pytest.approx(64 / 8.03)
+    assert got["decode_s_per_token"] == pytest.approx(2.03)
+    assert got["decode_tok_s"] == pytest.approx(1 / 2.03)
     assert got["slowest_stage"] == 1
-    assert got["decode_read_share"] == pytest.approx((0.1 + 0.5) / 2.01)
+    assert got["decode_read_share"] == pytest.approx((0.1 + 0.5) / 2.03)
 
 
-def test_combine_refuses_stages_of_different_runs():
+def test_combine_refuses_stages_of_different_runs_or_a_partial_pipeline():
     with pytest.raises(ValueError):
         bench.combine([stage(0, 1, 1, 0), dict(stage(1, 1, 1, 0), prompt=32)])
     with pytest.raises(ValueError):
         bench.combine([stage(0, 1, 1, 0), stage(0, 1, 1, 0)])
+    with pytest.raises(ValueError):  # ranks 0 and 2 of a three-rank split are not a pipeline
+        bench.combine([stage(0, 1, 1, 0, (20, 20, 24)), stage(2, 1, 1, 0, (20, 20, 24))])
+    with pytest.raises(ValueError):
+        bench.combine([stage(0, 1, 1, 0), stage(1, 1, 1, 0, (30, 34))])
 
 
 def test_dry_stage_times_prefill_decode_and_expert_reads(tmp_path):
