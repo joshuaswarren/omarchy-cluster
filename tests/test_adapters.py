@@ -38,5 +38,23 @@ def test_a_package_that_has_nothing_to_add_returns_false(tmp_path, monkeypatch):
 
 def test_a_missing_package_is_not_an_error(monkeypatch):
     monkeypatch.delenv("OMARCHY_MLX_SERVE", raising=False)
-    monkeypatch.setitem(sys.modules, "mlx_omarchy_muse", None)  # makes `import mlx_omarchy_muse` raise ImportError
+    for name in adapters.PACKAGES:
+        monkeypatch.setitem(sys.modules, name, None)  # makes `import <name>` raise ImportError
     assert adapters.register_adapters() is False
+
+
+def test_every_adapter_package_is_registered(tmp_path, monkeypatch):
+    """Muse and Ergo both live in omarchy-mlx's serve directory; one serve path registers both."""
+    for name in adapters.PACKAGES:
+        pkg = tmp_path / name
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text(
+            "import os\n"
+            "def register():\n"
+            "    open(os.path.join(os.path.dirname(__file__), 'called'), 'w').close()\n"
+            "    return %r\n" % (name == "mlx_omarchy_ergo"))
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setenv("OMARCHY_MLX_SERVE", str(tmp_path))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    assert adapters.register_adapters() is True
+    assert all((tmp_path / name / "called").exists() for name in adapters.PACKAGES)

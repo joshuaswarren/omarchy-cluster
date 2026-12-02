@@ -32,7 +32,7 @@ can hold the model, start there and measure before adding nodes.
 
 | Engine | Models | Gateway machine | Layer nodes |
 |---|---|---|---|
-| `--engine mlx` (default) | mlx-lm pipeline families: `deepseek_v2`/`v3`, `glm4_moe`, `glm4_moe_lite`, `ministral3`; `qwen2`/`qwen3` run on one node (`--stages 1`); Muse Spark Open through the omarchy-mlx adapter | any node | macOS Macs (Metal, stock MLX) and Omarchy M+ Macs (Vulkan through omarchy-mlx) |
+| `--engine mlx` (default) | mlx-lm pipeline families: `deepseek_v2`/`v3`, `glm4_moe`, `glm4_moe_lite`, `ministral3`; `qwen2`/`qwen3` run on one node (`--stages 1`); Muse Spark Open and Amazon Ergo (MXFP4, MXFP8, BF16 releases) through the omarchy-mlx adapters | any node | macOS Macs (Metal, stock MLX) and Omarchy M+ Macs (Vulkan through omarchy-mlx) |
 | `--engine llamacpp` | GGUF models supported by your llama.cpp build | the machine with the GGUF | llama.cpp RPC servers: Metal on macOS, Vulkan or CPU on Omarchy Linux, CUDA or CPU elsewhere, an iPhone over USB (`ios/`) |
 | `--engine sushi` | Sushi format (EXL3 experts), greedy only | the Sushi host (single host, Metal or the Vulkan fallback) | not sharded |
 | `--engine joint` | same GGUF as `--engine llamacpp` on two llama-servers | the decode machine | not sharded: a llama-server on another host runs prefill and hands the slot KV over through the node agents; this host's llama-server decodes |

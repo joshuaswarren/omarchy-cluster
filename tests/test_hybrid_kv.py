@@ -102,6 +102,13 @@ def test_window_pattern_marks_sliding_layers_only_when_both_keys_are_present():
     assert planner.window_pattern(dict(muse_text(), layer_types=["sliding_attention"] * 3)) == ([False] * 8, 0)
 
 
+def test_ergo_marks_every_nth_layer_global_and_the_rest_windowed():
+    """Ergo's released config has no layer_types: every 4th layer is global, the rest keep a 512-token window."""
+    ergo = {"num_hidden_layers": 8, "global_attention_every_n_layers": 4, "local_attention_window": 512}
+    assert planner.window_pattern(ergo) == ([True, True, True, False] * 2, 512)
+    assert planner.window_pattern(dict(ergo, local_attention_window=None)) == ([False] * 8, 0)
+
+
 def test_a_window_layer_is_charged_its_window_not_the_context(tmp_path):
     info = write_model(tmp_path, muse_text(), nested=True)
     assert info["kv_window"] == 2048 and info["kv_layers"] == 8  # window layers still grow a cache

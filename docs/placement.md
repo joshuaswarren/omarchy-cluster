@@ -92,6 +92,14 @@ on Metal and Vulkan alike). Point every rank at it with
 rank registers the adapter before it loads the model. Nothing changes when the
 variable is unset or the package is absent.
 
+Amazon Ergo (`model_type` `ergo`) loads the same way, through omarchy-mlx's
+`serve/mlx_omarchy_ergo`. It reads the released shards as they are: the MXFP4
+and MXFP8 routed experts stay packed. A rank loads only its own layers and, as
+rank 0 samples for the whole split, drops what it never reads: every rank but
+the first stage skips the 8.6 GB embedding and every rank but 0 skips the 4.3 GB
+output head. The full MXFP4 release is 626 GB: about 9.1 GB per MoE layer, and
+every 4th layer keeps a full-context KV cache while the rest keep 512 tokens.
+
 ## llama.cpp engine
 
 `serve --engine llamacpp` (see `omarchy_cluster/llamacpp_engine.py`):
