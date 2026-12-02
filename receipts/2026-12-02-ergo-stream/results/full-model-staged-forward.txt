@@ -1,0 +1,80 @@
+rank streams the routed experts of 4 layers, 14 resident per layer
+stage 4: layers 0-4 loaded in 25.7 s, RSS 12.10 GB
+  layer 0: 0.85 s, distinct experts read 0
+  layer 1: 5.24 s, distinct experts read 34
+  layer 2: 10.23 s, distinct experts read 33
+  layer 3: 13.50 s, distinct experts read 35
+  layer 4: 9.66 s, distinct experts read 31
+stage 4 peak RSS 13.91 GB
+rank streams the routed experts of 15 layers, 8 resident per layer
+stage 3: layers 5-19 loaded in 19.8 s, RSS 8.62 GB
+  layer 5: 3.74 s, distinct experts read 26
+  layer 6: 3.96 s, distinct experts read 31
+  layer 7: 4.24 s, distinct experts read 28
+  layer 8: 4.37 s, distinct experts read 25
+  layer 9: 4.07 s, distinct experts read 24
+  layer 10: 3.82 s, distinct experts read 26
+  layer 11: 4.76 s, distinct experts read 26
+  layer 12: 4.18 s, distinct experts read 25
+  layer 13: 4.38 s, distinct experts read 29
+  layer 14: 4.21 s, distinct experts read 25
+  layer 15: 8.51 s, distinct experts read 28
+  layer 16: 10.43 s, distinct experts read 26
+  layer 17: 11.55 s, distinct experts read 24
+  layer 18: 12.84 s, distinct experts read 30
+  layer 19: 13.06 s, distinct experts read 26
+stage 3 peak RSS 13.15 GB
+rank streams the routed experts of 15 layers, 8 resident per layer
+stage 2: layers 20-34 loaded in 19.4 s, RSS 8.63 GB
+  layer 20: 3.91 s, distinct experts read 21
+  layer 21: 3.88 s, distinct experts read 24
+  layer 22: 3.93 s, distinct experts read 22
+  layer 23: 4.17 s, distinct experts read 25
+  layer 24: 4.57 s, distinct experts read 30
+  layer 25: 4.02 s, distinct experts read 23
+  layer 26: 4.12 s, distinct experts read 25
+  layer 27: 4.13 s, distinct experts read 25
+  layer 28: 3.55 s, distinct experts read 22
+  layer 29: 3.70 s, distinct experts read 25
+  layer 30: 3.97 s, distinct experts read 23
+  layer 31: 4.54 s, distinct experts read 23
+  layer 32: 3.68 s, distinct experts read 22
+  layer 33: 4.18 s, distinct experts read 27
+  layer 34: 3.93 s, distinct experts read 28
+stage 2 peak RSS 13.60 GB
+rank streams the routed experts of 15 layers, 8 resident per layer
+stage 1: layers 35-49 loaded in 19.1 s, RSS 8.63 GB
+  layer 35: 4.75 s, distinct experts read 29
+  layer 36: 4.15 s, distinct experts read 26
+  layer 37: 4.66 s, distinct experts read 27
+  layer 38: 4.15 s, distinct experts read 26
+  layer 39: 4.70 s, distinct experts read 29
+  layer 40: 4.10 s, distinct experts read 28
+  layer 41: 5.29 s, distinct experts read 33
+  layer 42: 3.45 s, distinct experts read 24
+  layer 43: 4.48 s, distinct experts read 24
+  layer 44: 4.38 s, distinct experts read 24
+  layer 45: 4.73 s, distinct experts read 30
+  layer 46: 4.44 s, distinct experts read 30
+  layer 47: 8.83 s, distinct experts read 28
+  layer 48: 11.83 s, distinct experts read 28
+  layer 49: 9.77 s, distinct experts read 27
+stage 1 peak RSS 12.71 GB
+rank streams the routed experts of 14 layers, 1 resident per layer
+stage 0: layers 50-63 loaded in 26.9 s, RSS 12.25 GB
+  layer 50: 3.68 s, distinct experts read 23
+  layer 51: 4.37 s, distinct experts read 23
+  layer 52: 4.10 s, distinct experts read 30
+  layer 53: 4.12 s, distinct experts read 27
+  layer 54: 4.71 s, distinct experts read 29
+  layer 55: 5.11 s, distinct experts read 31
+  layer 56: 4.57 s, distinct experts read 31
+  layer 57: 4.57 s, distinct experts read 29
+  layer 58: 4.82 s, distinct experts read 30
+  layer 59: 4.87 s, distinct experts read 31
+  layer 60: 3.89 s, distinct experts read 29
+  layer 61: 4.47 s, distinct experts read 30
+  layer 62: 4.50 s, distinct experts read 32
+  layer 63: 5.23 s, distinct experts read 32
+prompt 'The capital of France is' -> next token ' Paris'; top 5 [' Paris', ' a', ' the', ' in', ' not']
+stage 0 peak RSS 13.63 GB

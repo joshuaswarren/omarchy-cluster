@@ -1,0 +1,4 @@
+layers streaming: 7 of 8
+streamed == resident (bitwise): True max abs diff: 0.0
+streamed vs transformers reference max abs: 5.0067901611328125e-06
+fc1 expert reads over 24 tokens x 7 layers: 49

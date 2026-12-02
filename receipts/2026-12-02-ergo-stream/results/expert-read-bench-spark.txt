@@ -1,0 +1,9 @@
+3.22 7.28 12.00 2/787 1832339
+layer 1: 285212672 bytes in 0.583 s = 489 MB/s
+layer 10: 285212672 bytes in 0.584 s = 488 MB/s
+layer 20: 285212672 bytes in 0.653 s = 437 MB/s
+layer 30: 285212672 bytes in 0.577 s = 495 MB/s
+layer 40: 285212672 bytes in 0.582 s = 490 MB/s
+layer 50: 285212672 bytes in 0.586 s = 487 MB/s
+layer 60: 285212672 bytes in 0.581 s = 491 MB/s
+all: 482 MB/s; per MoE layer 0.592 s -> 63 layers 37.3 s/token if nothing is resident

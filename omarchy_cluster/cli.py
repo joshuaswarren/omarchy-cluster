@@ -549,7 +549,15 @@ def _explicit_plan(args):
         sys.exit("--split %s does not cover the model's %d layers" % (args.split, info["layers"]))
     stages = []
     for r, (name, count) in enumerate(zip(names, counts)):
-        cap = planner.max_layers(found[name]["memory_free_bytes"], info, args.ctx)
+        free = found[name]["memory_free_bytes"]
+        # a rank of a pipeline streams the routed experts it cannot hold (rank._stream_short_layers), beside the tables
+        # it holds (the rank prunes with MLX_OMARCHY_PIPELINE_PRUNE=1 by default); one rank does not stream
+        if len(names) > 1:
+            env = _name_values(getattr(args, "rank_env", None), "--rank-env")
+            prune = env.get("MLX_OMARCHY_PIPELINE_PRUNE", "1") == "1"  # the rank's default (_sharded_load)
+            cap = planner.stage_cap(free - planner.table_bytes(info, r, len(names), prune) / 0.9, info, args.ctx)
+        else:
+            cap = planner.max_layers(free, info, args.ctx)
         first = sum(counts[r + 1:])
         print("rank %d  %-16s layers %d-%d (%d), free memory holds %d" % (r, name, first, first + count - 1, count, cap))
         stages.append({"node": name, "max_layers": cap})
@@ -560,6 +568,11 @@ def _explicit_plan(args):
             print("OVERRIDE: %s holds %d layers, the planner's 90 percent rule allows %d" % (name, held, cap))
         elif held > cap:
             sys.exit("%s: %d layers do not fit its free memory (it holds %d)" % (name, held, cap))
+        if info.get("stream") and names.count(name) > 1 and held > planner.max_layers(
+                found[name]["memory_free_bytes"], info, args.ctx):
+            # each streaming rank sizes its expert cache from the node's whole free memory
+            sys.exit("%s: %d layers on %d ranks exceed what it holds resident, and ranks that stream experts need a "
+                     "node each" % (name, held, names.count(name)))
     return {"mode": "pipeline" if len(stages) > 1 else "replica", "model": info["ref"], "layers": info["layers"],
             "ctx_tokens": args.ctx, "stages": stages, "boundaries": [], "decode_tail": names[0]}
 
@@ -583,6 +596,9 @@ def cmd_serve(args):
     if plan["mode"] == "none":
         sys.exit("no feasible plan")
     stages = plan["stages"]
+    if plan["mode"] == "stream" and not explicit:
+        sys.exit("a stream plan needs its split: serve --rank-env MLX_OMARCHY_PIPELINE_PRUNE=1 --nodes %s --split %s"
+                 % (",".join(s["node"] for s in stages), ",".join(str(n) for n in plan["split"])))
     if len(stages) > 2 and not explicit:
         sys.exit("more than 2 ranks needs --nodes in rank order and --split (rank 0 runs the last layers)")
     hostfile = os.path.expanduser("~/.local/state/omarchy-cluster/ring-hostfile.json")

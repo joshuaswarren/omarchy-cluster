@@ -1,0 +1,11 @@
+rank streams the routed experts of 8 layers, 5 resident per layer
+load 18.4 s, peak RSS 8.84 GB
+step 0: 8.67 s through 8 layers (4.82 s of it reading experts), fc1 expert reads so far 64, finite True
+  checksum 2.723723
+step 1: 8.22 s through 8 layers (4.05 s of it reading experts), fc1 expert reads so far 121, finite True
+  checksum 101.047134
+step 2: 8.81 s through 8 layers (3.80 s of it reading experts), fc1 expert reads so far 175, finite True
+  checksum 218.918457
+step 3: 8.42 s through 8 layers (3.89 s of it reading experts), fc1 expert reads so far 230, finite True
+  checksum 29.736816
+peak RSS 10.82 GB

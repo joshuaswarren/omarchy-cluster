@@ -162,3 +162,24 @@ def test_a_rank_refuses_an_index_with_a_missing_layer_or_its_shard_file(tmp_path
     with pytest.raises(FileNotFoundError, match="model-00007"):
         rank._sharded_load(str(d), FakeGroup(0, 2), counts=[3, 5])
     rank._sharded_load(str(d), FakeGroup(1, 2), counts=[3, 5])  # rank 1 holds layers 0-4 and never reads that file
+
+
+def test_a_rank_short_of_memory_streams_its_experts_and_matches_a_direct_load(tmp_path, fresh_pipeline, monkeypatch):
+    from mlx_lm.utils import load_model
+    from omarchy_cluster import facts
+    weights = _ergo()
+    d = _ergo_checkpoint(tmp_path, weights)
+    from omarchy_cluster import planner
+    info = rank._split_info(str(d))
+    free = 100_000
+    while planner.stream_layers(free - planner.table_bytes(info, 0, 1) / 0.9, info) < 8:
+        free += 100_000  # the least memory that serves the 8 layers with their experts streamed
+    assert planner.max_layers(free, info) < 8
+    monkeypatch.setattr(facts, "memory_free_bytes", lambda: free)
+    model, _, _, _ = rank._sharded_load(str(d), FakeGroup(0, 1), counts=[8])
+    streamed = [layer.mlp.switch_mlp.fc1 for layer in model.model.layers[1:]]
+    assert all(type(fc).__name__ == "StreamedSwitchLinear" for fc in streamed)
+    direct, _ = load_model(d)
+    ids = mx.array(weights.make_weights()[2].tolist())[None]
+    np.testing.assert_array_equal(np.array(model(ids)), np.array(direct(ids)))
+    assert sum(fc.cache.reads for fc in streamed) > 0

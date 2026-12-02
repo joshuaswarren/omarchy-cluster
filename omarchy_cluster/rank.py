@@ -150,13 +150,44 @@ def _sharded_load(model_ref, group, counts=None):
     layer_ms = None
     if not counts:
         counts, layer_ms = _measured_split(model_ref, group)
-    PipelineMixin.pipeline = lambda self, g: _pipeline_split(self, g, counts)
+
+    def pipeline(self, g):
+        _pipeline_split(self, g, counts)
+        _stream_short_layers(self, model_ref)
+    PipelineMixin.pipeline = pipeline
     # rank 0 samples and shares the token (_share_token), so the Ergo adapter may drop the embedding and head a rank never
     # reads. It reads this at split time; the Muse adapter reads it at register time, above, so Muse keeps everything.
     os.environ.setdefault("MLX_OMARCHY_PIPELINE_PRUNE", "1")
     model, tokenizer = _pipeline_load(model_ref, group)
     _share_token(model)
     return model, tokenizer, counts, layer_ms
+
+
+def _stream_short_layers(inner, model_ref):
+    """When this rank's layers do not fit its free memory and the model's routed experts are quantized, leave them in
+    the checkpoint and read them as the router picks them (experts.py), within the planner's resident budget. Runs
+    inside the split, before the load evaluates the parameters, so the experts are never loaded whole. Only an
+    explicit split (serve --nodes --split) gives a rank more layers than its memory holds; the measured split does not.
+    Returns the layers that stream."""
+    from . import experts, facts, planner
+    info = _split_info(model_ref)
+    held = [layer for layer in inner.layers if layer is not None]
+    free = facts.memory_free_bytes()
+    if not info.get("stream") or not info.get("weight_map") or len(held) <= planner.max_layers(free, info):
+        return 0
+    # The tables this rank holds come out of the budget (ErgoModel.pipeline prunes the others with
+    # MLX_OMARCHY_PIPELINE_PRUNE=1, after this hook).
+    prune = os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") == "1"
+    free -= planner.table_bytes(info, inner.pipeline_rank, inner.pipeline_size, prune) / 0.9
+    if planner.stream_layers(free, info) < len(held):
+        raise RuntimeError("%d layers do not fit this rank's free memory even with their experts streamed (it holds %d)"
+                           % (len(held), planner.stream_layers(free, info)))
+    moe = sum(1 for layer in held if hasattr(getattr(layer, "mlp", None), "switch_mlp")) or 1
+    per_layer = planner.resident_experts(free, len(held), info) // moe
+    n = experts.stream_experts(inner.layers, info["path"], info["weight_map"], per_layer, info["top_k"])
+    if n:
+        print("rank streams the routed experts of %d layers, %d resident per layer" % (n, per_layer), flush=True)
+    return n
 
 
 def _check_rank_files(path, n_layers, start, end):

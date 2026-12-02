@@ -1,0 +1,5 @@
+== rank 0: DGX Spark, stock mlx (CPU wheel)
+rank 0 of 2, mlx 0.32.5
+== rank 1: 13-inch M1, Omarchy, mlx-omarchy venv
+rank 1 of 2, mlx 0.32.4.dev202610292155+42b30a2d
+round trip of 32768 bytes: median 1.482 ms, min 0.440 ms over 200; payload intact True

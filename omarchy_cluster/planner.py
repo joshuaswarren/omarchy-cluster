@@ -181,7 +181,11 @@ def model_info_from_index(path, ref):
 def _with_map(info, index):
     """info with the index's weight_map, which names each stage's checkpoint files, when the index has one."""
     wm = index.get("weight_map") if isinstance(index, dict) else None
-    return dict(info, weight_map=wm) if isinstance(wm, dict) else info
+    if not isinstance(wm, dict):
+        return info
+    from . import experts
+    # stream only experts the streamer can find in the checkpoint
+    return dict(info, weight_map=wm, stream=bool(info.get("stream") and experts.expert_index(wm)))
 
 
 HUB = "https://huggingface.co"
