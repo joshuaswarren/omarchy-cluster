@@ -177,3 +177,19 @@ def test_layer_shards_match_nested_layer_names():
     wm = {"model.language_model.layers.3.mlp.w": "a", "model.language_model.embed.w": "e", "lm_head.w": "e"}
     assert planner.layer_shards(wm, 3, 3, 8) == ["a"]
     assert planner.layer_shards(wm, 0, 3, 8) == ["a", "e"]
+
+
+def test_a_node_too_small_for_a_streamed_layer_is_left_out():
+    nodes = {"big": node(600 * MB), "mid": node(400 * MB)}
+    plan = planner.plan_placement(nodes, links(nodes), tiny_info(), ctx_tokens=16)
+    with_tiny = dict(nodes, tiny=node(10 * MB))
+    again = planner.plan_placement(with_tiny, links(with_tiny), tiny_info(), ctx_tokens=16)
+    assert again["mode"] == "stream" and again["split"] == plan["split"]
+    assert [s["node"] for s in again["stages"]] == ["big", "mid"]
+
+
+def test_a_requested_stage_count_holds_for_a_stream_plan():
+    nodes = {"big": node(600 * MB), "mid": node(400 * MB), "small": node(300 * MB)}
+    assert planner.plan_placement(nodes, links(nodes), tiny_info(), ctx_tokens=16, max_stages=1)["mode"] == "none"
+    plan = planner.plan_placement(nodes, links(nodes), tiny_info(), ctx_tokens=16, max_stages=2)
+    assert plan["mode"] == "stream" and [s["node"] for s in plan["stages"]] == ["big", "mid"]
