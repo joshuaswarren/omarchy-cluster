@@ -8,6 +8,7 @@ class from omarchy-mlx #1549. These runs used MLX on the CPU. No GPU and no Neur
 
 | What | Where | Result | File |
 |---|---|---|---|
+| **The full model, all 64 layers, every routed expert streamed**: 5 pipeline stages run one after another as separate processes (15 GiB budget each), hidden state handed on by file, prompt "The capital of France is" | DGX Spark, CPU MLX, checkpoint on a USB SSD | next token " Paris" (top 5: Paris, a, the, in, not); peak RSS per stage 12.7-13.9 GB against a 626 GB checkpoint; 21-35 distinct experts read per MoE layer for the 6-token prompt | `results/full-model-staged-forward.txt` |
 | Tiny Ergo, every MoE layer streamed, 2 experts read at a time | CPU, mlx 0.32.5 | logits bitwise equal to the resident load; 5.0e-6 from the transformers reference | `results/tiny-ergo-e2e.txt` |
 | Real expert 5 of layer 1 `up_proj`, MXFP4 through `ExpertSource` vs the bf16 release | CPU | correlation 0.9930, relative L2 0.1177 | `results/mxfp4-vs-bf16-expert5.txt` |
 | Rank 0 of a 2-rank split holding real layers 56-63, 12 GiB budget | DGX Spark, CPU MLX, checkpoint on a USB SSD | 8 layers streaming, 5 experts held per layer, peak RSS 10.5-10.8 GB (resident: about 78 GB) | `results/real-layers-56-63-*.txt` |
@@ -24,6 +25,7 @@ cache. The step time includes CPU compute on a shared machine and is not a decod
 - `scripts/e2e_ergo_stream.py`: run from a directory holding the omarchy-mlx checkout as `mlxwt/` and this repo as `wt/`.
 - `scripts/mxfp4_vs_bf16_fetch.py`, then `scripts/mxfp4_vs_bf16_compare.py`: build sparse local copies that hold only
   that expert's bytes, fetched by HTTP range. Delete them after the run.
+- `scripts/full_forward.sh`: the five stages of `scripts/ergo_full_forward.py` (counts 14,15,15,15,5, rank 4 first).
 - `scripts/ab_run.sh`: one arm of the real-layer A/B. It drops the page cache of the rank's shard files
   (`scripts/drop_cache.py`), then runs `scripts/ergo_real_stream.py MODEL_DIR 8 12`.
 - `python3 scripts/expert_read_bench.py MODEL_DIR 1 10 20 30 40 50 60`
