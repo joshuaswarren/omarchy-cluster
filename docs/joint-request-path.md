@@ -49,13 +49,15 @@ client            gateway :8020          joint engine :8031        prefill llama
 
 3. **Joint engine** (`joint_engine.py` `joint_generate`, under the module `_REQUEST_LOCK` because
    the slot file and both servers' slot state are shared) runs five phases and records each one's
-   ms in `telemetry.phases`:
+   ms in `telemetry.phases`. A chat request (`messages`) first becomes one prompt string through the
+   decode server's `POST /apply-template`; both servers then evaluate that same string.
    - **prefill** — `POST {prefill_url}/completion` with `n_predict=1`, `id_slot`, `cache_prompt`.
      The one decoded token is past the prompt prefix; decode-side prefix reuse drops it.
    - **save** — `POST {prefill_url}/slots/<slot>?action=save {filename}` serializes the slot's KV
      into that server's `--slot-save-path` dir.
    - **transfer — the KV-transfer seam.** `transport_kv(name, src, dst)` between `LocalKv` /
-     `AgentKv` endpoints: `shutil.copyfile` when both dirs are local (`path: "loopback"`), else
+     `AgentKv` endpoints: `shutil.copyfile` when both dirs are local (`path: "loopback"`; no copy at
+     all when both servers share one `--slot-save-path` dir), else
      `client._agent_pull` (`GET /v1/kv?name=`) into a tempfile and/or `_agent_push` (`POST
      /v1/kv?name=`) — `path: "lan"`, possibly two hops. The agent side (`agent.py`) serves only
      basenames matching `[A-Za-z0-9._-]{1,128}` under `~/.local/state/omarchy-cluster/kv` (no
