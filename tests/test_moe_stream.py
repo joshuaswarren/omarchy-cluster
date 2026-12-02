@@ -59,13 +59,13 @@ def links(names):
 
 def test_resident_experts_fill_what_the_dense_part_and_kv_leave():
     info = tiny_info()
-    # 4 layers of 600 MB free: 540 MB usable, 80 MB dense, 2 x top_k experts in flight (40 MB), 1 KB of KV;
-    # the 420 MB left less the KV holds 41 experts of 10 MB
-    assert planner.resident_experts(600 * MB, 4, info, 16) == 41
+    # 4 layers of 600 MB free: 540 MB usable, 80 MB dense, 3 x top_k experts in flight (60 MB), 1 KB of KV;
+    # the 400 MB left less the KV holds 39 experts of 10 MB
+    assert planner.resident_experts(600 * MB, 4, info, 16) == 39
     assert planner.resident_experts(10 * GB, 4, info, 16) == 4 * 16  # never more than the layers hold
     assert planner.stream_bytes_per_token(10 * GB, 4, info, 16) == 0
-    # 4 MoE layers hold 64 experts; at 300 MB free 14 are resident, so each layer misses 2 x 50/64 per token
-    assert planner.stream_bytes_per_token(300 * MB, 4, info, 16) == 2 * (64 - 14) / 16 * 10 * MB
+    # 4 MoE layers hold 64 experts; at 300 MB free 12 are resident, so each layer misses 2 x 52/64 per token
+    assert planner.stream_bytes_per_token(300 * MB, 4, info, 16) == 2 * (64 - 12) / 16 * 10 * MB
 
 
 def test_a_moe_that_no_node_set_holds_is_placed_with_streamed_experts():
@@ -147,7 +147,7 @@ def test_the_hub_index_names_the_shards_and_is_optional():
 
 
 def test_the_embedding_goes_to_the_smallest_node_that_can_hold_it_and_the_head_to_rank_0():
-    info = dict(tiny_info(), embed_bytes=300 * MB, head_bytes=100 * MB)
+    info = dict(tiny_info(), embed_bytes=300 * MB, head_bytes=100 * MB, prunes_tables=True)
     nodes = {"big": node(600 * MB), "mid": node(450 * MB), "tiny": node(250 * MB)}
     plan = planner.plan_placement(nodes, links(nodes), info, ctx_tokens=16)
     assert plan["mode"] == "stream"
@@ -193,3 +193,23 @@ def test_a_requested_stage_count_holds_for_a_stream_plan():
     assert planner.plan_placement(nodes, links(nodes), tiny_info(), ctx_tokens=16, max_stages=1)["mode"] == "none"
     plan = planner.plan_placement(nodes, links(nodes), tiny_info(), ctx_tokens=16, max_stages=2)
     assert plan["mode"] == "stream" and [s["node"] for s in plan["stages"]] == ["big", "mid"]
+
+
+def test_a_class_that_does_not_prune_charges_both_tables_to_every_rank():
+    info = dict(tiny_info(), embed_bytes=50 * MB, head_bytes=50 * MB)
+    assert planner.table_bytes(info, 1, 3) == 100 * MB
+    assert planner.table_bytes(dict(info, prunes_tables=True), 1, 3) == 0
+    assert planner.table_bytes(dict(info, prunes_tables=True), 2, 3) == 50 * MB
+    assert planner.table_bytes(dict(info, prunes_tables=True), 1, 3, prune=False) == 100 * MB
+    nodes = {"big": node(600 * MB), "mid": node(400 * MB)}
+    pruned = planner.plan_placement(nodes, links(nodes), dict(info, prunes_tables=True), ctx_tokens=16)
+    both = planner.plan_placement(nodes, links(nodes), info, ctx_tokens=16)
+    assert sum(s["resident_experts"] for s in both["stages"]) < sum(s["resident_experts"] for s in pruned["stages"])
+
+
+def test_affine_tables_are_charged_at_their_quantized_size():
+    cfg = {"model_type": "qwen3_moe", "num_hidden_layers": 4, "hidden_size": 64, "vocab_size": 1000, "num_experts": 8,
+           "num_experts_per_tok": 2, "moe_intermediate_size": 32, "quantization": {"bits": 4, "group_size": 64}}
+    info = planner._info("q", None, cfg, 10 ** 7)
+    assert info["head_bytes"] == info["embed_bytes"] == int(1000 * 64 * 4.5 / 8)
+    assert info["prunes_tables"] is False

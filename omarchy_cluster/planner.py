@@ -64,12 +64,17 @@ def window_pattern(tc):
     if window and isinstance(types, list) and len(types) == total:
         return [t == "sliding_attention" for t in types], window
     return [False] * total, 0
+
+
 # Routed-expert matrices: ReLU^2 experts (Ergo) have up and down only; SwiGLU experts add a gate.
 _EXPERT_MATRICES = {"ergo": 2}
 # Models whose embedding is float32 (Ergo: in its checkpoint and, by its cast_predicate, in memory).
 _FP32_EMBED = {"ergo"}
-# Experts in flight per projection, as top_k multiples: the experts read for a call and their stacked copy.
-IN_FLIGHT = 2
+# Classes that drop the tables a pipeline rank never reads (ErgoModel.pipeline with MLX_OMARCHY_PIPELINE_PRUNE=1).
+_PRUNES_TABLES = {"ergo"}
+# Experts in flight per projection, as top_k multiples: the experts read for a call, their stacked copy, and (measured
+# on a SwitchGLU prefill) the per-chunk outputs and their reassembly.
+IN_FLIGHT = 3
 # Microscaling formats: (bits, group) with one 8-bit scale per group.
 _MX_FORMATS = {"mxfp4": (4, 32), "mxfp8": (8, 32), "nvfp4": (4, 16)}
 DEFAULT_READ_BPS = 2e9  # a node's model-volume read rate when its facts do not report one
@@ -119,13 +124,17 @@ def _info(ref, path, cfg, weights):
     shape = expert_shape(cfg)
     if shape:
         experts, top_k, expert_bytes, moe_layers = shape
-        table = int(tc.get("vocab_size", 0)) * info["hidden"]  # embedding and head entries; bfloat16 on disk
-        fp32 = tc.get("model_type", cfg.get("model_type")) in _FP32_EMBED
+        model_type = tc.get("model_type", cfg.get("model_type"))
+        table = int(tc.get("vocab_size", 0)) * info["hidden"]  # embedding and head entries
+        q = cfg.get("quantization") or {}
+        # mlx affine quantizes the tables with the rest; MX checkpoints keep them bfloat16 (Ergo's embedding float32)
+        head = table * bits_per_weight(cfg) / 8 if "bits" in q else table * 2
+        embed = head if "bits" in q else table * (4 if model_type in _FP32_EMBED else 2)
         info.update(experts=experts, top_k=top_k, expert_bytes=expert_bytes, moe_layers=moe_layers,
-                    embed_bytes=table * (4 if fp32 else 2), head_bytes=table * 2,
+                    embed_bytes=int(embed), head_bytes=int(head), prunes_tables=model_type in _PRUNES_TABLES,
                     stream=bits_per_weight(cfg) < 16,  # experts.py streams quantized experts only
-                    dense_bytes_per_layer=max(weights - moe_layers * experts * expert_bytes - table * (4 if fp32 else 2)
-                                              - table * 2, 0) / max(info["layers"], 1))
+                    dense_bytes_per_layer=max(weights - moe_layers * experts * expert_bytes - embed - head, 0)
+                    / max(info["layers"], 1))
     return info
 
 
@@ -250,6 +259,14 @@ def max_layers(free_bytes, info, ctx_tokens=DEFAULT_CTX_TOKENS, weights_per_laye
                 return n
         return 0
     return max(int(budget // (per_weights + kv_bytes_per_token(info) * ctx_tokens / layers)), 0)
+
+
+def table_bytes(info, rank, size, prune=True):
+    """Bytes of the embedding and head that pipeline rank `rank` of `size` holds: rank 0 alone the head and the last
+    rank alone the embedding when the class prunes them, else both on every rank."""
+    if not (prune and info.get("prunes_tables")):
+        return info.get("embed_bytes", 0) + info.get("head_bytes", 0)
+    return (info.get("head_bytes", 0) if rank == 0 else 0) + (info.get("embed_bytes", 0) if rank == size - 1 else 0)
 
 
 def in_flight_bytes(info):
@@ -501,19 +518,16 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(),
         names = names[:max_stages]
     if not names or names[0] in no_decode:
         return {"mode": "none", "reason": "no decode-eligible nodes"}
-    # With MLX_OMARCHY_PIPELINE_PRUNE=1 rank 0 alone holds the head and the last rank alone the embedding: the
-    # smallest node that can hold the embedding and one layer is the last rank.
-    head, embed = info.get("head_bytes", 0) / 0.9, info.get("embed_bytes", 0) / 0.9  # charged inside the 90 % budget
-    free = {n: nodes[n]["memory_free_bytes"] for n in names}
     if len(names) < 2:  # one rank loads with mlx_lm.load, which reads every expert; streaming runs in the pipeline split
         return {"mode": "none", "reason": "no feasible plan: streamed experts need at least two nodes"}
-    last = next((n for n in reversed(names[1:]) if stream_layers(free[n] - embed, info, ctx_tokens) >= 1), None)
-    if last is None:
-        return {"mode": "none", "reason": "no feasible plan: no node holds the embedding and a layer"}
-    names = [n for n in names if n != last] + [last]
-    free[names[0]] -= head
-    free[last] -= embed
-    free = [free[n] for n in names]
+    if info.get("prunes_tables"):  # the last rank alone holds the embedding: the smallest node that holds it and a layer
+        embed = info.get("embed_bytes", 0) / 0.9  # charged inside the 90 % budget
+        last = next((n for n in reversed(names[1:])
+                     if stream_layers(nodes[n]["memory_free_bytes"] - embed, info, ctx_tokens) >= 1), None)
+        if last is None:
+            return {"mode": "none", "reason": "no feasible plan: no node holds the embedding and a layer"}
+        names = [n for n in names if n != last] + [last]
+    free = [nodes[n]["memory_free_bytes"] - table_bytes(info, r, len(names)) / 0.9 for r, n in enumerate(names)]
     memory = [stream_layers(f, info, ctx_tokens) for f in free]
     disk = [disk_layers(nodes[n], info) for n in names]
     caps = [min(m, d) for m, d in zip(memory, disk)]
