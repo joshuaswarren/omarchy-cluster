@@ -158,6 +158,7 @@ def chat_stream(url, messages, model="omarchy-cluster", max_tokens=256, token=No
                         yield piece
                 if "usage" in item and on_finish is not None:
                     on_finish(item)
+            raise RuntimeError("the gateway at %s closed the stream before [DONE]; the reply is incomplete" % url)
     except urllib.error.HTTPError as e:
         try:
             detail = json.loads(e.read()).get("error", "")

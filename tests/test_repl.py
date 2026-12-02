@@ -186,6 +186,34 @@ def test_a_mid_stream_error_terminates_the_partial_reply_line(monkeypatch):
     assert out == ["partial", "\n", "error: engine: died\n"]
 
 
+def test_a_stream_cut_before_done_is_an_error_not_a_reply():
+    """A gateway that dies mid-reply closes the socket without [DONE]: the partial
+    text must raise, or the REPL keeps it in history as the model's whole answer."""
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices": [{"delta": {"content": "Hel"}}]}\n\n')
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    pieces = []
+    try:
+        with pytest.raises(RuntimeError, match=r"\[DONE\]"):
+            for piece in chat.client.chat_stream("http://127.0.0.1:%d" % server.server_port,
+                                                 [{"role": "user", "content": "hi"}]):
+                pieces.append(piece)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert pieces == ["Hel"]
+
+
 def test_the_repl_sends_greedy_sampling_temperature_0(gateway):
     url, seen, replies = gateway
     replies.append(answer("x"))
