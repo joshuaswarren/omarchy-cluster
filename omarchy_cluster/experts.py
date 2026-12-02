@@ -74,11 +74,55 @@ class ExpertSource:
             self._fd = ExpertSource._fds[self.path]
         return self._meta
 
+    _http_tls = None
+
+    def _read_http(self, base_url, start, per):
+        import http.client
+        import threading
+        import urllib.parse
+        if ExpertSource._http_tls is None:
+            ExpertSource._http_tls = threading.local()
+        u = urllib.parse.urlparse(base_url)
+        scheme = (u.scheme or "http").lower()
+        default_port = 443 if scheme == "https" else 80
+        key = (scheme, u.hostname, u.port or default_port)
+        conns = getattr(ExpertSource._http_tls, "conns", None)
+        if conns is None:
+            conns = {}
+            ExpertSource._http_tls.conns = conns
+        prefix = u.path.rstrip("/")
+        rel = "%s/%s" % (prefix, os.path.basename(self.path))
+        headers = {"Range": "bytes=%d-%d" % (start, start + per - 1)}
+        for attempt in range(2):
+            conn = conns.get(key)
+            if conn is None:
+                cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+                conn = cls(key[1], key[2], timeout=60)
+                conns[key] = conn
+            try:
+                conn.request("GET", rel, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status not in (200, 206) or len(raw) != per:
+                    raise OSError("http range %d len=%d want=%d for %s" % (resp.status, len(raw), per, rel))
+                return raw
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conns.pop(key, None)
+                if attempt == 1:
+                    raise
+
     def read_bytes(self, e):
-        """One expert's bytes; safe from any thread (pread on a shared descriptor)."""
+        """One expert's bytes; safe from any thread (pread or keep-alive HTTP Range)."""
         _, shape, offset, per = self._open()
         if not 0 <= e < shape[0]:
             raise IndexError("expert %d of %d in %s" % (e, shape[0], self.name))
+        http_base = os.environ.get("OMARCHY_EXPERT_HTTP_URL")
+        if http_base:
+            return self._read_http(http_base, offset + e * per, per)
         raw = os.pread(self._fd, per, offset + e * per)
         if len(raw) != per:
             raise OSError("short read of expert %d of %s in %s" % (e, self.name, self.path))
@@ -120,24 +164,77 @@ class ExpertCache:
         self.reads = 0
         self.read_bytes = 0
         self.read_s = 0.0  # wall time the caller waited on reads and copies (omarchy-cluster bench reports it)
+        self._inflight = {}  # (e, k) -> Future[bytes]
+
+    def _keys(self):
+        return [k for k in ("weight", "scales", "biases") if k in self.sources]
+
+    def touch(self, experts):
+        """Mark already-held experts in this chunk as recently used so earlier misses in the chunk cannot evict them."""
+        for e in experts:
+            if e in self.held:
+                self.held.move_to_end(e)
+
+    def submit(self, experts):
+        """Queue background preads for uncached experts without blocking the calling thread."""
+        keys = self._keys()
+        for k in keys:
+            self.sources[k]._open()  # on this thread: the readers only pread
+        pool = _readers()
+        for e in dict.fromkeys(experts):
+            if e in self.held:
+                continue
+            for k in keys:
+                if (e, k) not in self._inflight:
+                    self._inflight[(e, k)] = pool.submit(self.sources[k].read_bytes, e)
+
+    def take(self, e):
+        """Return one expert's parts, waiting only on its own in-flight future (or submitting if absent)."""
+        keys = self._keys()
+        if e in self.held:
+            for k in keys:
+                self._inflight.pop((e, k), None)
+            self.held.move_to_end(e)
+            return self.held[e]
+        t = time.perf_counter()
+        self.submit([e])
+        arrs = []
+        for k in keys:
+            raw = self._inflight.pop((e, k)).result()
+            self.read_bytes += len(raw)
+            arrs.append(self.sources[k].to_array(raw))
+        self.read_s += time.perf_counter() - t
+        parts = tuple(arrs)
+        self.reads += 1
+        self.held[e] = parts
+        self.held.move_to_end(e)
+        while len(self.held) > self.capacity:
+            self.held.popitem(last=False)
+        return parts
 
     def get(self, e):
         return self.get_many([e])[0]
 
     def get_many(self, experts):
         """The parts of each expert, reading the ones not held in parallel; then the most recent `capacity` stay."""
-        keys = [k for k in ("weight", "scales", "biases") if k in self.sources]
-        for k in keys:
-            self.sources[k]._open()  # on this thread: the readers only pread
-        jobs = [(e, k) for e in dict.fromkeys(experts) if e not in self.held for k in keys]
+        keys = self._keys()
+        self.submit(experts)
+        uniq = list(dict.fromkeys(experts))
         t = time.perf_counter()
-        raws = list(_readers().map(lambda job: self.sources[job[1]].read_bytes(job[0]), jobs))
         fresh = {}
-        for (e, k), raw in zip(jobs, raws):  # arrays are made on the calling thread
-            fresh.setdefault(e, {})[k] = self.sources[k].to_array(raw)
-            self.read_bytes += len(raw)
+        for e in uniq:
+            if e in self.held:
+                for k in keys:
+                    self._inflight.pop((e, k), None)
+                continue
+            arrs = []
+            for k in keys:
+                raw = self._inflight.pop((e, k)).result()
+                self.read_bytes += len(raw)
+                arrs.append(self.sources[k].to_array(raw))
+            fresh[e] = tuple(arrs)
         self.read_s += time.perf_counter() - t
-        parts = {e: tuple(fresh[e][k] for k in keys) if e in fresh else self.held[e] for e in experts}
+        parts = {e: fresh[e] if e in fresh else self.held[e] for e in experts}
         self.reads += len(fresh)
         for e in experts:
             self.held[e] = parts[e]
@@ -155,17 +252,18 @@ def _streamed_linear_class():
     class StreamedSwitchLinear(nn.Module):
         """QuantizedSwitchLinear over experts that live in the checkpoint file (see the module docstring)."""
 
-        def __init__(self, like, cache, chunk):
+        def __init__(self, like, cache, chunk, next_cache=None):
             super().__init__()
             self.group_size, self.bits, self.mode = like.group_size, like.bits, like.mode
             self.cache = cache  # a plain object, so not a parameter: nothing here is evaluated at load
             self.chunk = chunk
+            self._next_cache = next_cache
 
         def __call__(self, x, indices, sorted_indices=False):
             # The router's picks decide what to read, so they are evaluated here.
-            # shortcut: one host sync per projection; prefetch the next layer's picks if the sync shows in decode.
             picks = np.array(indices)
             flat = picks.reshape(-1)
+            overlap = os.environ.get("OMARCHY_EXPERT_OVERLAP", "1") != "0"
             # One row per (token, pick): SwitchMLP passes x as [..., 1, 1, D] against [..., k] picks, or sorted [M, 1, D]
             rows = mx.broadcast_to(x, picks.shape + tuple(x.shape[-2:])).reshape(flat.size, *x.shape[-2:])
             order = np.argsort(flat, kind="stable")
@@ -174,15 +272,30 @@ def _streamed_linear_class():
             outs = []
             for c in range(0, len(uniq), self.chunk):
                 experts = uniq[c:c + self.chunk]
+                eids = [int(e) for e in experts]
                 lo, hi = starts[c], (starts[c + self.chunk] if c + self.chunk < len(uniq) else flat.size)
-                parts = self.cache.get_many([int(e) for e in experts])
-                # one matmul per expert over its rows (contiguous once sorted): stacking the experts for gather_qmm
-                # would copy every one of them, held or not, on each call
                 sel = rows[mx.array(order[lo:hi])]
                 ends = list(starts[c + 1:c + len(experts)]) + [hi]
-                outs.extend(mx.quantized_matmul(sel[s - lo:t - lo], *p, transpose=True, group_size=self.group_size,
-                                                bits=self.bits, mode=self.mode)
-                            for p, s, t in zip(parts, starts[c:c + len(experts)], ends))
+                if overlap:
+                    self.cache.touch(eids)
+                    self.cache.submit(eids)
+                    if c + self.chunk < len(uniq):
+                        self.cache.submit([int(e) for e in uniq[c + self.chunk:c + 2 * self.chunk]])
+                    elif self._next_cache is not None and len(uniq) <= self.chunk:
+                        self._next_cache.submit(eids)
+                    chunk_outs = []
+                    for e, s, t in zip(eids, starts[c:c + len(experts)], ends):
+                        p = self.cache.take(e)
+                        y_e = mx.quantized_matmul(sel[s - lo:t - lo], *p, transpose=True,
+                                                  group_size=self.group_size, bits=self.bits, mode=self.mode)
+                        mx.async_eval(y_e)
+                        chunk_outs.append(y_e)
+                    outs.extend(chunk_outs)
+                else:
+                    parts = self.cache.get_many(eids)
+                    outs.extend(mx.quantized_matmul(sel[s - lo:t - lo], *p, transpose=True,
+                                                    group_size=self.group_size, bits=self.bits, mode=self.mode)
+                                for p, s, t in zip(parts, starts[c:c + len(experts)], ends))
                 if len(uniq) > self.chunk:
                     mx.eval(outs[-len(experts):])  # a prefill: free this chunk's experts before the next is read
             inverse = np.empty_like(order)
@@ -219,9 +332,14 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk):
         names = _names(index, i, projections)
         if names is None:
             raise KeyError("layer %d: no quantized expert tensors under a known name in the index" % i)
+        caches = {}
         for p, parts in names.items():
             sources = {part: ExpertSource(os.path.join(model_dir, weight_map[name]), name, as_uint32=part == "weight")
                        for part, name in parts.items()}
-            setattr(switch, p, cls(getattr(switch, p), ExpertCache(sources, capacity), chunk))
+            caches[p] = ExpertCache(sources, capacity)
+        ordered = [p for p in PROJECTIONS if p in caches]
+        for idx, p in enumerate(ordered):
+            nxt = caches[ordered[idx + 1]] if idx + 1 < len(ordered) else None
+            setattr(switch, p, cls(getattr(switch, p), caches[p], chunk, next_cache=nxt))
         count += 1
     return count
