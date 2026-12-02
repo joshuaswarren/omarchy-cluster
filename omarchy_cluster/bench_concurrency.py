@@ -5,31 +5,37 @@ a gateway URL and emits the receipt the issue's Done-when names:
 every request HTTP 200 with a non-empty completion, aggregate tokens/s,
 p50/p95 latency, error count, and a sequential baseline for contrast.
 
-The harness takes only a URL — offline it runs against a stub engine
-behind the real gateway handler (tests/test_bench_concurrency.py), and
-on hardware the same command produces the multi-node receipt.
+The harness takes a URL and sends the cluster token, so it can reach a
+gateway on another node. Offline it runs against a stub engine behind the
+real gateway handler (tests/test_bench_concurrency.py); on hardware the
+same command produces the multi-node receipt.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import statistics
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 
+from . import token as cluster_token
+
 REQ_TIMEOUT = 600
+BATCH_BUDGET_S = 600  # issue #62: each batch must finish within 10 minutes
 
 
-def _post_chat(gateway, prompt, max_tokens):
+def _post_chat(gateway, prompt, max_tokens, token):
     """One chat request. Returns (status, latency_s, completion_tokens, text_len, error)."""
     body = json.dumps({"messages": [{"role": "user", "content": prompt}],
                        "max_tokens": max_tokens}).encode()
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
     req = urllib.request.Request(gateway.rstrip("/") + "/v1/chat/completions",
-                                 data=body, headers={"Content-Type": "application/json"})
+                                 data=body, headers=headers)
     t0 = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=REQ_TIMEOUT) as r:
@@ -47,34 +53,41 @@ def _post_chat(gateway, prompt, max_tokens):
     return (200, lat, tokens, len(text), None)
 
 
-def run_batches(gateway, batches, width, prompt, max_tokens, sequential=0):
+def _failed(r):
+    return r[0] != 200 or bool(r[4]) or r[3] == 0
+
+
+def run_batches(gateway, batches, width, prompt, max_tokens, sequential=0, token=None):
     """Run `batches` rounds of `width` simultaneous requests, plus an optional
-    sequential warmup baseline. Returns the issue-#62 receipt dict."""
-    baseline = []
-    for _ in range(sequential):
-        baseline.append(_post_chat(gateway, prompt, max_tokens))
+    sequential warmup baseline. `token` defaults to the cluster token file.
+    Returns the issue-#62 receipt dict."""
+    if token is None:
+        token = cluster_token.read()
+    baseline = [_post_chat(gateway, prompt, max_tokens, token) for _ in range(sequential)]
 
     rows = []
+    batch_walls = []
     wall0 = time.perf_counter()
     for _ in range(batches):
         results = [None] * width
 
         def fire(i):
-            results[i] = _post_chat(gateway, prompt, max_tokens)
+            results[i] = _post_chat(gateway, prompt, max_tokens, token)
 
         threads = [threading.Thread(target=fire, args=(i,), daemon=True)
                    for i in range(width)]
+        b0 = time.perf_counter()
         for t in threads:
             t.start()
         for t in threads:
             t.join()
+        batch_walls.append(time.perf_counter() - b0)
         rows.extend(results)
     wall = time.perf_counter() - wall0
 
     lats = sorted(r[1] for r in rows)
     tokens = sum(r[2] for r in rows)
-    errors = [r for r in rows if r[0] != 200 or r[4] or r[3] == 0]
-    ok = [r for r in rows if r[0] == 200 and not r[4] and r[3] > 0]
+    errors = [r for r in rows if _failed(r)]
     base_lats = sorted(r[1] for r in baseline) if baseline else []
 
     def pct(xs, q):
@@ -85,12 +98,13 @@ def run_batches(gateway, batches, width, prompt, max_tokens, sequential=0):
         "batches": batches,
         "width": width,
         "requests": len(rows),
-        "ok": len(ok),
+        "ok": len(rows) - len(errors),
         "errors": len(errors),
         "error_kinds": sorted({str(r[4] or r[0]) for r in errors}),
         "aggregate_tokens": tokens,
         "aggregate_tokens_per_s": round(tokens / wall, 2) if wall > 0 else 0,
         "wall_s": round(wall, 3),
+        "batch_wall_s": [round(b, 3) for b in batch_walls],
         "p50_s": round(pct(lats, 0.50) or 0, 3),
         "p95_s": round(pct(lats, 0.95) or 0, 3),
         "baseline_sequential": {
@@ -98,8 +112,9 @@ def run_batches(gateway, batches, width, prompt, max_tokens, sequential=0):
             "p50_s": round(pct(base_lats, 0.50) or 0, 3),
             "p95_s": round(pct(base_lats, 0.95) or 0, 3),
             "tokens": sum(r[2] for r in baseline),
+            "errors": sum(1 for r in baseline if _failed(r)),
         },
-        "verdict": ("pass" if len(ok) == len(rows) and wall < 600 * batches
+        "verdict": ("pass" if not errors and max(batch_walls) < BATCH_BUDGET_S
                     else "fail"),
     }
 
@@ -114,11 +129,13 @@ def main(argv=None):
     ap.add_argument("--sequential", type=int, default=4,
                     help="sequential baseline requests before the burst (default 4)")
     ap.add_argument("--out", help="write the receipt JSON here instead of stdout")
+    ap.add_argument("--token", help="cluster token to send as a Bearer header "
+                                    "(default: ~/.config/omarchy-cluster/token)")
     args = ap.parse_args(argv)
     if args.batches < 1 or args.width < 1:
         ap.error("--batches and --width must be at least 1")
     receipt = run_batches(args.gateway, args.batches, args.width,
-                          args.prompt, args.max_tokens, args.sequential)
+                          args.prompt, args.max_tokens, args.sequential, args.token)
     out = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
     if args.out:
         with open(args.out, "w") as f:
