@@ -1,0 +1,10 @@
+== spark USB SSD (model-00030-of-00065.safetensors)
+1 threads: 570 MB in 1.195 s = 477 MB/s
+4 threads: 570 MB in 1.017 s = 561 MB/s
+8 threads: 570 MB in 1.033 s = 552 MB/s
+1 threads: 570 MB in 1.147 s = 497 MB/s
+== 13-inch NVMe (a 2.26 GB cached Hugging Face blob)
+1 threads: 570 MB in 0.287 s = 1988 MB/s
+4 threads: 570 MB in 0.213 s = 2672 MB/s
+8 threads: 570 MB in 0.213 s = 2683 MB/s
+1 threads: 570 MB in 0.302 s = 1887 MB/s
