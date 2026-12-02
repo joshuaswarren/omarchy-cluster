@@ -549,7 +549,7 @@ def _explicit_plan(args):
         sys.exit("--split %s does not cover the model's %d layers" % (args.split, info["layers"]))
     stages = []
     for r, (name, count) in enumerate(zip(names, counts)):
-        cap = planner.max_layers(found[name]["memory_free_bytes"], info, args.ctx)
+        cap = planner.stage_cap(found[name]["memory_free_bytes"], info, args.ctx)
         first = sum(counts[r + 1:])
         print("rank %d  %-16s layers %d-%d (%d), free memory holds %d" % (r, name, first, first + count - 1, count, cap))
         stages.append({"node": name, "max_layers": cap})

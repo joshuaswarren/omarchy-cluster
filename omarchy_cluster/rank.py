@@ -151,10 +151,32 @@ def _sharded_load(model_ref, group, counts=None):
     layer_ms = None
     if not counts:
         counts, layer_ms = _measured_split(model_ref, group)
-    PipelineMixin.pipeline = lambda self, g: _pipeline_split(self, g, counts)
+
+    def pipeline(self, g):
+        _pipeline_split(self, g, counts)
+        _stream_short_layers(self, model_ref)
+    PipelineMixin.pipeline = pipeline
     model, tokenizer = sharded_load(model_ref, group, None)
     _share_token(model)
     return model, tokenizer, counts, layer_ms
+
+
+def _stream_short_layers(inner, model_ref):
+    """When this rank's layers do not fit its free memory and the model is a MoE, leave their routed experts in the
+    checkpoint and read them as the router picks them (experts.py), keeping the planner's resident budget. Runs inside
+    the split, before sharded_load evaluates the parameters, so the experts are never loaded whole. Returns the layers
+    that stream."""
+    from . import experts, facts, planner
+    info = _split_info(model_ref)
+    held = [layer for layer in inner.layers if layer is not None]
+    free = facts.memory_free_bytes()
+    if "experts" not in info or not info.get("weight_map") or len(held) <= planner.max_layers(free, info):
+        return 0
+    moe = sum(1 for layer in held if hasattr(getattr(layer, "mlp", None), "switch_mlp")) or 1
+    per_layer = max(planner.resident_experts(free, len(held), info) // moe, info["top_k"])
+    n = experts.stream_experts(inner.layers, info["path"], info["weight_map"], per_layer)
+    print("rank streams the routed experts of %d layers, %d resident per layer" % (n, per_layer), flush=True)
+    return n
 
 
 def _layer_ms(model, n=4, steps=8):
@@ -256,7 +278,7 @@ def _measured_split(model_ref, group):
     import mlx.core as mx
     from . import facts, planner
     info = _split_info(model_ref)
-    cap = planner.max_layers(facts.memory_free_bytes(), info)
+    cap = planner.stage_cap(facts.memory_free_bytes(), info)
     # time the layers from the config alone (shapes and quantisation, no weight files): a rank holds only its own shards
     cfg_dir = _config_only_dir(info["path"])
     try:
