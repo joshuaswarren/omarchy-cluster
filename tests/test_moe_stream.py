@@ -39,7 +39,7 @@ def tiny_info(layers=8, experts=16, top_k=2, expert_bytes=10 * MB, dense=20 * MB
     info = {"ref": "t/moe", "path": None, "layers": layers, "hidden": 64, "kv_heads": 1, "head_dim": 8,
             "kv_layers": layers, "kv_pattern": [True] * layers, "kv_window_layers": [False] * layers, "kv_window": 0,
             "experts": experts, "top_k": top_k, "expert_bytes": expert_bytes, "moe_layers": layers - 1,
-            "dense_bytes_per_layer": dense, "weights_bytes": layers * dense + (layers - 1) * experts * expert_bytes}
+            "dense_bytes_per_layer": dense, "stream": True, "weights_bytes": layers * dense + (layers - 1) * experts * expert_bytes}
     return dict(info, weight_map=weight_map) if weight_map else info
 
 
@@ -59,19 +59,19 @@ def links(names):
 
 def test_resident_experts_fill_what_the_dense_part_and_kv_leave():
     info = tiny_info()
-    # 4 layers of 600 MB free: 540 MB usable, 80 MB dense, 2 experts in flight (20 MB), 1 KB of KV;
-    # the 440 MB left less the KV holds 43 experts of 10 MB
-    assert planner.resident_experts(600 * MB, 4, info, 16) == 43
+    # 4 layers of 600 MB free: 540 MB usable, 80 MB dense, 2 x top_k experts in flight (40 MB), 1 KB of KV;
+    # the 420 MB left less the KV holds 41 experts of 10 MB
+    assert planner.resident_experts(600 * MB, 4, info, 16) == 41
     assert planner.resident_experts(10 * GB, 4, info, 16) == 4 * 16  # never more than the layers hold
     assert planner.stream_bytes_per_token(10 * GB, 4, info, 16) == 0
-    # 4 MoE layers hold 64 experts; at 300 MB free 16 are resident, so each layer misses 2 x 48/64 per token
-    assert planner.stream_bytes_per_token(300 * MB, 4, info, 16) == 2 * (64 - 16) / 16 * 10 * MB
+    # 4 MoE layers hold 64 experts; at 300 MB free 14 are resident, so each layer misses 2 x 50/64 per token
+    assert planner.stream_bytes_per_token(300 * MB, 4, info, 16) == 2 * (64 - 14) / 16 * 10 * MB
 
 
 def test_a_moe_that_no_node_set_holds_is_placed_with_streamed_experts():
     info = tiny_info(weight_map={"embed.weight": "m-1.st", "norm.weight": "m-1.st",
                                  **{"layers.%d.w" % i: "m-%d.st" % (i + 2) for i in range(8)}})
-    nodes = {"small": node(200 * MB, disk=10 * GB), "big": node(600 * MB, disk=100 * MB), "mid": node(400 * MB)}
+    nodes = {"small": node(200 * MB, disk=10 * GB), "big": node(600 * MB, disk=10 * GB), "mid": node(400 * MB)}
     plan = planner.plan_placement(nodes, links(nodes), info, ctx_tokens=16)
     assert [s["node"] for s in plan["stages"]] == ["big", "mid", "small"]  # rank 0 (the last layers) first
     assert plan["decode_tail"] == "big"
@@ -82,8 +82,6 @@ def test_a_moe_that_no_node_set_holds_is_placed_with_streamed_experts():
     for s, n in zip(plan["stages"], plan["split"]):
         assert s["layers"][1] - s["layers"][0] + 1 == n <= s["max_layers"]
         assert 0 <= s["resident_experts"] <= s["experts_total"]
-    assert plan["stages"][-1]["source"] == "local"  # the small node has room for its files
-    assert plan["stages"][0]["source"] == "bulk"  # the big node's volume holds 100 MB, not its shards
     first, last = plan["stages"][-1], plan["stages"][0]
     assert "m-1.st" in first["shards"] and "m-1.st" in last["shards"]  # embedding and head at the two ends
     assert "m-1.st" not in plan["stages"][1]["shards"]
@@ -91,9 +89,19 @@ def test_a_moe_that_no_node_set_holds_is_placed_with_streamed_experts():
     assert "--split %s" % ",".join(map(str, plan["split"])) in planner.plan_table(plan)
 
 
+def test_each_stage_holds_its_own_shard_files():
+    info = tiny_info()  # 180 MB a layer on disk
+    nodes = {"big": node(600 * MB, disk=400 * MB), "mid": node(400 * MB, disk=10 * GB), "small": node(200 * MB)}
+    plan = planner.plan_placement(nodes, links(nodes), info, ctx_tokens=16)
+    assert plan["stages"][0]["node"] == "big" and plan["split"][0] <= 2 == plan["stages"][0]["max_disk_layers"]
+    short = {"big": node(600 * MB, disk=400 * MB), "mid": node(400 * MB, disk=400 * MB)}
+    reason = planner.plan_placement(short, links(short), info, ctx_tokens=16)["reason"]
+    assert "model volumes hold the files of 4 of 8" in reason and "big 2" in reason
+
+
 def test_a_dense_model_that_does_not_fit_still_has_no_plan():
     info = tiny_info()
-    for k in ("experts", "top_k", "expert_bytes", "moe_layers", "dense_bytes_per_layer"):
+    for k in ("experts", "top_k", "expert_bytes", "moe_layers", "dense_bytes_per_layer", "stream"):
         info.pop(k)
     nodes = {"a": node(200 * MB), "b": node(300 * MB)}
     assert planner.plan_placement(nodes, links(nodes), info, ctx_tokens=16)["mode"] == "none"
@@ -153,3 +161,19 @@ def test_the_embedding_goes_to_the_smallest_node_that_can_hold_it_and_the_head_t
 def test_ergo_charges_its_float32_embedding_and_bfloat16_head():
     info = planner._info("Amazon-FMR/Ergo", None, dict(ERGO, vocab_size=262144), 625993710592)
     assert (info["embed_bytes"], info["head_bytes"]) == (262144 * 8192 * 4, 262144 * 8192 * 2)
+
+
+def test_streaming_needs_two_nodes_and_quantized_experts():
+    one = {"a": node(500 * MB)}
+    assert "two nodes" in planner.plan_placement(one, links(one), tiny_info(), ctx_tokens=16)["reason"]
+    two = {"a": node(500 * MB), "b": node(400 * MB)}
+    assert planner.plan_placement(two, links(two), dict(tiny_info(), stream=False), ctx_tokens=16)["mode"] == "none"
+    bf16 = dict(ERGO, quantization_config={})
+    assert planner._info("Amazon-FMR/Ergo-bf16", None, bf16, 2 * 10 ** 12)["stream"] is False
+    assert planner._info("Amazon-FMR/Ergo", None, ERGO, 625993710592)["stream"] is True
+
+
+def test_layer_shards_match_nested_layer_names():
+    wm = {"model.language_model.layers.3.mlp.w": "a", "model.language_model.embed.w": "e", "lm_head.w": "e"}
+    assert planner.layer_shards(wm, 3, 3, 8) == ["a"]
+    assert planner.layer_shards(wm, 0, 3, 8) == ["a", "e"]
