@@ -23,6 +23,13 @@ CHIP_NAMES = {
     "t6030": "Apple M3 Pro",
     "t6031": "Apple M3 Max",
     "t6034": "Apple M3 Max",
+    "t8132": "Apple M4",
+    "t6040": "Apple M4 Pro",
+    "t6041": "Apple M4 Max",
+    "t6042": "Apple M4 Ultra",
+    "t8142": "Apple M5",
+    "t6050": "Apple M5 Max",
+    "t8152": "Apple M6",
 }
 
 # MCDMA (RDMA transport, github.com/ashhart/MCDMA) detection inputs.
@@ -53,6 +60,24 @@ def _apple_chip_code():
 
 def _is_apple_silicon_linux():
     return platform.system() == "Linux" and _apple_chip_code() is not None
+
+
+def _is_unified_nvidia_linux():
+    """True for unified-memory NVIDIA Linux SoCs (e.g. DGX Spark / GB10), where GPU and CPU share system RAM."""
+    if platform.system() != "Linux" or not shutil.which("nvidia-smi"):
+        return False
+    out = _run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"]).strip()
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    return all(
+        "GB10" in ln.upper() or "[N/A]" in ln or "NOT SUPPORTED" in ln.upper()
+        for ln in lines
+    )
+
+
+def _is_unified_memory():
+    return platform.system() == "Darwin" or _is_apple_silicon_linux() or _is_unified_nvidia_linux()
 
 
 def perf_cores(cpu_root="/sys/devices/system/cpu"):
@@ -402,7 +427,7 @@ def collect_facts():
         "arch": platform.machine(),
         "chip": chip(),
         "gpu_backend": gpu_backend(),
-        "unified_memory": platform.system() == "Darwin" or _is_apple_silicon_linux(),
+        "unified_memory": _is_unified_memory(),
         "memory_total_bytes": memory_total_bytes(),
         "memory_free_bytes": memory_free_bytes(),
         "model_volume_free_bytes": model_volume_free(),
