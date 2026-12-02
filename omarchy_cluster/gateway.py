@@ -365,7 +365,12 @@ def _engine_items(rq, engine):
     try:
         with urllib.request.urlopen(rq, timeout=600) as r:
             if "text/event-stream" in r.headers.get("Content-Type", ""):
-                yield from _sse_items(r)
+                final = False
+                for item in _sse_items(r):
+                    final = "chunk" not in item
+                    yield item
+                if not final:
+                    raise ConnectionError("the stream ended before its final event")
             else:
                 # JSON-only engines (llama.cpp, sushi) ignore `stream`; replay their reply as a
                 # chunk + final event so callers still get the completion (issue 120).
