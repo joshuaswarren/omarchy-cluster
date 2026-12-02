@@ -159,12 +159,6 @@ def _sharded_load(model_ref, group, counts=None):
     return model, tokenizer, counts, layer_ms
 
 
-def _stream_cache_bytes():
-    """OMARCHY_STREAM_EXPERTS_GB on a node: stream the routed experts its memory cannot hold, through an expert cache of
-    that many GiB (omarchy-mlx's mlx_omarchy_ergo.stream). Unset or 0: every layer is held whole."""
-    return int(float(os.environ.get("OMARCHY_STREAM_EXPERTS_GB") or 0) * 2**30)
-
-
 def _check_rank_files(path, n_layers, start, end):
     """What mlx-lm 0.32's sharded_load checks before a split load: the index names every layer (by layer number, since
     sanitize can rename tensors; layers past the last are MTP layers, which sanitize drops), and this rank's shard files
@@ -198,23 +192,13 @@ def _pipeline_load(model_ref, group):
 
     import mlx.core as mx
     from mlx_lm.utils import load_model, load_tokenizer, sharded_load
-    from . import facts, planner
+    from . import planner
     path = planner.find_model_path(model_ref)
     if not path or not os.path.isfile(os.path.join(path, "model.safetensors.index.json")):
         return sharded_load(model_ref, group, None)
-    free = facts.memory_free_bytes()
     model, config = load_model(Path(path), lazy=True, strict=False)
     model.model.pipeline(group)
     _check_rank_files(path, len(model.model.layers), model.model.start_idx, model.model.end_idx)
-    cache, info = _stream_cache_bytes(), planner.model_info_from_index(path, model_ref)
-    if cache and info.get("expert_bytes"):
-        held = [i for i, layer in enumerate(model.model.layers) if layer is not None and hasattr(layer.mlp, "switch_mlp")]
-        stream = planner.streamed_layers(held, free, cache, info)
-        if stream:
-            from mlx_omarchy_ergo.stream import stream_experts
-            stream_experts(model, path, set(stream), cache)
-        print("rank %d streams the experts of %d of its %d MoE layers (%s), cache %.1f GiB"
-              % (group.rank(), len(stream), len(held), stream, cache / 2**30), flush=True)
     mx.eval(model.parameters())
     tokenizer = load_tokenizer(Path(path), {"trust_remote_code": True}, eos_token_ids=config.get("eos_token_id"))
     mx.eval(mx.distributed.all_sum(mx.array(1.0), stream=mx.cpu))  # the same barrier sharded_load ends with
@@ -330,12 +314,7 @@ def _measured_split(model_ref, group):
     import mlx.core as mx
     from . import facts, planner
     info = _split_info(model_ref)
-    cache = _stream_cache_bytes()
-    if cache and info.get("expert_bytes"):
-        # this node streams routed experts: it is capped by what it holds of each layer, plus the expert cache
-        cap = planner.max_layers(facts.memory_free_bytes() - cache, planner.resident_info(info))
-    else:
-        cap = planner.max_layers(facts.memory_free_bytes(), info)
+    cap = planner.max_layers(facts.memory_free_bytes(), info)
     # time the layers from the config alone (shapes and quantisation, no weight files): a rank holds only its own shards
     cfg_dir = _config_only_dir(info["path"])
     try:

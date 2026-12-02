@@ -78,38 +78,7 @@ def _info(ref, path, cfg, weights):
         "kv_window_layers": window_pattern(tc)[0],
         "kv_window": window_pattern(tc)[1],
         "weights_bytes": weights,
-        "expert_bytes": streamed_expert_bytes(cfg),
-        "moe_layers": int(tc.get("num_hidden_layers", 0)) - int(tc.get("num_dense_blocks") or 0),
     }
-
-
-def streamed_expert_bytes(cfg):
-    """Bytes of one MoE layer's routed experts in a released MXFP4/MXFP8 checkpoint (Amazon Ergo): what a rank that
-    streams experts leaves on disk. 0 for any other checkpoint, which cannot stream."""
-    tc = cfg.get("text_config", cfg)
-    method = (cfg.get("quantization_config") or {}).get("quant_method")
-    bits = {"mxfp4": 4, "mxfp8": 8}.get(method)
-    if not bits or tc.get("model_type", cfg.get("model_type")) != "ergo":
-        return 0
-    codes = 2 * int(tc["num_experts"]) * int(tc["moe_intermediate_size"]) * int(tc["hidden_size"])
-    return codes * bits // 8 + codes // 32  # packed codes plus one E8M0 scale byte per 32
-
-
-def resident_info(info):
-    """The model as a streaming rank holds it: every MoE layer without its routed experts."""
-    return dict(info, weights_bytes=info["weights_bytes"] - info.get("moe_layers", 0) * info.get("expert_bytes", 0))
-
-
-def streamed_layers(moe_held, free_bytes, cache_bytes, info):
-    """Which of a rank's MoE layers stream their experts: the rank keeps as many whole as fit in 90 % of its free
-    memory after the expert cache and the resident part of every layer it holds; the rest (its last ones) stream.
-    shortcut: KV is not charged here (the split's cap already charged it), upgrade if a stage runs at its KV edge."""
-    x = info.get("expert_bytes", 0)
-    if not x or not moe_held:
-        return []
-    per_layer = info["weights_bytes"] / max(info["layers"], 1)
-    whole = int(max(0.0, 0.9 * (free_bytes - cache_bytes) - len(moe_held) * (per_layer - x)) // x)
-    return sorted(moe_held)[whole:]
 
 
 def model_info(model_ref):
