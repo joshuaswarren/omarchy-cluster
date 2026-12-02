@@ -72,19 +72,40 @@ class ExpertSource:
             self._fd = ExpertSource._fds[self.path]
         return self._meta
 
-    def read(self, e):
-        import mlx.core as mx
-        import numpy as np
-        dtype, shape, offset, per = self._open()
+    def read_bytes(self, e):
+        """One expert's bytes; safe from any thread (pread on a shared descriptor)."""
+        _, shape, offset, per = self._open()
         if not 0 <= e < shape[0]:
             raise IndexError("expert %d of %d in %s" % (e, shape[0], self.name))
         raw = os.pread(self._fd, per, offset + e * per)
         if len(raw) != per:
             raise OSError("short read of expert %d of %s in %s" % (e, self.name, self.path))
+        return raw
+
+    def to_array(self, raw):
+        import mlx.core as mx
+        import numpy as np
+        dtype, shape, _, _ = self._open()
         if self.as_uint32:  # packed codes: the bytes as mlx lays them out, [out, in * bits / 32]
             return mx.array(np.frombuffer(raw, np.uint32).reshape(shape[1], -1))
         a = mx.array(np.frombuffer(raw, _NP_DTYPES[dtype]).reshape(shape[1:]))
         return a.view(mx.bfloat16) if dtype == "BF16" else a
+
+    def read(self, e):
+        return self.to_array(self.read_bytes(e))
+
+
+# Parallel preads of one call's experts: 4 readers moved 477 -> 561 MB/s on the Spark's USB SSD and 1988 -> 2672 MB/s
+# on the 13-inch's NVMe; 8 gained nothing more (pread_threads_bench.py, 17.8 MB random reads, page cache dropped).
+READERS = 4
+_pool = []
+
+
+def _readers():
+    if not _pool:
+        from concurrent.futures import ThreadPoolExecutor
+        _pool.append(ThreadPoolExecutor(READERS, thread_name_prefix="experts"))
+    return _pool[0]
 
 
 class ExpertCache:
@@ -97,15 +118,26 @@ class ExpertCache:
         self.reads = 0
 
     def get(self, e):
-        if e in self.held:
+        return self.get_many([e])[0]
+
+    def get_many(self, experts):
+        """The parts of each expert, reading the ones not held in parallel; then the most recent `capacity` stay."""
+        keys = [k for k in ("weight", "scales", "biases") if k in self.sources]
+        for k in keys:
+            self.sources[k]._open()  # on this thread: the readers only pread
+        jobs = [(e, k) for e in dict.fromkeys(experts) if e not in self.held for k in keys]
+        raws = list(_readers().map(lambda job: self.sources[job[1]].read_bytes(job[0]), jobs))
+        fresh = {}
+        for (e, k), raw in zip(jobs, raws):  # arrays are made on the calling thread
+            fresh.setdefault(e, {})[k] = self.sources[k].to_array(raw)
+        parts = {e: tuple(fresh[e][k] for k in keys) if e in fresh else self.held[e] for e in experts}
+        self.reads += len(fresh)
+        for e in experts:
+            self.held[e] = parts[e]
             self.held.move_to_end(e)
-            return self.held[e]
-        parts = tuple(self.sources[k].read(e) for k in ("weight", "scales", "biases") if k in self.sources)
-        self.reads += 1
-        self.held[e] = parts
         while len(self.held) > self.capacity:
             self.held.popitem(last=False)
-        return parts
+        return [parts[e] for e in experts]
 
 
 def _streamed_linear_class():
@@ -136,7 +168,7 @@ def _streamed_linear_class():
             for c in range(0, len(uniq), self.chunk):
                 experts = uniq[c:c + self.chunk]
                 lo, hi = starts[c], (starts[c + self.chunk] if c + self.chunk < len(uniq) else flat.size)
-                parts = [self.cache.get(int(e)) for e in experts]
+                parts = self.cache.get_many([int(e) for e in experts])
                 stacked = [mx.stack(list(p)) for p in zip(*parts)]
                 local = np.searchsorted(experts, by_expert[lo:hi]).astype(np.uint32)
                 outs.append(mx.gather_qmm(rows[mx.array(order[lo:hi])], stacked[0], stacked[1],

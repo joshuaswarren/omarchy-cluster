@@ -194,3 +194,16 @@ def test_an_expert_bias_is_refused(tmp_path):
     layer.mlp.switch_mlp = switch
     with pytest.raises(ValueError, match="bias"):
         experts.stream_experts([layer], str(tmp_path), {}, capacity=1, chunk=2)
+
+
+def test_a_held_expert_is_not_read_again_when_its_call_brings_more_than_the_cache_holds(tmp_path):
+    switch = quantized_switch()
+    weight_map = ergo_checkpoint(tmp_path, switch)
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=1, chunk=8)
+    cache = switch.fc1.cache
+    cache.get_many([4])
+    cache.get_many([4, 5, 6])
+    assert cache.reads == 3 and list(cache.held) == [6]
