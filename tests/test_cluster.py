@@ -252,3 +252,25 @@ def test_chip_names_follow_the_soc_codes():
     from omarchy_cluster import facts
     assert facts.CHIP_NAMES["t6000"] == "Apple M1 Pro"
     assert facts.CHIP_NAMES["t6002"].startswith("Apple M1 Ultra")
+
+
+def test_sink_elapsed_starts_at_the_connection_not_at_listen():
+    """probe divides received bytes by the sink's elapsed time: the wait for the blaster's
+    connect (0.5 s sleep plus a /v1/blast round trip) is not transfer time."""
+    import socket
+    import threading
+    import time
+    from omarchy_cluster import agent
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    out = {}
+    th = threading.Thread(target=lambda: out.update(r=agent.sink_serve(port, seconds=5.0)))
+    th.start()
+    time.sleep(1.0)
+    with socket.create_connection(("127.0.0.1", port)) as c:
+        c.sendall(bytes(1 << 20))
+    th.join()
+    received, elapsed = out["r"]
+    assert received == 1 << 20
+    assert elapsed < 0.5
