@@ -199,20 +199,21 @@ def sink_serve(port=DEFAULT_SINK_PORT, seconds=10.0):
     try:
         srv.bind(("", port))
         srv.listen(1)
-        t0 = time.monotonic()
         conn, _ = srv.accept()
-        conn.settimeout(2.0)
-        total = 0
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            try:
-                chunk = conn.recv(1 << 20)
-            except socket.timeout:
-                continue
-            if not chunk:
-                break
-            total += len(chunk)
-        return total, time.monotonic() - t0
+        with conn:
+            t0 = time.monotonic()  # transfer time only: the wait for the blaster's connect is not
+            conn.settimeout(2.0)
+            total = 0
+            deadline = t0 + seconds
+            while time.monotonic() < deadline:
+                try:
+                    chunk = conn.recv(1 << 20)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                total += len(chunk)
+            return total, time.monotonic() - t0
     finally:
         srv.close()
 
