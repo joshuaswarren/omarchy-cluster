@@ -147,3 +147,17 @@ def test_each_rank_loads_only_its_layers_from_native_ergo_shards(tmp_path, fresh
     # rank 1 runs the first layers and needs the embedding; rank 0 computes the logits and keeps the head
     assert ("model.embed_tokens.weight" in params) == (rank_ == 1)
     assert callable(model.lm_head) and (rank_ == 0) == ("lm_head.weight" in params)
+
+
+def test_a_streaming_rank_streams_what_does_not_fit_and_matches_a_direct_load(tmp_path, fresh_pipeline, monkeypatch):
+    from mlx_lm.utils import load_model
+    from omarchy_cluster import facts
+    weights = _ergo()
+    d = _ergo_checkpoint(tmp_path, weights)
+    monkeypatch.setenv("OMARCHY_STREAM_EXPERTS_GB", "0.0001")
+    monkeypatch.setattr(facts, "memory_free_bytes", lambda: 0)  # nothing fits whole: every MoE layer streams
+    model, _, _, _ = rank._sharded_load(str(d), FakeGroup(0, 1), counts=[8])
+    streamed = [type(layer.mlp.switch_mlp).__name__ for layer in model.model.layers[1:]]
+    assert streamed == ["StreamedSwitchMLP"] * 7
+    ids = mx.array(weights.make_weights()[2].tolist())[None]
+    np.testing.assert_array_equal(np.array(model(ids)), np.array(load_model(d)[0](ids)))

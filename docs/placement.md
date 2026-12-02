@@ -100,6 +100,13 @@ the first stage skips the 8.6 GB embedding and every rank but 0 skips the 4.3 GB
 output head. The full MXFP4 release is 626 GB: about 9.1 GB per MoE layer, and
 every 4th layer keeps a full-context KV cache while the rest keep 512 tokens.
 
+When the nodes together cannot hold it, set `OMARCHY_STREAM_EXPERTS_GB=<cache GiB>`
+in a node agent's environment. That node is then capped by what it holds of each
+layer (about 0.6 GB of a 9.7 GB MoE layer), keeps as many of its layers whole as
+fit after the cache, and for the rest reads only the 8 experts a token routes to
+(about 0.27 GiB per layer) from the shard files into a cache of that size. Put
+the shards on that node's fastest local disk: a cache miss is a disk read.
+
 ## llama.cpp engine
 
 `serve --engine llamacpp` (see `omarchy_cluster/llamacpp_engine.py`):

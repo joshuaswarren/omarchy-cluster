@@ -120,3 +120,35 @@ def test_a_window_layer_is_charged_its_window_not_the_context(tmp_path):
     assert planner.max_layers(free, info, ctx) == 8
     assert planner.max_layers(free, dict(info, kv_window_layers=[False] * 8), ctx) < 8  # the old charge: full context everywhere
     assert full_charge > window_charge
+
+
+ERGO = {"model_type": "ergo", "num_hidden_layers": 64, "num_dense_blocks": 1, "hidden_size": 8192, "num_experts": 256,
+        "moe_intermediate_size": 4096, "num_attention_heads": 64, "num_key_value_heads": 8, "head_dim": 128,
+        "global_attention_every_n_layers": 4, "local_attention_window": 512, "quantization_config": {"quant_method": "mxfp4"}}
+
+
+def test_ergo_expert_bytes_equal_the_release_shard_headers():
+    # Amazon-FMR/Ergo layer 1: up_proj U8 [256,4096,4096] + up_proj_scale U8 [256,4096,256], down_proj the same sizes
+    assert planner.streamed_expert_bytes(ERGO) == 2 * (256 * 4096 * 4096 + 256 * 4096 * 256)
+    mxfp8 = dict(ERGO, quantization_config={"quant_method": "mxfp8"})
+    assert planner.streamed_expert_bytes(mxfp8) == 2 * (256 * 4096 * 8192 + 256 * 4096 * 256)
+    assert planner.streamed_expert_bytes(dict(ERGO, quantization_config=None)) == 0  # bf16 experts do not stream
+    assert planner.streamed_expert_bytes(dict(ERGO, model_type="glm4_moe")) == 0
+
+
+def test_a_streaming_rank_holds_what_fits_whole_and_streams_the_rest():
+    info = planner._info("ergo", None, ERGO, 626_000_000_000)
+    x = info["expert_bytes"]
+    resident = planner.resident_info(info)
+    assert resident["weights_bytes"] == 626_000_000_000 - 63 * x
+    per = info["weights_bytes"] / 64
+    held = list(range(10, 20))
+    roomy = (10 * per) / 0.9 + 2**30 + 1
+    assert planner.streamed_layers(held, roomy, 2**30, info) == []
+    tight = (10 * (per - x) + 3 * x) / 0.9 + 2**30 + 1  # room for every resident part and 3 whole layers
+    assert planner.streamed_layers(held, tight, 2**30, info) == list(range(13, 20))
+    assert planner.streamed_layers(held, 0, 2**30, info) == held
+    assert planner.streamed_layers(held, 0, 2**30, dict(info, expert_bytes=0)) == []
+    # the split caps a streaming node by the resident part: about 0.6 GB per MoE layer instead of 9.7
+    free = 100 * 2**30
+    assert planner.max_layers(free, resident) > 3 * planner.max_layers(free, info)
