@@ -336,7 +336,90 @@ def _streamed_linear_class():
             y = mx.concatenate(outs)[inverse]
             return y.reshape(*picks.shape, *y.shape[-2:])
 
-    return StreamedSwitchLinear, RoutePlan
+    class PrefetchedShared(nn.Module):
+        """Runs a layer's shared_experts asynchronously while streamed routed experts are being read."""
+
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+            self._pending_id = None
+            self._pending_out = None
+
+        def prefetch(self, x):
+            out = self.inner(x)
+            mx.async_eval(out)
+            self._pending_id = id(x)
+            self._pending_out = out
+
+        def __call__(self, x):
+            if self._pending_out is not None and self._pending_id == id(x):
+                out = self._pending_out
+                self._pending_id = None
+                self._pending_out = None
+                return out
+            self._pending_id = None
+            self._pending_out = None
+            return self.inner(x)
+
+    class FusedStreamedSwitchMLP(nn.Module):
+        """Streamed SwitchMLP that fuses fc1 -> activation -> fc2 per expert in decode and overlaps shared_experts."""
+
+        def __init__(self, switch, shared_hook=None):
+            super().__init__()
+            self.fc1 = switch.fc1
+            self.fc2 = switch.fc2
+            self.activation = switch.activation
+            self._shared = shared_hook
+
+        def __call__(self, x, indices):
+            fuse = (os.environ.get("OMARCHY_EXPERT_OVERLAP", "1") != "0"
+                    and os.environ.get("OMARCHY_EXPERT_FUSE", "1") != "0")
+            if not fuse:
+                h = self.activation(self.fc1(mx.expand_dims(x, (-2, -3)), indices))
+                return self.fc2(h, indices).squeeze(-2)
+            picks = np.array(indices)
+            flat = picks.reshape(-1)
+            order = np.argsort(flat, kind="stable")
+            by_expert = flat[order]
+            uniq, starts = np.unique(by_expert, return_index=True)
+            chunk = self.fc1.chunk
+            if len(uniq) > chunk:
+                # Prefill: keep the bounded-memory sequential fc1 -> fc2 chunk path (overlapping
+                # multi-token shared_experts GEMM with chunked fc2 qmm regressed prefill on CPU).
+                h = self.activation(self.fc1(mx.expand_dims(x, (-2, -3)), indices))
+                return self.fc2(h, indices).squeeze(-2)
+            # Decode (single chunk): interleave (fc1[e], fc2[e]) reads, overlap shared_experts, fuse fc1 -> act -> fc2.
+            x_exp = mx.expand_dims(x, (-2, -3))
+            rows = mx.broadcast_to(x_exp, picks.shape + tuple(x_exp.shape[-2:])).reshape(flat.size, *x_exp.shape[-2:])
+            eids = [int(e) for e in uniq]
+            ends = list(starts[1:]) + [flat.size]
+            c1, c2 = self.fc1.cache, self.fc2.cache
+            c1.touch(eids)
+            c2.touch(eids)
+            for e in eids:
+                c1.submit([e])
+                c2.submit([e])
+            if self._shared is not None:
+                self._shared.prefetch(x)
+            sel = rows[mx.array(order)]
+            outs = []
+            for e, s, t in zip(eids, starts, ends):
+                p1 = c1.take(e)
+                h_e = self.activation(mx.quantized_matmul(
+                    sel[s:t], *p1, transpose=True,
+                    group_size=self.fc1.group_size, bits=self.fc1.bits, mode=self.fc1.mode))
+                p2 = c2.take(e)
+                y_e = mx.quantized_matmul(
+                    h_e, *p2, transpose=True,
+                    group_size=self.fc2.group_size, bits=self.fc2.bits, mode=self.fc2.mode)
+                mx.async_eval(y_e)
+                outs.append(y_e)
+            inverse = np.empty_like(order)
+            inverse[order] = np.arange(order.size)
+            y = mx.concatenate(outs)[mx.array(inverse)]
+            return y.reshape(*picks.shape, *y.shape[-2:]).squeeze(-2)
+
+    return StreamedSwitchLinear, RoutePlan, PrefetchedShared, FusedStreamedSwitchMLP
 
 
 def _names(index, i, projections):
@@ -350,11 +433,12 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk):
     ones reading from model_dir, each keeping `capacity` experts and reading at most `chunk` at a time. Layers without
     quantized routed experts are left as they are. Returns how many layers stream. Their resident expert arrays are
     dropped unread, so a lazy load never reads them."""
-    cls, plan_cls = _streamed_linear_class()
+    cls, plan_cls, prefetched_shared_cls, fused_mlp_cls = _streamed_linear_class()
     index = expert_index(weight_map)
     count = 0
     for i, layer in enumerate(layers):
-        switch = getattr(getattr(layer, "mlp", None), "switch_mlp", None)
+        mlp = getattr(layer, "mlp", None)
+        switch = getattr(mlp, "switch_mlp", None)
         projections = [p for p in PROJECTIONS if hasattr(getattr(switch, p, None), "scales")]
         if not projections:
             continue
@@ -375,5 +459,12 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk):
         for idx, p in enumerate(ordered):
             nxt = caches[ordered[idx + 1]] if idx + 1 < len(ordered) else None
             setattr(switch, p, cls(getattr(switch, p), caches[p], chunk, plan, next_cache=nxt))
+        if ordered == ["fc1", "fc2"] and hasattr(switch, "activation"):
+            shared = getattr(mlp, "shared_experts", None)
+            hook = None
+            if shared is not None and not isinstance(shared, prefetched_shared_cls):
+                hook = prefetched_shared_cls(shared)
+                mlp.shared_experts = hook
+            mlp.switch_mlp = fused_mlp_cls(switch, shared_hook=hook)
         count += 1
     return count
