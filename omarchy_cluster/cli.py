@@ -1161,6 +1161,31 @@ def cmd_guard(args):
     print("guard: no running serve", flush=True)
 
 
+def cmd_bench(args):
+    """Time a stage of a streamed MoE split (or a dry stage of random weights), or combine stage reports into the
+    pipeline's prefill and decode tok/s. Prints one JSON object."""
+    from . import bench
+    if args.decode < 1 or args.prompt < 1:  # checked before a model load that can take minutes
+        sys.exit("bench needs --prompt and --decode of at least 1")
+    if args.combine:
+        stages = []
+        for path in args.combine:
+            with open(path) as f:
+                stages.append(json.loads(f.read().strip().splitlines()[-1]))
+        out = dict(bench.combine(stages, args.hop_ms), per_stage=stages)
+    elif args.dry:
+        out = bench.dry(args.dry, layers=args.layers, experts=args.experts, top_k=args.top_k, hidden=args.hidden,
+                        inter=args.inter, capacity=args.capacity, prompt=args.prompt, decode=args.decode,
+                        seed=args.seed, cold=args.cold)
+    elif args.model and args.split and args.rank is not None:
+        split = [int(n) for n in args.split.split(",")]
+        out = bench.stage(args.model, split, args.rank, prompt=args.prompt, decode=args.decode, seed=args.seed,
+                          free_gb=args.free_gb, cold=args.cold)
+    else:
+        sys.exit("bench needs --dry DIR, or --model DIR --split N,M --rank R, or --combine FILE...")
+    print(json.dumps(out), flush=True)
+
+
 def cmd_drill(args):
     """Node-loss drill against the running serve: SIGKILL a node's RPC worker while a
     request is in flight, require the request to fail cleanly (a bounded error, not a
@@ -1424,6 +1449,29 @@ def main(argv=None):
                                      "require a clean error, restart it, replay the request")
     drill_mod.add_drill_args(p)
     p.set_defaults(fn=cmd_drill)
+
+    p = sub.add_parser("bench", help="time a stage of a streamed MoE split: prefill and decode tok/s and the time "
+                                     "spent reading routed experts; --combine adds the stages into the pipeline's")
+    p.add_argument("--model", help="model directory (this node's shards of it)")
+    p.add_argument("--split", help="layers per rank in rank order, as serve --split (rank 0 runs the last layers)")
+    p.add_argument("--rank", type=int, help="the rank of the split this node runs")
+    p.add_argument("--free-gb", type=float, default=None,
+                   help="memory budget the rank sizes its expert cache from (default: the node's free memory)")
+    p.add_argument("--dry", metavar="DIR", help="build a stage of random MXFP4 experts in DIR and time it instead")
+    p.add_argument("--layers", type=int, default=4, help="dry: MoE layers")
+    p.add_argument("--experts", type=int, default=256, help="dry: routed experts per layer")
+    p.add_argument("--top-k", type=int, default=8, help="dry: experts per token")
+    p.add_argument("--hidden", type=int, default=1024, help="dry: hidden size")
+    p.add_argument("--inter", type=int, default=1024, help="dry: expert intermediate size")
+    p.add_argument("--capacity", type=int, default=16, help="dry: experts held per projection")
+    p.add_argument("--prompt", type=int, default=64, help="prefill tokens")
+    p.add_argument("--decode", type=int, default=8, help="decode steps (the median step is reported)")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--cold", action="store_true", help="drop the expert files from the page cache before the run")
+    p.add_argument("--combine", nargs="+", metavar="REPORT", help="stage reports (each the JSON line bench printed)")
+    p.add_argument("--hop-ms", type=float, default=0.0,
+                   help="combine: one exchange between two nodes, in ms (a token makes 3 per stage boundary)")
+    p.set_defaults(fn=cmd_bench)
 
     p = sub.add_parser("hub", help="run the heartbeat hub")
     p.add_argument("--port", type=int, default=8030)

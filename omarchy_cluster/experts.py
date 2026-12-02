@@ -11,6 +11,7 @@ import json
 import os
 import re
 import struct
+import time
 from collections import OrderedDict
 
 # Expert projections of mlx-lm's SwitchMLP (fc1, fc2) and SwitchGLU (gate_proj, up_proj, down_proj).
@@ -116,6 +117,8 @@ class ExpertCache:
         self.capacity = capacity
         self.held = OrderedDict()
         self.reads = 0
+        self.read_bytes = 0
+        self.read_s = 0.0  # wall time the caller waited on reads and copies (omarchy-cluster bench reports it)
 
     def get(self, e):
         return self.get_many([e])[0]
@@ -126,10 +129,13 @@ class ExpertCache:
         for k in keys:
             self.sources[k]._open()  # on this thread: the readers only pread
         jobs = [(e, k) for e in dict.fromkeys(experts) if e not in self.held for k in keys]
+        t = time.perf_counter()
         raws = list(_readers().map(lambda job: self.sources[job[1]].read_bytes(job[0]), jobs))
         fresh = {}
         for (e, k), raw in zip(jobs, raws):  # arrays are made on the calling thread
             fresh.setdefault(e, {})[k] = self.sources[k].to_array(raw)
+            self.read_bytes += len(raw)
+        self.read_s += time.perf_counter() - t
         parts = {e: tuple(fresh[e][k] for k in keys) if e in fresh else self.held[e] for e in experts}
         self.reads += len(fresh)
         for e in experts:
