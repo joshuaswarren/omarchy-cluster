@@ -4,8 +4,9 @@ A mixture-of-experts stage whose routed experts do not fit its memory (Amazon Er
 dense part of its layers resident and replaces each quantized expert projection with `StreamedSwitchLinear`: the
 experts stay in the safetensors file, the router's picks are read with pread (the page cache keeps what the node has
 room for) and the most recently used ones stay as arrays, up to the layer's share of the planner's resident budget
-(`planner.resident_experts`). The projection computes what `QuantizedSwitchLinear` computes, through the same
-`gather_qmm`, reading at most `chunk` experts of a call at a time (`planner.in_flight_bytes` reserves them).
+(`planner.resident_experts`). The projection computes what `QuantizedSwitchLinear` computes, with one
+`quantized_matmul` per picked expert, reading at most `chunk` experts of a call at a time (`planner.in_flight_bytes`
+reserves them).
 """
 import json
 import os
@@ -169,14 +170,15 @@ def _streamed_linear_class():
                 experts = uniq[c:c + self.chunk]
                 lo, hi = starts[c], (starts[c + self.chunk] if c + self.chunk < len(uniq) else flat.size)
                 parts = self.cache.get_many([int(e) for e in experts])
-                stacked = [mx.stack(list(p)) for p in zip(*parts)]
-                local = np.searchsorted(experts, by_expert[lo:hi]).astype(np.uint32)
-                outs.append(mx.gather_qmm(rows[mx.array(order[lo:hi])], stacked[0], stacked[1],
-                                          stacked[2] if len(stacked) > 2 else None, rhs_indices=mx.array(local),
-                                          transpose=True, group_size=self.group_size, bits=self.bits, mode=self.mode,
-                                          sorted_indices=True))
+                # one matmul per expert over its rows (contiguous once sorted): stacking the experts for gather_qmm
+                # would copy every one of them, held or not, on each call
+                sel = rows[mx.array(order[lo:hi])]
+                ends = list(starts[c + 1:c + len(experts)]) + [hi]
+                outs.extend(mx.quantized_matmul(sel[s - lo:t - lo], *p, transpose=True, group_size=self.group_size,
+                                                bits=self.bits, mode=self.mode)
+                            for p, s, t in zip(parts, starts[c:c + len(experts)], ends))
                 if len(uniq) > self.chunk:
-                    mx.eval(outs[-1])  # a prefill: free this chunk's experts before the next is read
+                    mx.eval(outs[-len(experts):])  # a prefill: free this chunk's experts before the next is read
             inverse = np.empty_like(order)
             inverse[order] = np.arange(order.size)
             y = mx.concatenate(outs)[mx.array(inverse)]
