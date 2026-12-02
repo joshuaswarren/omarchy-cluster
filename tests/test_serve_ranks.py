@@ -184,3 +184,31 @@ def test_a_stream_plan_is_served_only_with_its_split(tmp_path, monkeypatch, clus
     with pytest.raises(SystemExit, match="MLX_OMARCHY_PIPELINE_PRUNE=1 --nodes studio,m2 --split 5,3"):
         cli.cmd_serve(serve_args(make_model(tmp_path)))
     assert cluster == []
+
+
+def _streaming_info(**kw):
+    """A quantized MoE of 8 layers: 1 MB dense a layer, 16 experts of 1 MB, the last rank's float32 embedding 6 MB."""
+    info = {"ref": "m", "path": None, "layers": 8, "hidden": 64, "kv_heads": 1, "head_dim": 8, "kv_layers": 8,
+            "kv_pattern": [True] * 8, "kv_window_layers": [False] * 8, "kv_window": 0, "experts": 16, "top_k": 2,
+            "expert_bytes": 1_000_000, "moe_layers": 7, "dense_bytes_per_layer": 1_000_000, "stream": True,
+            "embed_bytes": 6_000_000, "head_bytes": 0, "prunes_tables": True, "weights_bytes": 8 * 17_000_000}
+    return dict(info, **kw)
+
+
+def test_an_explicit_streamed_split_is_checked_against_the_tables_each_rank_holds(monkeypatch, cluster):
+    from omarchy_cluster import planner
+    monkeypatch.setattr(planner, "model_info_or_hub", lambda ref: _streaming_info())
+    # 12 MB free: 10.8 MB usable; 3 x 2 MB in flight leaves 4 layers of 1 MB, but beside the 6 MB embedding none
+    monkeypatch.setattr(cli.discover, "discover_nodes", lambda *a, **k: make_nodes(free=12_000_000))
+    with pytest.raises(SystemExit, match="m2: 4 layers do not fit"):
+        cli._explicit_plan(serve_args("m", nodes="studio,m2", split="4,4"))
+    plan = cli._explicit_plan(serve_args("m", nodes="m2,studio", split="4,4", no_fit_check=True))
+    assert [s["max_layers"] for s in plan["stages"]] == [4, 0]
+
+
+def test_one_rank_is_held_to_resident_memory(monkeypatch, cluster):
+    from omarchy_cluster import planner
+    monkeypatch.setattr(planner, "model_info_or_hub", lambda ref: _streaming_info())
+    monkeypatch.setattr(cli.discover, "discover_nodes", lambda *a, **k: make_nodes(free=12_000_000))
+    with pytest.raises(SystemExit, match="studio: 8 layers do not fit"):
+        cli._explicit_plan(serve_args("m", nodes="studio", split="8"))

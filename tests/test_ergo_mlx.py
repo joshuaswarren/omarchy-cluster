@@ -169,7 +169,13 @@ def test_a_rank_short_of_memory_streams_its_experts_and_matches_a_direct_load(tm
     from omarchy_cluster import facts
     weights = _ergo()
     d = _ergo_checkpoint(tmp_path, weights)
-    monkeypatch.setattr(facts, "memory_free_bytes", lambda: 2_000_000)  # holds fewer than the 8 layers resident
+    from omarchy_cluster import planner
+    info = rank._split_info(str(d))
+    free = 100_000
+    while planner.stream_layers(free - planner.table_bytes(info, 0, 1) / 0.9, info) < 8:
+        free += 100_000  # the least memory that serves the 8 layers with their experts streamed
+    assert planner.max_layers(free, info) < 8
+    monkeypatch.setattr(facts, "memory_free_bytes", lambda: free)
     model, _, _, _ = rank._sharded_load(str(d), FakeGroup(0, 1), counts=[8])
     streamed = [layer.mlp.switch_mlp.fc1 for layer in model.model.layers[1:]]
     assert all(type(fc).__name__ == "StreamedSwitchLinear" for fc in streamed)

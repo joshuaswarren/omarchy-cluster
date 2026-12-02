@@ -550,8 +550,12 @@ def _explicit_plan(args):
     stages = []
     for r, (name, count) in enumerate(zip(names, counts)):
         free = found[name]["memory_free_bytes"]
-        # a rank of a pipeline streams the routed experts it cannot hold (rank._stream_short_layers); one rank does not
-        cap = planner.stage_cap(free, info, args.ctx) if len(names) > 1 else planner.max_layers(free, info, args.ctx)
+        # a rank of a pipeline streams the routed experts it cannot hold (rank._stream_short_layers), beside the tables
+        # it holds (the rank prunes with MLX_OMARCHY_PIPELINE_PRUNE=1 by default); one rank does not stream
+        if len(names) > 1:
+            cap = planner.stage_cap(free - planner.table_bytes(info, r, len(names)) / 0.9, info, args.ctx)
+        else:
+            cap = planner.max_layers(free, info, args.ctx)
         first = sum(counts[r + 1:])
         print("rank %d  %-16s layers %d-%d (%d), free memory holds %d" % (r, name, first, first + count - 1, count, cap))
         stages.append({"node": name, "max_layers": cap})
@@ -565,7 +569,8 @@ def _explicit_plan(args):
         if info.get("stream") and names.count(name) > 1 and held > planner.max_layers(
                 found[name]["memory_free_bytes"], info, args.ctx):
             # each streaming rank sizes its expert cache from the node's whole free memory
-            sys.exit("%s: its ranks would stream experts; give a streaming node one rank" % name)
+            sys.exit("%s: %d layers on %d ranks exceed what it holds resident, and ranks that stream experts need a "
+                     "node each" % (name, held, names.count(name)))
     return {"mode": "pipeline" if len(stages) > 1 else "replica", "model": info["ref"], "layers": info["layers"],
             "ctx_tokens": args.ctx, "stages": stages, "boundaries": [], "decode_tail": names[0]}
 

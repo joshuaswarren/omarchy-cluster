@@ -9,19 +9,31 @@ room for) and the most recently used ones stay as arrays, up to the layer's shar
 """
 import json
 import os
+import re
 import struct
 from collections import OrderedDict
 
 # Expert projections of mlx-lm's SwitchMLP (fc1, fc2) and SwitchGLU (gate_proj, up_proj, down_proj).
 PROJECTIONS = ("fc1", "fc2", "gate_proj", "up_proj", "down_proj")
-# Checkpoint names of a layer's expert projections, by format: the released Ergo shards, then mlx_lm.convert output.
-# The Ergo names are those its class (omarchy-mlx serve/mlx_omarchy_ergo) sanitizes; a rename there must follow here.
-EXPERT_NAMES = (
-    {"fc1": {"weight": "layers.{i}.feed_forward.up_proj", "scales": "layers.{i}.feed_forward.up_proj_scale"},
-     "fc2": {"weight": "layers.{i}.feed_forward.down_proj", "scales": "layers.{i}.feed_forward.down_proj_scale"}},
-    {p: {part: "model.layers.{i}.mlp.switch_mlp.%s.%s" % (p, part) for part in ("weight", "scales", "biases")}
-     for p in PROJECTIONS},
-)
+# Checkpoint names of the expert projections, at any prefix (as mlx-lm matches layers): the released Ergo shards, whose
+# names its class (omarchy-mlx serve/mlx_omarchy_ergo) sanitizes, so a rename there must follow here; and the
+# mlx_lm.convert names of SwitchMLP and SwitchGLU.
+_ERGO = re.compile(r"(?:^|\.)layers\.(\d+)\.feed_forward\.(up|down)_proj(_scale)?$")
+_CONVERTED = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.switch_mlp\.(%s)\.(weight|scales|biases)$" % "|".join(PROJECTIONS))
+
+
+def expert_index(weight_map):
+    """{(layer, projection, part): checkpoint name} of every expert tensor the streamer knows how to read."""
+    out = {}
+    for name in weight_map:
+        m = _ERGO.search(name)
+        if m:
+            out[(int(m.group(1)), "fc1" if m.group(2) == "up" else "fc2", "scales" if m.group(3) else "weight")] = name
+            continue
+        m = _CONVERTED.search(name)
+        if m:
+            out[(int(m.group(1)), m.group(2), m.group(3))] = name
+    return out
 
 _NP_DTYPES = {"U8": "uint8", "I8": "int8", "F8_E4M3": "uint8", "F8_E5M2": "uint8", "F8_E8M0": "uint8",
               "U32": "uint32", "F16": "float16", "BF16": "uint16", "F32": "float32"}
@@ -37,7 +49,10 @@ def tensor_extents(path):
 
 
 class ExpertSource:
-    """One expert tensor ([experts, ...], expert axis first) in a safetensors file; reads one expert's slice."""
+    """One expert tensor ([experts, ...], expert axis first) in a safetensors file; reads one expert's slice. The
+    sources of one file share one descriptor: a rank streaming 63 Ergo layers would otherwise hold 252 of them."""
+
+    _fds = {}
 
     def __init__(self, path, name, as_uint32=False):
         self.path, self.name, self.as_uint32 = path, name, as_uint32
@@ -52,7 +67,9 @@ class ExpertSource:
             for d in shape[1:]:
                 per *= d
             self._meta = (dtype, shape, offset, per)
-            self._fd = os.open(self.path, os.O_RDONLY)
+            if self.path not in ExpertSource._fds:
+                ExpertSource._fds[self.path] = os.open(self.path, os.O_RDONLY)
+            self._fd = ExpertSource._fds[self.path]
         return self._meta
 
     def read(self, e):
@@ -136,13 +153,10 @@ def _streamed_linear_class():
     return StreamedSwitchLinear
 
 
-def _names(weight_map, i, projections):
-    for table in EXPERT_NAMES:
-        got = {p: {part: name.format(i=i) for part, name in table[p].items() if name.format(i=i) in weight_map}
-               for p in projections if p in table}
-        if len(got) == len(projections) and all("weight" in p and "scales" in p for p in got.values()):
-            return got
-    return None
+def _names(index, i, projections):
+    got = {p: {part: index[(i, p, part)] for part in ("weight", "scales", "biases") if (i, p, part) in index}
+           for p in projections}
+    return got if all("weight" in parts and "scales" in parts for parts in got.values()) else None
 
 
 def stream_experts(layers, model_dir, weight_map, capacity, chunk):
@@ -151,6 +165,7 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk):
     quantized routed experts are left as they are. Returns how many layers stream. Their resident expert arrays are
     dropped unread, so a lazy load never reads them."""
     cls = _streamed_linear_class()
+    index = expert_index(weight_map)
     count = 0
     for i, layer in enumerate(layers):
         switch = getattr(getattr(layer, "mlp", None), "switch_mlp", None)
@@ -161,7 +176,7 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk):
             q = getattr(switch, p)
             if "bias" in q or getattr(q, "global_scale", None) is not None:
                 raise ValueError("layer %d %s: expert bias or global scale is not streamed" % (i, p))
-        names = _names(weight_map, i, projections)
+        names = _names(index, i, projections)
         if names is None:
             raise KeyError("layer %d: no quantized expert tensors under a known name in the index" % i)
         for p, parts in names.items():

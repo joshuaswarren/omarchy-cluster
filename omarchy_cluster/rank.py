@@ -178,11 +178,12 @@ def _stream_short_layers(inner, model_ref):
     # The tables this rank holds come out of the budget (ErgoModel.pipeline prunes the others with
     # MLX_OMARCHY_PIPELINE_PRUNE=1, after this hook).
     prune = os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") == "1"
-    rank, size = inner.pipeline_rank, inner.pipeline_size
-    tables = (info.get("head_bytes", 0) if rank == 0 or not prune else 0) + \
-        (info.get("embed_bytes", 0) if rank == size - 1 or not prune else 0)
+    free -= planner.table_bytes(info, inner.pipeline_rank, inner.pipeline_size, prune) / 0.9
+    if planner.stream_layers(free, info) < len(held):
+        raise RuntimeError("%d layers do not fit this rank's free memory even with their experts streamed (it holds %d)"
+                           % (len(held), planner.stream_layers(free, info)))
     moe = sum(1 for layer in held if hasattr(getattr(layer, "mlp", None), "switch_mlp")) or 1
-    per_layer = planner.resident_experts(free - tables / 0.9, len(held), info) // moe
+    per_layer = planner.resident_experts(free, len(held), info) // moe
     n = experts.stream_experts(inner.layers, info["path"], info["weight_map"], per_layer, info["top_k"])
     if n:
         print("rank streams the routed experts of %d layers, %d resident per layer" % (n, per_layer), flush=True)

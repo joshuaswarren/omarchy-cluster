@@ -122,11 +122,14 @@ def test_a_rank_streams_only_when_its_layers_do_not_fit(tmp_path, monkeypatch):
     monkeypatch.setattr(facts, "memory_free_bytes", lambda: 10 ** 10)
     assert rank._stream_short_layers(inner, "t/moe") == 0  # 280 MB fit in 10 GB: resident as before
     assert hasattr(switch.fc1, "weight")
-    free = 300 * MB  # 270 MB usable: the dense layers (40 MB) and 2 x 2 in flight (120 MB) leave room for 3 experts
+    free = 300 * MB  # 270 MB usable: the dense layers (40 MB) and 3 x 2 in flight (180 MB) leave room for 1 expert
     monkeypatch.setattr(facts, "memory_free_bytes", lambda: free)
     assert planner.max_layers(free, info) < 2 <= planner.stage_cap(free, info)
     assert rank._stream_short_layers(inner, "t/moe") == 1
-    assert switch.fc1.cache.capacity == 3 and switch.fc1.chunk == 2
+    assert switch.fc1.cache.capacity == 1 and switch.fc1.chunk == 2
+    monkeypatch.setattr(facts, "memory_free_bytes", lambda: 100 * MB)  # 90 MB usable: 2 dense layers and 180 MB in flight do not fit
+    with pytest.raises(RuntimeError, match="even with their experts streamed"):
+        rank._stream_short_layers(inner, "t/moe")
 
 
 def test_a_prefill_reads_its_experts_a_chunk_at_a_time_and_matches(tmp_path):
@@ -157,3 +160,37 @@ def test_swiglu_experts_stream_too(tmp_path):
     layer.mlp.switch_mlp = glu
     n = experts.stream_experts([None, None, layer], str(tmp_path), {k: "m.safetensors" for k in tensors}, 2, 2)
     assert n == 1 and mx.array_equal(glu(x, inds), want).item()
+
+
+def test_expert_names_match_at_any_prefix_and_unknown_layouts_do_not_stream():
+    wm = {"language_model.model.layers.3.mlp.switch_mlp.gate_proj.weight": "a",
+          "language_model.model.layers.3.mlp.switch_mlp.gate_proj.scales": "a",
+          "layers.1.feed_forward.up_proj_scale": "b", "layers.1.feed_forward.shared_up_proj": "b"}
+    assert experts.expert_index(wm) == {(3, "gate_proj", "weight"): "language_model.model.layers.3.mlp.switch_mlp.gate_proj.weight",
+                                        (3, "gate_proj", "scales"): "language_model.model.layers.3.mlp.switch_mlp.gate_proj.scales",
+                                        (1, "fc1", "scales"): "layers.1.feed_forward.up_proj_scale"}
+    from omarchy_cluster import planner
+    muse = {"model.language_model.layers.0.mlp.experts.gate_up_proj": "x"}
+    assert planner._with_map({"stream": True}, {"weight_map": muse})["stream"] is False
+    assert planner._with_map({"stream": True}, {"weight_map": wm})["stream"] is True
+
+
+def test_the_sources_of_one_file_share_a_descriptor(tmp_path):
+    switch = quantized_switch()
+    weight_map = ergo_checkpoint(tmp_path, switch)
+    path = str(tmp_path / "model-00003-of-00065.safetensors")
+    a = experts.ExpertSource(path, "layers.1.feed_forward.up_proj", as_uint32=True)
+    b = experts.ExpertSource(path, "layers.1.feed_forward.down_proj_scale")
+    a.read(0), b.read(0)
+    assert a._fd == b._fd
+    assert weight_map
+
+
+def test_an_expert_bias_is_refused(tmp_path):
+    switch = SwitchMLP(D, H, E, activation=relu2, bias=True)
+    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    with pytest.raises(ValueError, match="bias"):
+        experts.stream_experts([layer], str(tmp_path), {}, capacity=1, chunk=2)
