@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import sys
 import threading
 import urllib.error
@@ -57,6 +58,7 @@ def base_url(server):
     b"[]", b"null", b"42", b"{",
     b'{"max_tokens": null}', b'{"max_tokens": "invalid"}',
     b'{"max_tokens": []}', b'{"max_tokens": 1e1000}',
+    b'{"max_tokens": 0}', b'{"max_tokens": -1}',
 ])
 def test_invalid_completion_request_returns_http_400(path, body, monkeypatch, http_server):
     server = http_server(Gateway)
@@ -601,6 +603,21 @@ def test_stream_over_a_json_only_engine_relays_an_engine_error(monkeypatch, http
     events = [json.loads(line[6:]) for line in lines
               if line.startswith("data: ") and line != "data: [DONE]"]
     assert events[0]["error"] == "llama-server: out of slots"
+    assert lines[-1] == "data: [DONE]"
+
+
+def test_stream_with_an_unreachable_engine_sends_an_error_event_then_done(monkeypatch, http_server):
+    """The 200 and SSE headers are out before the engine call: a refused connection must still
+    reach the client as an error event and [DONE], not as an empty stream."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        closed = "http://127.0.0.1:%d" % s.getsockname()[1]
+    gateway = http_server(Gateway)
+    monkeypatch.setattr(Gateway, "engine", closed)
+    lines = _stream_lines(gateway)
+    events = [json.loads(line[6:]) for line in lines
+              if line.startswith("data: ") and line != "data: [DONE]"]
+    assert events and events[0]["error"].startswith("engine: ")
     assert lines[-1] == "data: [DONE]"
 
 
