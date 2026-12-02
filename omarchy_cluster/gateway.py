@@ -11,6 +11,7 @@ import argparse
 import hmac
 import ipaddress
 import json
+import os
 import threading
 import time
 import urllib.error
@@ -23,6 +24,19 @@ from . import token as cluster_token
 GATEWAY_PORT = 8020
 MAX_CONCURRENT = 4  # llama-server's default slot count; the MLX ranks queue behind their own worker
 QUEUE_WAIT_S = 600.0
+STREAM_TIMEOUT_S = 1800.0
+
+
+def _stream_timeout():
+    raw = os.environ.get("OMARCHY_STREAM_TIMEOUT_S")
+    if raw:
+        try:
+            v = float(raw)
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    return STREAM_TIMEOUT_S
 # Default 0.0 keeps configured k>1 concurrency active for any model/chip speed;
 # pass --concurrency-floor-tokps (or set Gateway.floor_tokps) to enable an
 # aggregate tok/s downshift floor. Previously hardcoded to 154.63 from one 4B
@@ -312,7 +326,7 @@ class Gateway(BaseHTTPRequestHandler):
                     Gateway._running -= 1
                 slots.release()
         try:
-            with urllib.request.urlopen(rq, timeout=600) as r:
+            with urllib.request.urlopen(rq, timeout=_stream_timeout()) as r:
                 res = json.loads(r.read())
         except urllib.error.HTTPError as e:
             if e.code == 400:  # the engine refused the request itself: the client needs its reason
@@ -363,7 +377,7 @@ def _engine_items(rq, engine):
     """The engine's reply to a streamed request as items. The client already has its 200, so an engine
     that refuses, fails or breaks off mid-reply ends the stream with one error item, never in silence."""
     try:
-        with urllib.request.urlopen(rq, timeout=600) as r:
+        with urllib.request.urlopen(rq, timeout=_stream_timeout()) as r:
             if "text/event-stream" in r.headers.get("Content-Type", ""):
                 final = False
                 for item in _sse_items(r):
