@@ -56,7 +56,7 @@ def test_streamed_experts_match_resident_ones(tmp_path, n_tokens):
     layer = nn.Module()
     layer.mlp = nn.Module()
     layer.mlp.switch_mlp = switch
-    assert experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=3) == 1
+    assert experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=3, chunk=2) == 1
     assert not hasattr(switch.fc1, "weight")  # the resident copies are gone
     got = switch(x, inds)
     assert mx.array_equal(got, want).item()
@@ -71,7 +71,7 @@ def test_the_cache_reads_an_expert_once_while_it_stays_held(tmp_path):
     layer = nn.Module()
     layer.mlp = nn.Module()
     layer.mlp.switch_mlp = switch
-    experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=2)
+    experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=2, chunk=2)
     x, _ = routed(1)
     pick = mx.array([[[1, 4]]])
     for _ in range(3):
@@ -91,7 +91,7 @@ def test_converted_mlx_checkpoints_stream_too(tmp_path):
     layer = nn.Module()
     layer.mlp = nn.Module()
     layer.mlp.switch_mlp = switch
-    experts.stream_experts([layer], str(tmp_path), {k: "model.safetensors" for k in tensors}, capacity=8)
+    experts.stream_experts([layer], str(tmp_path), {k: "model.safetensors" for k in tensors}, capacity=8, chunk=2)
     assert mx.array_equal(switch(x, inds), want).item()
 
 
@@ -100,7 +100,7 @@ def test_a_layer_whose_experts_the_index_does_not_name_is_refused(tmp_path):
     layer.mlp = nn.Module()
     layer.mlp.switch_mlp = quantized_switch()
     with pytest.raises(KeyError):
-        experts.stream_experts([layer], str(tmp_path), {"layers.0.attention.wo.weight": "x"}, capacity=1)
+        experts.stream_experts([layer], str(tmp_path), {"layers.0.attention.wo.weight": "x"}, capacity=1, chunk=2)
 
 
 def test_a_rank_streams_only_when_its_layers_do_not_fit(tmp_path, monkeypatch):
@@ -112,17 +112,48 @@ def test_a_rank_streams_only_when_its_layers_do_not_fit(tmp_path, monkeypatch):
     moe.mlp = nn.Module()
     moe.mlp.switch_mlp = switch
     inner.layers = [dense, moe]
+    inner.pipeline_rank, inner.pipeline_size = 0, 2
     MB = 10 ** 6
     info = {"ref": "t/moe", "path": str(tmp_path), "layers": 2, "hidden": D, "kv_heads": 1, "head_dim": 8,
             "kv_layers": 2, "kv_pattern": [True, True], "kv_window_layers": [False, False], "kv_window": 0,
             "experts": E, "top_k": 2, "expert_bytes": 30 * MB, "moe_layers": 1, "dense_bytes_per_layer": 20 * MB,
-            "weights_bytes": 40 * MB + E * 30 * MB, "weight_map": weight_map}
+            "weights_bytes": 40 * MB + E * 30 * MB, "weight_map": weight_map, "stream": True}
     monkeypatch.setattr(rank, "_split_info", lambda ref: info)
     monkeypatch.setattr(facts, "memory_free_bytes", lambda: 10 ** 10)
     assert rank._stream_short_layers(inner, "t/moe") == 0  # 280 MB fit in 10 GB: resident as before
     assert hasattr(switch.fc1, "weight")
-    free = 300 * MB  # 270 MB usable: the dense layers (40 MB) and 2 in flight (60 MB) leave room for 5 experts
+    free = 300 * MB  # 270 MB usable: the dense layers (40 MB) and 2 x 2 in flight (120 MB) leave room for 3 experts
     monkeypatch.setattr(facts, "memory_free_bytes", lambda: free)
     assert planner.max_layers(free, info) < 2 <= planner.stage_cap(free, info)
     assert rank._stream_short_layers(inner, "t/moe") == 1
-    assert switch.fc1.cache.capacity == 5
+    assert switch.fc1.cache.capacity == 3 and switch.fc1.chunk == 2
+
+
+def test_a_prefill_reads_its_experts_a_chunk_at_a_time_and_matches(tmp_path):
+    switch = quantized_switch()
+    x, inds = routed(40, seed=1)  # every one of the 8 experts is picked
+    want = switch(x, inds)
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    experts.stream_experts([None, layer], str(tmp_path), ergo_checkpoint(tmp_path, switch), capacity=0, chunk=3)
+    assert mx.array_equal(switch(x, inds), want).item()
+    assert switch.fc1.cache.reads == E and len(switch.fc1.cache.held) == 0
+
+
+def test_swiglu_experts_stream_too(tmp_path):
+    from mlx_lm.models.switch_layers import SwitchGLU
+    mx.random.seed(4)
+    glu = SwitchGLU(D, H, E)
+    nn.quantize(glu, group_size=32, bits=4)
+    mx.eval(glu.parameters())
+    x, inds = routed(5)
+    want = glu(x, inds)
+    tensors = {"model.layers.2.mlp.switch_mlp.%s.%s" % (p, part): getattr(getattr(glu, p), part)
+               for p in ("gate_proj", "up_proj", "down_proj") for part in ("weight", "scales", "biases")}
+    mx.save_safetensors(str(tmp_path / "m.safetensors"), tensors)
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = glu
+    n = experts.stream_experts([None, None, layer], str(tmp_path), {k: "m.safetensors" for k in tensors}, 2, 2)
+    assert n == 1 and mx.array_equal(glu(x, inds), want).item()

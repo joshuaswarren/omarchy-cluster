@@ -63,27 +63,29 @@ A layer's share is its weights plus its KV cache for the planned context.
 
 ### Streamed experts (a MoE larger than the cluster)
 
-When no set of nodes holds a mixture-of-experts model in free memory, `place`
-returns a `STREAM` plan instead of none. Every unified-memory node is a rank, in
-descending memory, rank 0 first. Each rank keeps the dense part of its layers
-(attention, router, shared expert), their KV and as many routed experts as fit;
-the rest stay in the checkpoint files and are read when the router picks them.
+When no set of nodes holds a quantized mixture-of-experts model in free memory,
+`place` returns a `STREAM` plan instead of none. It needs at least two nodes;
+every unified-memory node is a rank, in descending memory, rank 0 first. Each rank
+keeps the dense part of its layers (attention, router, shared expert), their KV
+and as many routed experts as fit; the rest stay in the checkpoint files on its
+own model volume and are read when the router picks them.
 
 - Sizes come from the config: experts, top-k, the expert matrices and the
   quantization (MXFP4 is 4.25 bits a weight: one 8-bit scale per 32). Amazon Ergo:
   35,651,584 bytes an expert, 256 experts in each of 63 MoE layers.
 - With `MLX_OMARCHY_PIPELINE_PRUNE=1` rank 0 alone holds the head and the last rank
-  alone the embedding (Ergo keeps it float32: 8.6 GB), so the last rank is the
+  alone the embedding (Ergo's is float32: 8.6 GB), so the last rank is the
   smallest node that holds the embedding and one layer.
+- A rank's layers are capped by its free memory and by its model volume, which
+  must hold the files of its layers.
 - The split minimises the expert bytes each rank reads per token, at its
   `model_volume_read_bps` (2 GB/s when its facts do not say), assuming uniform
   routing. That is an upper bound: skewed routing reads less.
-- Each stage lists its checkpoint files (`shards`, from the index) and whether
-  they fit its model volume (`local`) or come from the bulk store (`bulk`; serve
-  the model by its path on that store).
-- Serve it with the printed `--nodes ... --split ...`. A rank whose layers do not
-  fit its free memory streams their routed experts itself (`experts.py`); a
-  rank whose layers fit loads them as before.
+- Serve it with the printed `--rank-env MLX_OMARCHY_PIPELINE_PRUNE=1 --nodes ...
+  --split ...`; `serve` refuses a stream plan without them. A rank whose layers do
+  not fit its free memory streams their routed experts itself (`experts.py`),
+  reading at most top-k experts of a call at a time; a rank whose layers fit loads
+  them as before. A streaming node runs one rank.
 
 ### Multi-rank on one node
 

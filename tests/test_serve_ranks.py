@@ -176,3 +176,11 @@ def test_a_remote_node_that_advertises_no_address_is_refused_before_any_rank_sta
     with pytest.raises(SystemExit, match="m2.*address"):
         cli.cmd_serve(serve_args(make_model(tmp_path), nodes="m2"))
     assert cluster == []
+
+
+def test_a_stream_plan_is_served_only_with_its_split(tmp_path, monkeypatch, cluster):
+    plan = {"mode": "stream", "split": [5, 3], "stages": [{"node": "studio"}, {"node": "m2"}]}
+    monkeypatch.setattr(cli, "cmd_place", lambda args: plan)
+    with pytest.raises(SystemExit, match="MLX_OMARCHY_PIPELINE_PRUNE=1 --nodes studio,m2 --split 5,3"):
+        cli.cmd_serve(serve_args(make_model(tmp_path)))
+    assert cluster == []

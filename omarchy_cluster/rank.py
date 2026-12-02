@@ -162,20 +162,28 @@ def _sharded_load(model_ref, group, counts=None):
 
 
 def _stream_short_layers(inner, model_ref):
-    """When this rank's layers do not fit its free memory and the model is a MoE, leave their routed experts in the
-    checkpoint and read them as the router picks them (experts.py), keeping the planner's resident budget. Runs inside
-    the split, before sharded_load evaluates the parameters, so the experts are never loaded whole. Returns the layers
-    that stream."""
+    """When this rank's layers do not fit its free memory and the model's routed experts are quantized, leave them in
+    the checkpoint and read them as the router picks them (experts.py), within the planner's resident budget. Runs
+    inside the split, before sharded_load evaluates the parameters, so the experts are never loaded whole. Only an
+    explicit split (serve --nodes --split) gives a rank more layers than its memory holds; the measured split does not.
+    Returns the layers that stream."""
     from . import experts, facts, planner
     info = _split_info(model_ref)
     held = [layer for layer in inner.layers if layer is not None]
     free = facts.memory_free_bytes()
-    if "experts" not in info or not info.get("weight_map") or len(held) <= planner.max_layers(free, info):
+    if not info.get("stream") or not info.get("weight_map") or len(held) <= planner.max_layers(free, info):
         return 0
+    # The tables this rank holds come out of the budget (ErgoModel.pipeline prunes the others with
+    # MLX_OMARCHY_PIPELINE_PRUNE=1, after this hook).
+    prune = os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") == "1"
+    rank, size = inner.pipeline_rank, inner.pipeline_size
+    tables = (info.get("head_bytes", 0) if rank == 0 or not prune else 0) + \
+        (info.get("embed_bytes", 0) if rank == size - 1 or not prune else 0)
     moe = sum(1 for layer in held if hasattr(getattr(layer, "mlp", None), "switch_mlp")) or 1
-    per_layer = max(planner.resident_experts(free, len(held), info) // moe, info["top_k"])
-    n = experts.stream_experts(inner.layers, info["path"], info["weight_map"], per_layer)
-    print("rank streams the routed experts of %d layers, %d resident per layer" % (n, per_layer), flush=True)
+    per_layer = planner.resident_experts(free - tables / 0.9, len(held), info) // moe
+    n = experts.stream_experts(inner.layers, info["path"], info["weight_map"], per_layer, info["top_k"])
+    if n:
+        print("rank streams the routed experts of %d layers, %d resident per layer" % (n, per_layer), flush=True)
     return n
 
 
@@ -278,7 +286,7 @@ def _measured_split(model_ref, group):
     import mlx.core as mx
     from . import facts, planner
     info = _split_info(model_ref)
-    cap = planner.stage_cap(facts.memory_free_bytes(), info)
+    cap = planner.max_layers(facts.memory_free_bytes(), info)
     # time the layers from the config alone (shapes and quantisation, no weight files): a rank holds only its own shards
     cfg_dir = _config_only_dir(info["path"])
     try:

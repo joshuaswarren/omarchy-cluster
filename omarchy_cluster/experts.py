@@ -5,20 +5,22 @@ dense part of its layers resident and replaces each quantized expert projection 
 experts stay in the safetensors file, the router's picks are read with pread (the page cache keeps what the node has
 room for) and the most recently used ones stay as arrays, up to the layer's share of the planner's resident budget
 (`planner.resident_experts`). The projection computes what `QuantizedSwitchLinear` computes, through the same
-`gather_qmm`, over the experts of this call only.
+`gather_qmm`, reading at most `chunk` experts of a call at a time (`planner.in_flight_bytes` reserves them).
 """
 import json
 import os
 import struct
 from collections import OrderedDict
 
+# Expert projections of mlx-lm's SwitchMLP (fc1, fc2) and SwitchGLU (gate_proj, up_proj, down_proj).
+PROJECTIONS = ("fc1", "fc2", "gate_proj", "up_proj", "down_proj")
 # Checkpoint names of a layer's expert projections, by format: the released Ergo shards, then mlx_lm.convert output.
 # The Ergo names are those its class (omarchy-mlx serve/mlx_omarchy_ergo) sanitizes; a rename there must follow here.
 EXPERT_NAMES = (
     {"fc1": {"weight": "layers.{i}.feed_forward.up_proj", "scales": "layers.{i}.feed_forward.up_proj_scale"},
      "fc2": {"weight": "layers.{i}.feed_forward.down_proj", "scales": "layers.{i}.feed_forward.down_proj_scale"}},
-    {fc: {part: "model.layers.{i}.mlp.switch_mlp.%s.%s" % (fc, part) for part in ("weight", "scales", "biases")}
-     for fc in ("fc1", "fc2")},
+    {p: {part: "model.layers.{i}.mlp.switch_mlp.%s.%s" % (p, part) for part in ("weight", "scales", "biases")}
+     for p in PROJECTIONS},
 )
 
 _NP_DTYPES = {"U8": "uint8", "I8": "int8", "F8_E4M3": "uint8", "F8_E5M2": "uint8", "F8_E8M0": "uint8",
@@ -97,52 +99,74 @@ def _streamed_linear_class():
     class StreamedSwitchLinear(nn.Module):
         """QuantizedSwitchLinear over experts that live in the checkpoint file (see the module docstring)."""
 
-        def __init__(self, like, cache):
+        def __init__(self, like, cache, chunk):
             super().__init__()
             self.group_size, self.bits, self.mode = like.group_size, like.bits, like.mode
             self.cache = cache  # a plain object, so not a parameter: nothing here is evaluated at load
+            self.chunk = chunk
 
         def __call__(self, x, indices, sorted_indices=False):
             # The router's picks decide what to read, so they are evaluated here.
             # shortcut: one host sync per projection; prefetch the next layer's picks if the sync shows in decode.
             picks = np.array(indices)
-            uniq, local = np.unique(picks, return_inverse=True)  # sorted: a sorted call stays sorted
-            parts = [self.cache.get(int(e)) for e in uniq]
-            # shortcut: stacks this call's experts each time (8 per token); keep a stacked resident set if it shows
-            stacked = [mx.stack(list(p)) for p in zip(*parts)]
-            return mx.gather_qmm(x, stacked[0], stacked[1], stacked[2] if len(stacked) > 2 else None,
-                                 rhs_indices=mx.array(local.reshape(picks.shape).astype(np.uint32)), transpose=True,
-                                 group_size=self.group_size, bits=self.bits, mode=self.mode,
-                                 sorted_indices=sorted_indices)
+            flat = picks.reshape(-1)
+            # One row per (token, pick): SwitchMLP passes x as [..., 1, 1, D] against [..., k] picks, or sorted [M, 1, D]
+            rows = mx.broadcast_to(x, picks.shape + tuple(x.shape[-2:])).reshape(flat.size, *x.shape[-2:])
+            order = np.argsort(flat, kind="stable")
+            by_expert = flat[order]
+            uniq, starts = np.unique(by_expert, return_index=True)
+            outs = []
+            for c in range(0, len(uniq), self.chunk):
+                experts = uniq[c:c + self.chunk]
+                lo, hi = starts[c], (starts[c + self.chunk] if c + self.chunk < len(uniq) else flat.size)
+                parts = [self.cache.get(int(e)) for e in experts]
+                stacked = [mx.stack(list(p)) for p in zip(*parts)]
+                local = np.searchsorted(experts, by_expert[lo:hi]).astype(np.uint32)
+                outs.append(mx.gather_qmm(rows[mx.array(order[lo:hi])], stacked[0], stacked[1],
+                                          stacked[2] if len(stacked) > 2 else None, rhs_indices=mx.array(local),
+                                          transpose=True, group_size=self.group_size, bits=self.bits, mode=self.mode,
+                                          sorted_indices=True))
+                if len(uniq) > self.chunk:
+                    mx.eval(outs[-1])  # a prefill: free this chunk's experts before the next is read
+            inverse = np.empty_like(order)
+            inverse[order] = np.arange(order.size)
+            y = mx.concatenate(outs)[mx.array(inverse)]
+            return y.reshape(*picks.shape, *y.shape[-2:])
 
     return StreamedSwitchLinear
 
 
-def _names(weight_map, i):
+def _names(weight_map, i, projections):
     for table in EXPERT_NAMES:
-        got = {fc: {part: name.format(i=i) for part, name in parts.items() if name.format(i=i) in weight_map}
-               for fc, parts in table.items()}
-        if all("weight" in p and "scales" in p for p in got.values()):
+        got = {p: {part: name.format(i=i) for part, name in table[p].items() if name.format(i=i) in weight_map}
+               for p in projections if p in table}
+        if len(got) == len(projections) and all("weight" in p and "scales" in p for p in got.values()):
             return got
     return None
 
 
-def stream_experts(layers, model_dir, weight_map, capacity):
+def stream_experts(layers, model_dir, weight_map, capacity, chunk):
     """Replace the quantized expert projections of every held layer (None marks a layer another rank holds) by streamed
-    ones reading from model_dir. Layers without quantized routed experts are left as they are. Returns how many layers
-    stream. Their resident expert arrays are dropped unread, so a lazy load never reads them."""
+    ones reading from model_dir, each keeping `capacity` experts and reading at most `chunk` at a time. Layers without
+    quantized routed experts are left as they are. Returns how many layers stream. Their resident expert arrays are
+    dropped unread, so a lazy load never reads them."""
     cls = _streamed_linear_class()
     count = 0
     for i, layer in enumerate(layers):
         switch = getattr(getattr(layer, "mlp", None), "switch_mlp", None)
-        if switch is None or not hasattr(switch.fc1, "scales"):
+        projections = [p for p in PROJECTIONS if hasattr(getattr(switch, p, None), "scales")]
+        if not projections:
             continue
-        names = _names(weight_map, i)
+        for p in projections:
+            q = getattr(switch, p)
+            if "bias" in q or getattr(q, "global_scale", None) is not None:
+                raise ValueError("layer %d %s: expert bias or global scale is not streamed" % (i, p))
+        names = _names(weight_map, i, projections)
         if names is None:
             raise KeyError("layer %d: no quantized expert tensors under a known name in the index" % i)
-        for fc, parts in names.items():
+        for p, parts in names.items():
             sources = {part: ExpertSource(os.path.join(model_dir, weight_map[name]), name, as_uint32=part == "weight")
                        for part, name in parts.items()}
-            setattr(switch, fc, cls(getattr(switch, fc), ExpertCache(sources, capacity)))
+            setattr(switch, p, cls(getattr(switch, p), ExpertCache(sources, capacity), chunk))
         count += 1
     return count
