@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 from . import models, probe
 
@@ -65,8 +66,10 @@ def window_pattern(tc):
     return [False] * total, 0
 # Routed-expert matrices: ReLU^2 experts (Ergo) have up and down only; SwiGLU experts add a gate.
 _EXPERT_MATRICES = {"ergo": 2}
-# Classes that keep the embedding float32 in memory (Ergo's cast_predicate); the checkpoint stores it bfloat16.
+# Models whose embedding is float32 (Ergo: in its checkpoint and, by its cast_predicate, in memory).
 _FP32_EMBED = {"ergo"}
+# Experts in flight per projection, as top_k multiples: the experts read for a call and their stacked copy.
+IN_FLIGHT = 2
 # Microscaling formats: (bits, group) with one 8-bit scale per group.
 _MX_FORMATS = {"mxfp4": (4, 32), "mxfp8": (8, 32), "nvfp4": (4, 16)}
 DEFAULT_READ_BPS = 2e9  # a node's model-volume read rate when its facts do not report one
@@ -120,8 +123,9 @@ def _info(ref, path, cfg, weights):
         fp32 = tc.get("model_type", cfg.get("model_type")) in _FP32_EMBED
         info.update(experts=experts, top_k=top_k, expert_bytes=expert_bytes, moe_layers=moe_layers,
                     embed_bytes=table * (4 if fp32 else 2), head_bytes=table * 2,
-                    dense_bytes_per_layer=max(weights - moe_layers * experts * expert_bytes - 2 * table * 2, 0)
-                    / max(info["layers"], 1))
+                    stream=bits_per_weight(cfg) < 16,  # experts.py streams quantized experts only
+                    dense_bytes_per_layer=max(weights - moe_layers * experts * expert_bytes - table * (4 if fp32 else 2)
+                                              - table * 2, 0) / max(info["layers"], 1))
     return info
 
 
@@ -135,7 +139,13 @@ def model_info(model_ref):
         os.path.getsize(os.path.join(path, f))
         for f in os.listdir(path)
         if f.endswith(".safetensors"))
-    return _info(model_ref, path, cfg, weights)
+    index = None
+    try:
+        with open(os.path.join(path, "model.safetensors.index.json")) as f:
+            index = json.load(f)
+    except (OSError, ValueError):
+        pass
+    return _with_map(_info(model_ref, path, cfg, weights), index)
 
 
 def model_info_from_index(path, ref):
@@ -242,26 +252,32 @@ def max_layers(free_bytes, info, ctx_tokens=DEFAULT_CTX_TOKENS, weights_per_laye
     return max(int(budget // (per_weights + kv_bytes_per_token(info) * ctx_tokens / layers)), 0)
 
 
+def in_flight_bytes(info):
+    """Memory a streaming rank needs beyond its resident experts: experts.py reads at most top_k experts of a call at
+    a time and stacks them."""
+    return IN_FLIGHT * info["top_k"] * info["expert_bytes"]
+
+
 def stream_layers(free_bytes, info, ctx_tokens=DEFAULT_CTX_TOKENS):
-    """Layers a node can serve when it streams routed experts: their dense part and KV in memory, plus room for one
-    layer's top_k experts read from disk."""
-    return max_layers(free_bytes, info, ctx_tokens, info["dense_bytes_per_layer"], info["top_k"] * info["expert_bytes"])
+    """Layers a node can serve when it streams routed experts: their dense part and KV in memory, plus the experts in
+    flight."""
+    return max_layers(free_bytes, info, ctx_tokens, info["dense_bytes_per_layer"], in_flight_bytes(info))
 
 
 def stage_cap(free_bytes, info, ctx_tokens=DEFAULT_CTX_TOKENS):
     """Layers a rank can serve: all resident, or for a MoE model with its routed experts streamed (rank.py streams
     them when its layers do not fit)."""
     cap = max_layers(free_bytes, info, ctx_tokens)
-    return max(cap, stream_layers(free_bytes, info, ctx_tokens)) if "experts" in info else cap
+    return max(cap, stream_layers(free_bytes, info, ctx_tokens)) if info.get("stream") else cap
 
 
 def resident_experts(free_bytes, n, info, ctx_tokens=DEFAULT_CTX_TOKENS):
     """Routed experts (summed over its MoE layers) a node holding n layers keeps in memory: what is left of 90 % of
-    free_bytes after the dense part, the KV and one layer's top_k experts in flight.
+    free_bytes after the dense part, the KV and the experts in flight.
     shortcut: n layers count as min(n, moe_layers) MoE layers, one too many on the stage that holds a dense layer;
     count the dense layers by index if a model with several of them is placed."""
     eb = info["expert_bytes"]
-    left = free_bytes * 0.9 - n * info["dense_bytes_per_layer"] - _kv_bytes(info, n, ctx_tokens) - info["top_k"] * eb
+    left = free_bytes * 0.9 - n * info["dense_bytes_per_layer"] - _kv_bytes(info, n, ctx_tokens) - in_flight_bytes(info)
     return max(0, min(min(n, info["moe_layers"]) * info["experts"], int(left // eb)))
 
 
@@ -276,7 +292,8 @@ def stream_bytes_per_token(free_bytes, n, info, ctx_tokens=DEFAULT_CTX_TOKENS):
 def choose_stream_split(layer_ms, free, caps, read_bps, info, ctx_tokens=DEFAULT_CTX_TOKENS):
     """Per-rank layer counts (rank order) for a model whose experts stream, minimising the decode step: the sum over
     ranks of layers x ms per layer plus the rank's expert reads at its read rate. Each layer goes to the rank whose
-    step grows least; both terms are convex in the layer count, so the greedy order is optimal. None when the caps
+    step grows least. That is optimal when every layer adds the same KV; with mixed window and full-attention layers
+    the worst-window KV charge is not convex and the greedy split can be a little off the best. None when the caps
     cannot hold the layers."""
     size, n_layers = len(layer_ms), info["layers"]
     if n_layers < size or min(caps) < 1 or sum(caps) < n_layers:
@@ -420,7 +437,7 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
                 "decode_tail": stages[-1]["node"],
                 "stages": stages, "boundaries": boundaries}
         break
-    if plan is None and _disk and "experts" in info:
+    if plan is None and _disk and info.get("stream"):
         plan = plan_stream(nodes, links, info, ctx_tokens, no_decode)
         if plan["mode"] != "none":
             return plan
@@ -454,15 +471,14 @@ def _boundaries(links, names, info):
 
 def layer_shards(weight_map, first, last, n_layers):
     """The checkpoint files that hold layers first..last, from the index's weight_map (`layers.N.` or
-    `model.layers.N.` names), plus the files of the embedding, final norm and head on a stage at either end."""
+    any `layers.N.` prefix), plus the files of the embedding, final norm and head on a stage at either end."""
     files = set()
     for name, f in weight_map.items():
-        parts = name.split(".")
-        i = parts.index("layers") + 1 if "layers" in parts[:2] else None
-        if i is None or not parts[i].isdigit():
+        m = re.search(r"(?:^|\.)layers\.(\d+)\.", name)  # mlx-lm sharded_load's match, at any depth
+        if m is None:
             if first == 0 or last == n_layers - 1:
                 files.add(f)
-        elif first <= int(parts[i]) <= last:
+        elif first <= int(m.group(1)) <= last:
             files.add(f)
     return sorted(files)
 
@@ -472,9 +488,8 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=())
     its layers' dense part and as many routed experts as fit, and reads the rest from disk. Ranks run in descending
     memory, rank 0 (the decode tail, the last layers) first, so the plan is the `serve --nodes --split` order.
 
-    Each stage's checkpoint files come from its own model volume when they fit there, else from the bulk store.
-    shortcut: both sources are charged the node's model-volume read rate; give bulk-store nodes their own rate once
-    the facts report one."""
+    Each stage streams from its own copy of its checkpoint files, so its layers are also capped by its model volume
+    (`disk_layers`)."""
     names = sorted((n for n, f in nodes.items() if f.get("unified_memory", True)),
                    key=lambda n: (n in no_decode, -nodes[n]["memory_total_bytes"], n))
     if not names or names[0] in no_decode:
@@ -483,21 +498,26 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=())
     # smallest node that can hold the embedding and one layer is the last rank.
     head, embed = info.get("head_bytes", 0) / 0.9, info.get("embed_bytes", 0) / 0.9  # charged inside the 90 % budget
     free = {n: nodes[n]["memory_free_bytes"] for n in names}
-    if len(names) > 1:
-        last = next((n for n in reversed(names[1:]) if stream_layers(free[n] - embed, info, ctx_tokens) >= 1), None)
-        if last is None:
-            return {"mode": "none", "reason": "no feasible plan: no node holds the embedding and a layer"}
-        names = [n for n in names if n != last] + [last]
-        free[names[0]] -= head
-        free[last] -= embed
-    else:
-        free[names[0]] -= head + embed
+    if len(names) < 2:  # one rank loads with mlx_lm.load, which reads every expert; streaming runs in the pipeline split
+        return {"mode": "none", "reason": "no feasible plan: streamed experts need at least two nodes"}
+    last = next((n for n in reversed(names[1:]) if stream_layers(free[n] - embed, info, ctx_tokens) >= 1), None)
+    if last is None:
+        return {"mode": "none", "reason": "no feasible plan: no node holds the embedding and a layer"}
+    names = [n for n in names if n != last] + [last]
+    free[names[0]] -= head
+    free[last] -= embed
     free = [free[n] for n in names]
-    caps = [stream_layers(f, info, ctx_tokens) for f in free]
+    memory = [stream_layers(f, info, ctx_tokens) for f in free]
+    disk = [disk_layers(nodes[n], info) for n in names]
+    caps = [min(m, d) for m, d in zip(memory, disk)]
     read_bps = [nodes[n].get("model_volume_read_bps") or DEFAULT_READ_BPS for n in names]
-    # rank start re-chooses from measured ms/layer; with none yet, the split minimises the expert reads
+    # no ms/layer is measured yet: the split minimises the expert reads
     split = choose_stream_split([0.0] * len(names), free, caps, read_bps, info, ctx_tokens)
     if split is None:
+        if len(names) <= info["layers"] and min(memory) >= 1 and sum(memory) >= info["layers"]:
+            return {"mode": "none", "reason": "no feasible plan: memory holds the dense part of %d layers, but the model "
+                    "volumes hold the files of %d of %d (%s)" % (sum(memory), sum(caps), info["layers"], ", ".join(
+                        "%s %d" % (n, c) for n, c in zip(names, caps)))}
         return {"mode": "none", "reason": "no feasible plan: the nodes cannot hold even the dense part of the layers"}
     boundaries = _boundaries(links, names, info)
     if boundaries is None:
@@ -513,7 +533,7 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=())
                  "stream_bytes_per_token": int(streamed),
                  "stream_ms_per_token": round(1000 * streamed / read_bps[r], 2),
                  "shard_bytes": int(count * per_layer),
-                 "source": "local" if disk_layers(nodes[n], info) >= count else "bulk"}
+                 "max_disk_layers": disk[r]}
         if info.get("weight_map"):
             stage["shards"] = layer_shards(info["weight_map"], first, first + count - 1, L)
         stages.append(stage)
@@ -539,11 +559,10 @@ def plan_table(plan):
                         "  (engine; samples, runs the last layers)" if i == 0 else ""))
         if plan["mode"] == "stream":
             lines.append("          layers %d-%d, %d of %d experts resident, reads %.2f GB/token (~%.0f ms), "
-                         "%.1f GB of shards from %s"
+                         "%.1f GB of shards on its model volume"
                          % (s["layers"][0], s["layers"][1], s["resident_experts"],
                             s["experts_total"], s["stream_bytes_per_token"] / 1e9,
-                            s["stream_ms_per_token"], s["shard_bytes"] / 1e9,
-                            "its model volume" if s["source"] == "local" else "the bulk store"))
+                            s["stream_ms_per_token"], s["shard_bytes"] / 1e9))
     if plan["mode"] == "pipeline":
         lines.append("  split: chosen at rank start from measured ms/layer (serve --split overrides)")
     if plan["mode"] == "stream":
