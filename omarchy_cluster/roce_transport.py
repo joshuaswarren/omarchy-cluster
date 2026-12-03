@@ -560,7 +560,11 @@ def roce_kv_transport(route, src, dst, loader=None):
                 raise
             # inside the try: a failed hop must evict the cached state
             # (w7R r1: an escape after the except left the dead link in
-            # _HOP_STATE and every later hop paid the full timeout)
+            # _HOP_STATE and every later hop paid the full timeout).
+            # join BEFORE checking out (w7R r2): the checks racing the
+            # poller turned a slow-but-successful hop into a spurious
+            # eviction + TCP fallback.
+            poller.join(timeout + 5)
             if "err" in out:
                 raise out["err"]
             if "n" not in out:
