@@ -72,11 +72,18 @@ int32_t roce_shim_open(int32_t index)
     struct ibv_device *dev = list[index];
     ibv_free_device_list(list);
     struct ibv_context *ctx = ibv_open_device(dev);
-    if (!ctx)
+    if (!ctx) {
+        pthread_mutex_lock(&ctx_lock);
+        ctxs[h].in_use = 0;
+        pthread_mutex_unlock(&ctx_lock);
         return -1;
+    }
     struct ibv_pd *pd = ibv_alloc_pd(ctx);
     if (!pd) {
         ibv_close_device(ctx);
+        pthread_mutex_lock(&ctx_lock);
+        ctxs[h].in_use = 0;
+        pthread_mutex_unlock(&ctx_lock);
         return -2;
     }
     ctxs[h].ctx = ctx;
