@@ -810,3 +810,72 @@ def test_ctor_failure_still_closes_the_shim(monkeypatch):
     with pytest.raises(roce_transport.RoceUnavailable):
         tr("slot.bin", None, None, timeout=5)
     assert shim.closed
+
+
+def test_http11_keepalive_one_connection_per_many_hops(kv_agent, monkeypatch):
+    """w7R r4-1: the agent speaks HTTP/1.1 - N control hops reuse ONE server
+    connection instead of re-handshaking TLS per POST."""
+    from omarchy_cluster import agent as agent_mod
+    url, kv_dir = kv_agent
+    open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"ka")
+    connections = []
+
+    orig_setup = agent_mod.Handler.setup
+
+    def counting_setup(self):
+        connections.append(self.client_address)
+        orig_setup(self)
+
+    monkeypatch.setattr(agent_mod.Handler, "setup", counting_setup)
+    # a keep-alive CLIENT (http.client reused) - exactly what the transport
+    # does with its pinned session
+    import http.client as hc
+    conn = hc.HTTPConnection("127.0.0.1", url.split(":")[2])
+    for _ in range(3):
+        conn.request("POST", "/v1/roce-arm",
+                     body=json.dumps({"name": "slot.bin"}),
+                     headers={"Content-Type": "application/json",
+                              "X-Cluster-Token": TOKEN})
+        resp = conn.getresponse()
+        resp.read()  # any status: keep-alive is what is under test
+    assert len(connections) == 1  # three POSTs over ONE keep-alive connection
+    conn.close()
+
+
+def test_abort_event_fails_the_hop_fast(kv_agent, monkeypatch, tmp_path):
+    """w7R r4-2: a failed /go sets the abort event - the poller exits
+    immediately instead of stalling for the full deadline."""
+    import time
+    url, kv_dir = kv_agent
+    open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"x")
+    tx, rx = _pair_links()
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: rx)
+    route = {"a_ip": "169.254.162.115", "b_ip": "169.254.162.106",
+             "path_mtu": 1024, "local_ip": "169.254.162.106",
+             "rdma_capable": True, "latency_us": 7.0}
+    from omarchy_cluster.joint_engine import AgentKv, LocalKv
+    tr = roce_transport.roce_kv_transport(
+        route, AgentKv("10.0.0.1", 8030), LocalKv(str(tmp_path)))
+    state = {"go": 0}
+
+    def fake_post(ip, port, payload, timeout=600.0):
+        if payload.get("go"):
+            state["go"] += 1
+            raise urllib.error.HTTPError(
+                payload if False else "u", 503, "boom", {}, None)
+        shim = tx.open() or tx
+        sender = roce_transport.RoceLink(shim, "sender",
+                                         buf_len=int(payload["buf_len"]),
+                                         path_mtu=payload.get("path_mtu"),
+                                         gid_index=1)
+        return dict(sender.info)
+
+    monkeypatch.setattr(roce_transport, "_post_agent_json", fake_post)
+    t0 = time.monotonic()
+    src_kv = AgentKv("10.0.0.1", 8030)
+    dst_kv = LocalKv(str(tmp_path))
+    with pytest.raises(Exception):
+        tr("slot.bin", src_kv, dst_kv, timeout=30.0)
+    elapsed = time.monotonic() - t0
+    assert state["go"] == 1
+    assert elapsed < 5.0, "aborted hop took %.1fs" % elapsed

@@ -458,9 +458,10 @@ class RoceLink:
                     time.sleep(0.001)
         return sent
 
-    def recv_file(self, dst_path, deadline_s=600.0):
+    def recv_file(self, dst_path, deadline_s=600.0, abort=None):
         """Poll the commit flag per chunk, verify, stream to dst_path.
-        Returns bytes written."""
+        Returns bytes written. `abort` (a threading.Event) breaks the wait
+        immediately when a caller gives up on the hop."""
         if self.role != "receiver":
             raise RoceUnavailable("recv on a sender link")
         deadline = time.monotonic() + deadline_s
@@ -480,6 +481,8 @@ class RoceLink:
                 consumed = struct.unpack("<I",
                                          self.shim.read(self.flag_off, 4))[0]
                 if consumed != expect + COMMIT_STEP:
+                    if abort is not None and abort.is_set():
+                        raise RoceUnavailable("hop aborted")
                     time.sleep(0.001)
                     continue
                 head = self.shim.read(0, FRAME_HEAD.size)
@@ -524,8 +527,10 @@ def roce_kv_transport(route, src, dst, loader=None):
             link = RoceLink(shim, "receiver", path_mtu=route.get("path_mtu"),
                             local_ip=route.get("local_ip"))
             out = {}
+            abort = threading.Event()
             poller = threading.Thread(
-                target=lambda: poll_in(link, name, dst_kv, timeout, out),
+                target=lambda: poll_in(link, name, dst_kv, timeout, out,
+                                       abort),
                 daemon=True)
             # 2-step arm+go: the sender's QP only enters RTS inside the go
             # handler - after this side has connected its own QP to RTR - so
@@ -538,8 +543,13 @@ def roce_kv_transport(route, src, dst, loader=None):
                                     **link.info}, timeout)
             link.connect(arm)
             poller.start()
-            _post_agent_json(src_kv.ip, src_kv.port,
-                             {"name": name, "go": True, **link.info}, timeout)
+            try:
+                _post_agent_json(src_kv.ip, src_kv.port,
+                                 {"name": name, "go": True, **link.info},
+                                 timeout)
+            except BaseException:
+                abort.set()  # the poller must not outlive the failed hop
+                raise
             poller.join(timeout + 5)
         finally:
             # join the poller BEFORE the shim close on every path: a closed
@@ -554,10 +564,10 @@ def roce_kv_transport(route, src, dst, loader=None):
         return {"bytes": out["n"], "seconds": max(time.monotonic() - t0, 1e-6),
                 "path": "rocev2"}
 
-    def poll_in(link, name, dst_kv, timeout, out):
+    def poll_in(link, name, dst_kv, timeout, out, abort):
         try:
             out["n"] = link.recv_file(
-                os.path.join(dst_kv.path, name), timeout)
+                os.path.join(dst_kv.path, name), timeout, abort=abort)
         except BaseException as e:  # surfaced on the joiner thread
             out["err"] = e
 
