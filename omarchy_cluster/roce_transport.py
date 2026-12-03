@@ -272,6 +272,7 @@ class FakeShim:
             "00000000000000000000ffff" + ip_hex,
         ]
         self.opened = False
+        self.gid_query = None
         self.wire = wire if wire is not None else bytearray(1 << 20)
         self.rkey_n = 7
         self.vaddr_n = 0x1000
@@ -284,6 +285,7 @@ class FakeShim:
         self.opened = True
 
     def gid(self, port=1, index=0):
+        self.gid_query = (port, index)
         if not self.opened:
             raise RoceUnavailable("device not opened")
         if 0 <= index < len(self.gid_table):
@@ -361,7 +363,7 @@ class RoceLink:
         self.chunk = chunk_len(self.buf_len)
         self.gid_index = resolve_gid_index(shim, local_ip, gid_index)
         self.info = {"qp_num": shim.qp_num(), "psn": shim.psn(),
-                     "gid": shim.gid(self.gid_index), "rkey": shim.rkey(),
+                     "gid": shim.gid(_PORT, self.gid_index), "rkey": shim.rkey(),
                      "vaddr": shim.vaddr(), "buf_len": shim.buf_len(),
                      "path_mtu": path_mtu, "gid_index": self.gid_index}
 

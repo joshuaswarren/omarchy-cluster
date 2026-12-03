@@ -333,3 +333,14 @@ def test_agent_sender_arms_peers_buffer_length(kv_agent, monkeypatch):
         reply = json.loads(r.read())
     assert reply["bytes"] == 64
     assert reply["buf_len"] == (1 << 20) + 4096  # armed the receiver's length
+
+
+def test_arm_queries_gid_with_port_and_index():
+    """Regression: the armed info's GID must be read as shim.gid(port, index) -
+    a bare positional call used to land the index in the port slot and arm a
+    None GID."""
+    shim = roce_transport.FakeShim()
+    shim.open()
+    shim.gid_table = ["00" * 16, "00000000000000000000ffffa9fea26a"]
+    roce_transport.RoceLink(shim, "receiver", local_ip="169.254.162.106")
+    assert shim.gid_query == (1, 1)
