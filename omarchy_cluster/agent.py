@@ -537,6 +537,10 @@ def _listener_pids_proc(port):
 class Handler(BaseHTTPRequestHandler):
     agent = None  # AgentState
     roce_armed = {}  # name -> (shim, sender link, kv path, armed at)
+    # HTTP/1.1 keep-alive: every response carries an explicit
+    # Content-Length, so the roce control connection stays up across hops
+    # instead of paying a TLS handshake per POST
+    protocol_version = "HTTP/1.1"
     ROCE_ARM_TTL = 600.0  # an armed link older than this is reaped
     roce_lock = __import__("threading").Lock()
 

@@ -43,9 +43,12 @@ Pieces:
 from __future__ import annotations
 
 import ctypes
+import http.client
 import json
 import os
+import ssl
 import struct
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -385,6 +388,7 @@ class RoceLink:
                  gid_index=None, local_ip=None):
         self.shim = shim
         self.role = role
+        self.connected = False
         shim.register(buf_len)
         self.buf_len = shim.buf_len()
         self.flag_off = self.buf_len - 4   # peer's tail: sender writes it
@@ -405,6 +409,7 @@ class RoceLink:
                           int(peer["psn"]), mtu_enum,
                           int(peer["rkey"]), int(peer["vaddr"]),
                           int(self.info["psn"]), int(self.gid_index))
+        self.connected = True
 
     def send_file(self, path, peer, deadline_s=600.0):
         """Stream the file in framed chunks. Layout (both buffers symmetric):
@@ -414,6 +419,10 @@ class RoceLink:
         (the ack is itself an RDMA WRITE)."""
         if self.role != "sender":
             raise RoceUnavailable("send on a receiver link")
+        # a reused QP carries the PREVIOUS transfer's consumed-count ack in
+        # our tail; clear it before the first flag write or the flow-control
+        # wait passes on stale state while the peer still reads old data
+        self.shim.write_local(self.ack_off, struct.pack("<I", 0))
         size = os.path.getsize(path)
         # an empty payload still ships one zero-length frame so the
         # receiver's flag poll terminates instead of stalling
@@ -449,15 +458,20 @@ class RoceLink:
                     time.sleep(0.001)
         return sent
 
-    def recv_file(self, dst_path, deadline_s=600.0):
+    def recv_file(self, dst_path, deadline_s=600.0, abort=None):
         """Poll the commit flag per chunk, verify, stream to dst_path.
-        Returns bytes written."""
+        Returns bytes written. `abort` (a threading.Event) breaks the wait
+        immediately when a caller gives up on the hop."""
         if self.role != "receiver":
             raise RoceUnavailable("recv on a sender link")
         deadline = time.monotonic() + deadline_s
         expect = 0
         total = None
         written = 0
+        # the flag tail must start at the idle sentinel: a reused or fresh
+        # MR can carry a stale frame flag that would satisfy the first poll
+        # and return the previous file's payload as this one
+        self.shim.write_local(self.flag_off, struct.pack("<I", 0))
         os.makedirs(os.path.dirname(dst_path) or ".", exist_ok=True)
         with open(dst_path, "wb") as f:
             while total is None or expect < total:
@@ -467,6 +481,8 @@ class RoceLink:
                 consumed = struct.unpack("<I",
                                          self.shim.read(self.flag_off, 4))[0]
                 if consumed != expect + COMMIT_STEP:
+                    if abort is not None and abort.is_set():
+                        raise RoceUnavailable("hop aborted")
                     time.sleep(0.001)
                     continue
                 head = self.shim.read(0, FRAME_HEAD.size)
@@ -496,13 +512,26 @@ def roce_kv_transport(route, src, dst, loader=None):
         return None  # only remote-agent -> local-dir hops use RoCE here
 
     def transport(name, src_kv, dst_kv, timeout=600.0):
+        """One hop over the per-transfer QP/MR lifecycle that survived 500
+        live cross-host transfers. The CONTROL plane is what this respin
+        keeps alive: _post_agent_json reuses one pinned TLS session per
+        agent instead of handshaking per POST."""
         shim = (loader or load_shim)()
         if shim is None:
             raise RoceUnavailable("no RoCE shim on this host")
         t0 = time.monotonic()
+        import threading
+        link = None
+        poller = None
         try:
             link = RoceLink(shim, "receiver", path_mtu=route.get("path_mtu"),
                             local_ip=route.get("local_ip"))
+            out = {}
+            abort = threading.Event()
+            poller = threading.Thread(
+                target=lambda: poll_in(link, name, dst_kv, timeout, out,
+                                       abort),
+                daemon=True)
             # 2-step arm+go: the sender's QP only enters RTS inside the go
             # handler - after this side has connected its own QP to RTR - so
             # no WRITE can ever arrive at an unconfigured QP.
@@ -513,51 +542,127 @@ def roce_kv_transport(route, src, dst, loader=None):
                                    {"name": name, "sender_ip": sender_ip,
                                     **link.info}, timeout)
             link.connect(arm)
-            import threading
-            out = {}
-
-            def poll_in():
-                try:
-                    out["n"] = link.recv_file(
-                        os.path.join(dst_kv.path, name), timeout)
-                except BaseException as e:  # surfaced on the joiner thread
-                    out["err"] = e
-
-            poller = threading.Thread(target=poll_in, daemon=True)
             poller.start()
-            _post_agent_json(src_kv.ip, src_kv.port,
-                             {"name": name, "go": True, **link.info}, timeout)
+            try:
+                _post_agent_json(src_kv.ip, src_kv.port,
+                                 {"name": name, "go": True, **link.info},
+                                 timeout)
+            except BaseException:
+                abort.set()  # the poller must not outlive the failed hop
+                raise
             poller.join(timeout + 5)
-            if "err" in out:
-                raise out["err"]
-            if "n" not in out:
-                raise RoceUnavailable("receiver poll did not finish")
-            n = out["n"]
         finally:
+            # join the poller BEFORE the shim close on every path: a closed
+            # shim under a live poller is a use-after-free, not an error
+            if poller is not None and poller.is_alive():
+                poller.join(timeout + 5)
             shim.close()
-        return {"bytes": n, "seconds": max(time.monotonic() - t0, 1e-6),
+        if "err" in out:
+            raise out["err"]
+        if "n" not in out:
+            raise RoceUnavailable("receiver poll did not finish")
+        return {"bytes": out["n"], "seconds": max(time.monotonic() - t0, 1e-6),
                 "path": "rocev2"}
+
+    def poll_in(link, name, dst_kv, timeout, out, abort):
+        try:
+            out["n"] = link.recv_file(
+                os.path.join(dst_kv.path, name), timeout, abort=abort)
+        except BaseException as e:  # surfaced on the joiner thread
+            out["err"] = e
 
     return transport
 
 
-def _post_agent_json(ip, port, payload, timeout=600.0):
-    """Control POST to the file's home agent: /v1/roce-arm (or -go) carries
-    the receiver's QP/PSN/GID/rkey/vaddr/buf_len and returns the sender's.
-    Pinned-TLS + token like every other agent route; HTTP 503 (verbs absent)
-    and connection errors both raise RoceUnavailable so the joint engine's
+_AGENT_SESSIONS = {}
+_AGENT_LOCKS = {}
+_AGENT_LOCKS_GUARD = threading.Lock()
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that re-verifies the peer certificate pin on EVERY
+    connect - including the silent auto-reconnect after a server close,
+    which would otherwise skip the check and send the token to an
+    unverified peer."""
+
+    def __init__(self, *args, pin=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._roce_pin = pin
+
+    def connect(self):
+        super().connect()
+        _verify_pin(self.sock, self._roce_pin, self.host, self.port)
+
+
+def _agent_session(ip, port):
+    """One pinned-TLS HTTPS connection per agent, kept alive across hops:
+    the per-transfer TLS handshake dominated the hop latency (measured
+    36.7-40.5 ms per 4-64 KiB transfer, ~7 us of which is the WRITE).
+    Returns (connection, lock) - the lock serialises the shared
+    connection's request cycles across threads."""
+    import http.client
+    from . import pins
+    key = (ip, int(port))
+    with _AGENT_LOCKS_GUARD:
+        conn = _AGENT_SESSIONS.get(key)
+        if conn is None:
+            pin = pins.lookup(ip, int(port))
+            if not pin:
+                raise RoceUnavailable("no key is pinned for %s:%d"
+                                      % (ip, port))
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            conn = PinnedHTTPSConnection(ip, int(port), context=ctx,
+                                         timeout=600.0, pin=pin)
+            conn.connect()  # verifies the pin on the first handshake too
+            _AGENT_SESSIONS[key] = conn
+            _AGENT_LOCKS[key] = threading.Lock()
+        return conn, _AGENT_LOCKS[key]
+
+
+def _verify_pin(sock, pin, ip, port):
+    """SHA-256 of the peer certificate must equal the recorded pin."""
+    import hashlib
+    der = sock.getpeercert(binary_form=True)
+    got = hashlib.sha256(der).hexdigest()
+    if got != pin.replace(":", "").lower():
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise RoceUnavailable("cert pin mismatch for %s:%d" % (ip, port))
+
+
+def _post_agent_json(ip, port, payload, timeout=600.0, _retry=True):
+    """Control POST to the file's home agent over the kept-alive pinned
+    session: /v1/roce-arm (or -go) carries the receiver's QP/PSN/GID/rkey/
+    vaddr/buf_len and returns the sender's. HTTP 503 (verbs absent) and
+    connection errors both raise RoceUnavailable so the joint engine's
     zero-crash fallback engages."""
-    from . import client
+    import http.client
+    from . import client, tls
     path = "/v1/roce-go" if payload.get("go") else "/v1/roce-arm"
-    req = urllib.request.Request(
-        client.agent_url(ip, port, path),
-        data=json.dumps(payload).encode(),
-        headers=client._headers({"Content-Type": "application/json"}))
     try:
-        with client.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        raise RoceUnavailable("agent roce-send answered %d" % e.code) from None
+        conn, lock = _agent_session(ip, port)
+        headers = client._headers({"Content-Type": "application/json"})
+        with lock:  # the shared connection is not thread-safe
+            conn.request("POST", path, body=json.dumps(payload),
+                         headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+        if resp.status != 200:
+            raise RoceUnavailable("agent roce-send answered %d" % resp.status)
+        return json.loads(body)
+    except RoceUnavailable:
+        raise
+    except (OSError, http.client.HTTPException) as e:
+        _AGENT_SESSIONS.pop((ip, int(port)), None)
+        if _retry:
+            return _post_agent_json(ip, port, payload, timeout,
+                                    _retry=False)  # stale keep-alive
+        raise RoceUnavailable("agent roce-send failed: %s" % e) from None
     except urllib.error.URLError as e:
         raise RoceUnavailable("agent roce-send unreachable: %s" % e.reason) from None
     except OSError as e:

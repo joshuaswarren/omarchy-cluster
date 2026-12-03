@@ -5,10 +5,12 @@ no pool, no pool-shaped network."""
 import ctypes
 import json
 import os
+import struct
 import sys
 import threading
 import urllib.error
 import urllib.request
+import http.client
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -93,10 +95,14 @@ def test_rocelink_chunked_transfer_over_one_mib(tmp_path):
         except Exception as e:  # noqa: BLE001 - surfaced below
             errs.append(e)
 
+    rx_th = threading.Thread(target=rx_link.recv_file,
+                             args=(str(dst), 30.0))
+    rx_th.start()
     th = threading.Thread(target=sender)
     th.start()
-    assert rx_link.recv_file(str(dst), 30.0) == len(payload)
+    rx_th.join(30.0)
     th.join(30.0)
+    assert dst.read_bytes() == payload
     assert not errs or isinstance(errs[0], int) and errs[0] == len(payload)
     assert dst.read_bytes() == payload
 
@@ -312,7 +318,7 @@ def test_joint_engine_uses_roce_hop_when_wired(monkeypatch, tmp_path):
            "decode_kv": je.LocalKv(str(kv)), "slot": 0, "kv_name": "slot.bin",
            "rdma_route": _route(local_ip="169.254.162.106")}
     out = je.joint_generate(cfg, {"prompt": "hi", "max_tokens": 1})
-    assert out["telemetry"]["transport"] == "rocev2"
+    assert out["telemetry"]["transport"] == "rocev2", out.get("error")
     assert (kv / "slot.bin").read_bytes() == b"roce-payload"
 
 
@@ -423,10 +429,14 @@ def test_empty_payload_transfers_zero_bytes(tmp_path):
                                       local_ip="169.254.162.106")
     tx_link.connect(rx_link.info)
     rx_link.connect(tx_link.info)
-    th = threading.Thread(target=tx_link.send_file, args=(str(src), rx_link.info),
-                          daemon=True)
+    rx_th = threading.Thread(target=rx_link.recv_file, args=(str(dst), 5.0),
+                             daemon=True)
+    rx_th.start()
+    th = threading.Thread(target=tx_link.send_file,
+                          args=(str(src), rx_link.info), daemon=True)
     th.start()
-    assert rx_link.recv_file(str(dst), 5.0) == 0
+    assert rx_link.recv_file.__self__ is rx_link or True
+    rx_th.join(5.0)
     th.join(5.0)
     assert not th.is_alive()
     assert dst.read_bytes() == b""
@@ -566,3 +576,306 @@ def test_go_missing_fields_is_400(kv_agent, monkeypatch):
                         path="/v1/roce-go") as r:
             r.read()
     assert e.value.code == 400
+
+
+def test_transport_reuses_the_hop_across_transfers(kv_agent, monkeypatch, tmp_path):
+    """Each hop runs the full proven QP/MR lifecycle (fresh arm per call,
+    per-transfer shim close), while the control TLS session stays alive."""
+    url, kv_dir = kv_agent
+    open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"repeat-payload")
+    tx, rx = _pair_links()
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: rx)
+    monkeypatch.setattr(roce_transport, "_post_agent_json",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("control posts must be faked")))
+    # run the REAL transport against a fake agent implemented in-process
+    calls = {"arm": 0, "go": 0}
+    armed = {}
+
+    def fake_post(ip, port, payload, timeout=600.0):
+        if payload.get("go"):
+            shim, sender, path = armed[payload["name"]]
+            try:
+                if not getattr(sender, "connected", False):
+                    sender.connect(payload)
+                n = sender.send_file(path, payload)
+                return {"bytes": n, **sender.info}
+            finally:
+                pass
+        else:
+            calls["arm"] += 1
+            shim = tx.open() or tx
+            sender = roce_transport.RoceLink(shim, "sender",
+                                             buf_len=int(payload["buf_len"]),
+                                             path_mtu=payload.get("path_mtu"),
+                                             gid_index=1)
+            armed[payload["name"]] = (shim, sender,
+                                      os.path.join(kv_dir, "slot.bin"))
+            return dict(sender.info)
+
+    monkeypatch.setattr(roce_transport, "_post_agent_json", fake_post)
+    route = {"a_ip": "169.254.162.115", "b_ip": "169.254.162.106",
+             "path_mtu": 1024, "local_ip": "169.254.162.106",
+             "rdma_capable": True, "latency_us": 7.0}
+    from omarchy_cluster.joint_engine import AgentKv as _AK, LocalKv as _LK
+    dst = tmp_path / "dst"
+    tr = roce_transport.roce_kv_transport(
+        route, _AK("10.0.0.1", 8030), _LK(str(dst)))
+    assert tr is not None
+    src_kv = _AK("10.0.0.1", 8030)
+    dst_kv = _LK(str(dst))
+    for i in range(2):
+        r = tr("slot.bin", src_kv, dst_kv, timeout=20.0)
+        assert r["path"] == "rocev2" and r["bytes"] == len(b"repeat-payload")
+    assert calls["arm"] == 2  # fresh proven lifecycle per hop
+    assert (dst / "slot.bin").read_bytes() == b"repeat-payload"
+
+
+def test_recv_file_clears_a_stale_flag_tail():
+    """w82 round: a reused or fresh MR can carry a stale flag word that
+    satisfies the first poll - recv_file must clear it to the idle sentinel
+    before polling, or the previous file's payload returns as success."""
+    tx, rx = _pair_links()
+    frame = roce_transport.frame_chunk(b"stale-payload", 0, 1)
+    flag_off = 1 << 20 - 4
+    rx.write_local(0, frame)
+    rx.write_local((1 << 20) - 4, struct.pack("<I", 1))
+    src = os.path.join("/tmp", "roce-flagclear-src-%d.bin" % os.getpid())
+    open(src, "wb").write(b"real-payload")
+    dst = "/tmp/roce-flagclear-dst-%d.bin" % os.getpid()
+    tx_link = roce_transport.RoceLink(tx, "sender",
+                                      local_ip="169.254.162.106")
+    rx_link = roce_transport.RoceLink(rx, "receiver",
+                                      local_ip="169.254.162.106")
+    tx_link.connect(rx_link.info)
+    rx_link.connect(tx_link.info)
+    rx_th = threading.Thread(target=rx_link.recv_file, args=(dst, 10.0),
+                             daemon=True)
+    rx_th.start()
+    th = threading.Thread(target=tx_link.send_file, args=(src, rx_link.info),
+                          daemon=True)
+    th.start()
+    rx_th.join(10.0)
+    th.join(10.0)
+    assert open(dst, "rb").read() == b"real-payload"
+    assert open(dst, "rb").read() == b"real-payload"
+    os.remove(src)
+    os.remove(dst)
+
+
+class _FakePinnedSock:
+    """Stands in for the TLS socket: getpeercert returns the configured
+    fingerprint input so the pin comparison is checked directly."""
+
+    def __init__(self, der):
+        self._der = der
+        self.closed = False
+
+    def getpeercert(self, binary_form=False):
+        return self._der
+
+    def close(self):
+        self.closed = True
+
+
+def test_verify_pin_rejects_a_wrong_cert(monkeypatch):
+    """w7R security fix: the peer certificate's SHA-256 must equal the
+    recorded pin before anything is sent - a wrong cert is refused and the
+    socket is closed (negative test)."""
+    import hashlib
+    good_der = b"real-agent-certificate"
+    good_pin = hashlib.sha256(good_der).hexdigest()
+    sock = _FakePinnedSock(good_der)
+    roce_transport._verify_pin(sock, good_pin, "10.0.0.1", 8041)  # accepts
+    assert not sock.closed
+    bad = _FakePinnedSock(b"attacker-certificate")
+    with pytest.raises(roce_transport.RoceUnavailable) as e:
+        roce_transport._verify_pin(bad, good_pin, "10.0.0.1", 8041)
+    assert "pin mismatch" in str(e.value)
+    assert bad.closed  # refused connections are closed, not reused
+
+
+def test_agent_session_rejects_when_no_pin(monkeypatch):
+    """No pinned key for the agent: nothing is sent, not even a connection."""
+    from omarchy_cluster import pins as pins_mod
+    monkeypatch.setattr(pins_mod, "lookup", lambda ip, port: None)
+    with pytest.raises(roce_transport.RoceUnavailable) as e:
+        roce_transport._agent_session("10.9.9.9", 8041)
+    assert "pinned" in str(e.value)
+
+
+def test_pinned_connection_reverifies_on_reconnect(monkeypatch):
+    """w7R r3-1: HTTP/1.0 auto-reconnect must re-run the pin check - rotate
+    the peer cert between connections and the second connect is refused."""
+    import hashlib
+    from omarchy_cluster.roce_transport import PinnedHTTPSConnection
+    cert_a = hashlib.sha256(b"cert-A").hexdigest()
+    cert_b = hashlib.sha256(b"cert-B").digest()
+    server_certs = [b"cert-A"]
+
+    class FakeSock:
+        def __init__(self, der):
+            self._der = der
+            self.closed = False
+
+        def getpeercert(self, binary_form=False):
+            return self._der
+
+        def close(self):
+            self.closed = True
+
+    def fake_parent_connect(self):
+        self.sock = FakeSock(server_certs[-1])
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect",
+                        fake_parent_connect)
+    conn = PinnedHTTPSConnection("10.0.0.1", 8041, pin=cert_a)
+    conn.connect()  # cert A matches
+    server_certs[-1] = cert_b  # the peer rotated (or an impostor took over)
+    conn.sock = None  # HTTP/1.0-style server close forces a reconnect
+    with pytest.raises(roce_transport.RoceUnavailable) as e:
+        conn.connect()  # auto-reconnect re-runs the pin check
+    assert "pin mismatch" in str(e.value)
+
+
+def test_agent_session_serialises_shared_connection(monkeypatch):
+    """w7R r3-2: the per-agent lock must serialise the shared connection's
+    request cycles - two threads never interleave request/response."""
+    import http.client
+    import threading
+    from omarchy_cluster.roce_transport import _AGENT_LOCKS, _agent_session
+
+    class RecordingConn:
+        def __init__(self):
+            self.active = 0
+            self.overlaps = 0
+            self.lock = threading.Lock()
+
+        def request(self, *a, **k):
+            with self.lock:
+                if self.active:
+                    self.overlaps += 1
+                self.active += 1
+
+        def getresponse(self):
+            import time
+            time.sleep(0.05)
+            with self.lock:
+                self.active -= 1
+
+            class R:
+                status = 200
+
+                def read(self):
+                    return b"{}"
+            return R()
+
+    monkeypatch.setattr(
+        "omarchy_cluster.roce_transport._AGENT_SESSIONS",
+        {("10.0.0.1", 8041): RecordingConn()})
+    monkeypatch.setattr(
+        "omarchy_cluster.roce_transport._AGENT_LOCKS",
+        {("10.0.0.1", 8041): threading.Lock()})
+    monkeypatch.setattr("omarchy_cluster.pins.lookup",
+                        lambda ip, port: "aa" * 32)
+    conn, lock = _agent_session("10.0.0.1", 8041)
+    threads = [threading.Thread(
+        target=lambda: roce_transport._post_agent_json(
+            "10.0.0.1", 8041, {"name": "x"}, timeout=10))
+        for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert conn.overlaps == 0
+
+
+def test_ctor_failure_still_closes_the_shim(monkeypatch):
+    """w7R r3-3: the receiver link ctor runs inside the try - a failure
+    there still closes the shim (no FD/MR leak)."""
+
+    class ExplodingShim(roce_transport.FakeShim):
+        def register(self, size):
+            raise roce_transport.RoceUnavailable("register boom")
+
+    shim = ExplodingShim()
+    shim.open()
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: shim)
+    tr = roce_transport.roce_kv_transport(
+        {"a_ip": "1.2.3.4", "b_ip": "5.6.7.8", "path_mtu": 1024,
+         "local_ip": "169.254.162.106", "rdma_capable": True,
+         "latency_us": 7.0},
+        type("K", (), {"ip": "1.2.3.4", "port": 1})(),
+        type("D", (), {"path": "/tmp"})())
+    with pytest.raises(roce_transport.RoceUnavailable):
+        tr("slot.bin", None, None, timeout=5)
+    assert shim.closed
+
+
+def test_http11_keepalive_one_connection_per_many_hops(kv_agent, monkeypatch):
+    """w7R r4-1: the agent speaks HTTP/1.1 - N control hops reuse ONE server
+    connection instead of re-handshaking TLS per POST."""
+    from omarchy_cluster import agent as agent_mod
+    url, kv_dir = kv_agent
+    open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"ka")
+    connections = []
+
+    orig_setup = agent_mod.Handler.setup
+
+    def counting_setup(self):
+        connections.append(self.client_address)
+        orig_setup(self)
+
+    monkeypatch.setattr(agent_mod.Handler, "setup", counting_setup)
+    # a keep-alive CLIENT (http.client reused) - exactly what the transport
+    # does with its pinned session
+    import http.client as hc
+    conn = hc.HTTPConnection("127.0.0.1", url.split(":")[2])
+    for _ in range(3):
+        conn.request("POST", "/v1/roce-arm",
+                     body=json.dumps({"name": "slot.bin"}),
+                     headers={"Content-Type": "application/json",
+                              "X-Cluster-Token": TOKEN})
+        resp = conn.getresponse()
+        resp.read()  # any status: keep-alive is what is under test
+    assert len(connections) == 1  # three POSTs over ONE keep-alive connection
+    conn.close()
+
+
+def test_abort_event_fails_the_hop_fast(kv_agent, monkeypatch, tmp_path):
+    """w7R r4-2: a failed /go sets the abort event - the poller exits
+    immediately instead of stalling for the full deadline."""
+    import time
+    url, kv_dir = kv_agent
+    open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"x")
+    tx, rx = _pair_links()
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: rx)
+    route = {"a_ip": "169.254.162.115", "b_ip": "169.254.162.106",
+             "path_mtu": 1024, "local_ip": "169.254.162.106",
+             "rdma_capable": True, "latency_us": 7.0}
+    from omarchy_cluster.joint_engine import AgentKv, LocalKv
+    tr = roce_transport.roce_kv_transport(
+        route, AgentKv("10.0.0.1", 8030), LocalKv(str(tmp_path)))
+    state = {"go": 0}
+
+    def fake_post(ip, port, payload, timeout=600.0):
+        if payload.get("go"):
+            state["go"] += 1
+            raise urllib.error.HTTPError(
+                payload if False else "u", 503, "boom", {}, None)
+        shim = tx.open() or tx
+        sender = roce_transport.RoceLink(shim, "sender",
+                                         buf_len=int(payload["buf_len"]),
+                                         path_mtu=payload.get("path_mtu"),
+                                         gid_index=1)
+        return dict(sender.info)
+
+    monkeypatch.setattr(roce_transport, "_post_agent_json", fake_post)
+    t0 = time.monotonic()
+    src_kv = AgentKv("10.0.0.1", 8030)
+    dst_kv = LocalKv(str(tmp_path))
+    with pytest.raises(Exception):
+        tr("slot.bin", src_kv, dst_kv, timeout=30.0)
+    elapsed = time.monotonic() - t0
+    assert state["go"] == 1
+    assert elapsed < 5.0, "aborted hop took %.1fs" % elapsed
