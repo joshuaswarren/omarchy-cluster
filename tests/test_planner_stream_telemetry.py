@@ -3,7 +3,9 @@ placement so the hottest work lands on the fastest silicon and links).
 
 Offline: fake node facts and links, no agents or devices. Facts are sized in the
 streaming regime: ~1.2 GB free against 8 experts x 50 MB over an 8-layer dense
-part of 100 MB, so the marginal streamed bytes per extra layer are real."""
+part of 100 MB, so the marginal streamed bytes per extra layer are real.
+expert_hit_rate in these tests is the ORTHOGONAL I/O-cache hit rate (page cache /
+device read cache on top of residency), not the residency rate."""
 import pytest
 
 from omarchy_cluster import planner

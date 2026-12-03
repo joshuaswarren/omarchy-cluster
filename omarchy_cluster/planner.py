@@ -322,9 +322,10 @@ def choose_stream_split(layer_ms, free, caps, read_bps, info, ctx_tokens=DEFAULT
     cannot hold the layers.
 
     Real telemetry replaces the uniform-routing assumption when the nodes carry it: layer_ms[r] is the rank's measured
-    ms per streamed layer (bench receipts) and hit_rates[r] its measured expert hit rate (0..1) - a rank whose
-    resident experts catch that share of the picks streams only the misses, so its effective read shrinks by
-    (1 - hit rate). Missing or None entries keep the uniform 0 ms / full-miss defaults."""
+    ms per streamed layer (bench receipts) and hit_rates[r] an ORTHOGONAL I/O-cache hit rate (0..1): the share of the
+    rank's miss reads served by its page cache / device read cache, on TOP of the resident-expert math
+    stream_bytes_per_token already models. It is not the residency hit rate - that would double-count residency.
+    Missing or None entries keep the uniform 0 ms / full-miss defaults."""
     size, n_layers = len(layer_ms), info["layers"]
     if n_layers < size or min(caps) < 1 or sum(caps) < n_layers:
         return None
