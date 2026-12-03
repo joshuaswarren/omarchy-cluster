@@ -4,6 +4,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import threading
 import time
 
@@ -40,6 +41,7 @@ def candidate_routes(a, b):
             seen.add((ipa, ipb))
             wireless = bool(ifa.get("wireless") or ifb.get("wireless"))
             ts = _is_tailscale(ipa) or _is_tailscale(ipb)
+            roce = bool(ifa.get("rdma") and ifb.get("rdma"))
             route = {
                 "a_node": a["name"], "b_node": b["name"],
                 "a_iface": ifa["name"], "a_ip": ipa,
@@ -47,9 +49,10 @@ def candidate_routes(a, b):
                 "media": "tailscale" if ts else ("wifi" if wireless else "wired"),
                 "eligible_for_decode": not (wireless or ts),
                 "thunderbolt": bool(ifa.get("thunderbolt") and ifb.get("thunderbolt")),
-                "rdma_capable": bool(ifa.get("rdma") and ifb.get("rdma")),
+                "rdma_capable": roce,
                 "rtt_tcp_ms": None, "rtt_udp_ms": None,
                 "gbps_a2b": None, "gbps_b2a": None,
+                "latency_us": None, "path_mtu": None,
             }
             route["link_class"] = link_class(route)
             routes.append(route)
@@ -65,14 +68,64 @@ def link_class(route):
     return "network"
 
 
+_IB_MTU_BYTES = {1: 256, 2: 512, 3: 1024, 4: 2048, 5: 4096}
+
+
+def parse_ibv_port(devinfo_out):
+    """ibv_devinfo text for one port -> {"active": bool, "path_mtu": bytes} or
+    None when the port is not active. The mtu enum maps like ibv_mtu."""
+    if not devinfo_out:
+        return None
+    active = "PORT_ACTIVE" in devinfo_out
+    if not active:
+        return None
+    mtu = None
+    m = re.search(r"active_mtu:\s*(\d+)", devinfo_out)
+    if m:
+        n = int(m.group(1))
+        # verbs builds differ: some print the byte count, some the ibv_mtu enum.
+        mtu = _IB_MTU_BYTES.get(n, n if n in (256, 512, 1024, 2048, 4096) else None)
+    return {"active": True, "path_mtu": mtu}
+
+
+def parse_mlx_lat_out(lat_out):
+    """mlx_lat output -> {"latency_us", "gbps", "ops_s"} from its latency and
+    goodput lines (tools/mlx_lat.c's print shapes)."""
+    out = {"latency_us": None, "gbps": None, "ops_s": None}
+    m = re.search(r"typical\s+([0-9.]+)", lat_out or "")
+    if m:
+        out["latency_us"] = float(m.group(1))
+    m = re.search(r"([0-9.]+)\s*Gbit/s,\s*(\d+)\s*ops/s", lat_out or "")
+    if m:
+        out["gbps"] = float(m.group(1))
+        out["ops_s"] = int(m.group(2))
+    return out
+
+
+def roce_route_facts(devinfo_out, lat_out):
+    """Live RoCE probe outputs -> route facts, or {} when the port is down
+    (an inactive port proves nothing about the path)."""
+    port = parse_ibv_port(devinfo_out)
+    if not port:
+        return {}
+    facts = {"roce": True}
+    facts.update(parse_mlx_lat_out(lat_out))
+    facts["path_mtu"] = port["path_mtu"]
+    return facts
+
+
 def link_label(route):
     """One plain-words label for the link: class plus a measured-speed word.
-    'Fastest' always requires a measurement, never an interface-name guess."""
+    'Fastest' always requires a measurement, never an interface-name guess.
+    A RoCE path whose measured latency is sub-50 us earns 'fastest': per-token
+    pipeline hops are latency-bound, and 6.96 us beats TCP's ~350 us RTT."""
     if route.get("errors"):
         return "slow or broken — check the cable"
     cls = route.get("link_class") or link_class(route)
     if cls == "wifi":
         return "Wi-Fi — slower"
+    if route.get("rdma_capable") and 0 < (route.get("latency_us") or 0) <= 50:
+        return "network — fastest"
     if measured_gbps(route) <= 0:
         return cls
     return "cable — fastest" if cls == "cable" else "network — fast"

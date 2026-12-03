@@ -1,0 +1,121 @@
+"""RoCEv2 route facts: media class, latency/mtu slots, output parsers, and the
+plain-words label. The live Studio<->Spark path is 6.96 us typical at MTU 1024
+(receipt 2026-12-03-studio-spark-cx5-rocev2-rdma.md); these tests pin the pure
+logic so planner scoring can later trust the numbers."""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from omarchy_cluster import probe
+
+
+def _ifaces(rdma):
+    return [
+        {"name": "cx0", "ips": [{"ip": "169.254.162.115", "prefix": 16}],
+         "wireless": False, "thunderbolt": False, "rdma": rdma},
+        {"name": "en0", "ips": [{"ip": "192.168.10.20", "prefix": 24}],
+         "wireless": False, "thunderbolt": False, "rdma": False},
+    ]
+
+
+def _node(name, rdma):
+    return {"name": name, "ip": "127.0.0.1", "port": 8030,
+            "interfaces": _ifaces(rdma)}
+
+
+def test_rdma_pair_route_carries_roce_annotation_and_slots():
+    """Two RDMA-capable interfaces annotate the route rdma_capable and get
+    measurement slots; media stays physical ('wired') per the annotation
+    contract, and one direct rdma-rdma pair exists for the cable subnet."""
+    routes = probe.candidate_routes(_node("studio", True), _node("spark", True))
+    roce = [r for r in routes if r["rdma_capable"]]
+    assert len(roce) == 1
+    assert roce[0]["media"] == "wired"
+    assert roce[0]["latency_us"] is None and roce[0]["path_mtu"] is None
+
+
+def test_non_rdma_pair_has_no_roce_slots_annotation():
+    routes = probe.candidate_routes(_node("a", False), _node("b", False))
+    assert all(not r["rdma_capable"] for r in routes)
+
+
+DEVINFO = """hca_id: rocep1s0f0
+    port: 1
+        State: PORT_ACTIVE
+        Physical State: LinkUp
+        active_mtu: 1024
+"""
+
+
+def test_parse_ibv_port_reads_state_and_mtu():
+    facts = probe.parse_ibv_port(DEVINFO)
+    assert facts == {"active": True, "path_mtu": 1024}
+
+
+def test_parse_ibv_port_down_port_has_no_facts():
+    down = DEVINFO.replace("PORT_ACTIVE", "PORT_DOWN")
+    assert probe.parse_ibv_port(down) is None
+
+
+LAT_OUT = """latency 64 B n=500: min 6.62 typical 6.96 avg 6.97 p99 7.33 max 7.38 us
+goodput 1 MiB depth 32: 9.41 Gbit/s, 1122 ops/s
+"""
+
+
+def test_parse_mlx_lat_reads_typical_and_goodput():
+    facts = probe.parse_mlx_lat_out(LAT_OUT)
+    assert facts["latency_us"] == 6.96
+    assert facts["gbps"] == 9.41
+    assert facts["ops_s"] == 1122
+
+
+def test_roce_route_facts_combine_both_outputs():
+    facts = probe.roce_route_facts(DEVINFO, LAT_OUT)
+    assert facts == {"roce": True, "latency_us": 6.96, "gbps": 9.41,
+                     "ops_s": 1122, "path_mtu": 1024}
+
+
+def test_roce_route_facts_empty_when_port_down():
+    down = DEVINFO.replace("PORT_ACTIVE", "PORT_DOWN")
+    assert probe.roce_route_facts(down, LAT_OUT) == {}
+
+
+def _roce_route(**kw):
+    r = {
+        "a_node": "studio", "b_node": "spark",
+        "a_iface": "cx0", "a_ip": "169.254.162.115",
+        "b_iface": "cx0", "b_ip": "169.254.162.106",
+        "media": "wired", "thunderbolt": False, "rdma_capable": True,
+        "rtt_tcp_ms": 0.4, "rtt_udp_ms": 0.3,
+        "gbps_a2b": None, "gbps_b2a": None,
+        "latency_us": None, "path_mtu": None,
+    }
+    r.update(kw)
+    return r
+
+
+def test_roce_label_needs_a_measurement():
+    """No numbers measured: the label stays the bare class word."""
+    assert probe.link_label(_roce_route()) == "network"
+
+
+def test_roce_label_gbps_is_fast():
+    r = _roce_route(gbps_a2b=9.41, gbps_b2a=9.08)
+    assert probe.link_label(r) == "network — fast"
+
+
+def test_roce_label_sub50us_latency_is_fastest():
+    """The 6.96 us decode hop is a real measurement: it earns 'fastest' even
+    at 9.41 Gbit/s, because per-token hops are latency-bound."""
+    r = _roce_route(gbps_a2b=9.41, gbps_b2a=9.08, latency_us=6.96, path_mtu=1024)
+    assert probe.link_label(r) == "network — fastest"
+
+
+def test_wired_without_rdma_latency_stays_fast():
+    """The latency rule must not leak into plain non-RDMA routes."""
+    r = _roce_route()
+    r["rdma_capable"] = False
+    r["latency_us"] = 6.96
+    r["gbps_a2b"] = r["gbps_b2a"] = 2.5
+    assert probe.link_label(r) == "network — fast"
