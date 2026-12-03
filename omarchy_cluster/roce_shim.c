@@ -39,11 +39,35 @@ static struct shim_ctx ctxs[ROCE_SHIM_MAX_CTX];
  * handle-table claim in open() and the release in close() */
 static pthread_mutex_t ctx_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* ctx_of is only valid while ctx_lock is held (open/close hold it; every
+ * other entry point takes it for its whole body via ctx_take). */
 static struct shim_ctx *ctx_of(int32_t h)
 {
     if (h < 0 || h >= ROCE_SHIM_MAX_CTX || !ctxs[h].in_use)
         return NULL;
     return &ctxs[h];
+}
+
+/* Take the handle under ctx_lock. Every entry point that touches ctx state
+ * holds the lock for its whole body: the GIL drops across ctypes FFI calls,
+ * so close() can run on another thread while a write is mid-poll. The Studio
+ * exit-139 crash (2026-12-03, Python-roce .ips) was exactly that -
+ * rdma_destroy_cq on one thread unmapped the CQ ring under
+ * rdma_poll_cq_direct on the polling thread. Holding the lock makes close()
+ * join an in-flight operation instead of tearing it down; post_write_to's
+ * poll always terminates (hardware retry counter: timeout 14, retry_cnt 3). */
+static struct shim_ctx *ctx_take(int32_t h)
+{
+    pthread_mutex_lock(&ctx_lock);
+    struct shim_ctx *g = ctx_of(h);
+    if (!g)
+        pthread_mutex_unlock(&ctx_lock);
+    return g;
+}
+
+static void ctx_put(void)
+{
+    pthread_mutex_unlock(&ctx_lock);
 }
 
 int32_t roce_shim_open(int32_t index)
@@ -95,35 +119,43 @@ int32_t roce_shim_open(int32_t index)
 
 int32_t roce_shim_gid(int32_t h, int32_t port, int32_t index, char out[33])
 {
-    struct shim_ctx *g = ctx_of(h);
+    struct shim_ctx *g = ctx_take(h);
     if (!g)
         return -4;
     union ibv_gid gid;
-    if (ibv_query_gid(g->ctx, (uint8_t)port, (uint8_t)index, &gid))
+    if (ibv_query_gid(g->ctx, (uint8_t)port, (uint8_t)index, &gid)) {
+        ctx_put();
         return -1;
+    }
     for (int i = 0; i < 16; i++)
         sprintf(out + 2 * i, "%02x", gid.raw[i]);
     out[32] = 0;
+    ctx_put();
     return 0;
 }
 
 int32_t roce_shim_register(int32_t h, size_t len)
 {
-    struct shim_ctx *g = ctx_of(h);
+    struct shim_ctx *g = ctx_take(h);
     if (!g)
         return -4;
-    if (posix_memalign(&g->buf, 4096, len))
+    if (posix_memalign(&g->buf, 4096, len)) {
+        ctx_put();
         return -1;
+    }
     memset(g->buf, 0, len);
     g->len = len;
     g->mr = ibv_reg_mr(g->pd, g->buf, len,
                        IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
-    if (!g->mr)
+    if (!g->mr) {
+        ctx_put();
         return -1;
+    }
     g->cq = ibv_create_cq(g->ctx, 16, NULL, NULL, 0);
     if (!g->cq) {
         ibv_dereg_mr(g->mr);
         g->mr = NULL;
+        ctx_put();
         return -1;
     }
     struct ibv_qp_init_attr ia;
@@ -141,45 +173,59 @@ int32_t roce_shim_register(int32_t h, size_t len)
         g->cq = NULL;
         ibv_dereg_mr(g->mr);
         g->mr = NULL;
+        ctx_put();
         return -1;
     }
+    ctx_put();
     return 0;
 }
 
 uint32_t roce_shim_qp_num(int32_t h)
 {
-    struct shim_ctx *g = ctx_of(h);
-    return g && g->qp ? g->qp->qp_num : 0;
+    struct shim_ctx *g = ctx_take(h);
+    uint32_t v = g && g->qp ? g->qp->qp_num : 0;
+    ctx_put();
+    return v;
 }
 
 uint32_t roce_shim_psn(int32_t h)
 {
-    (void)ctx_of(h);
+    struct shim_ctx *g = ctx_take(h);
+    (void)g;
+    ctx_put();
     return 0;
 }
 
 size_t roce_shim_buf_len(int32_t h)
 {
-    struct shim_ctx *g = ctx_of(h);
-    return g ? g->len : 0;
+    struct shim_ctx *g = ctx_take(h);
+    size_t v = g ? g->len : 0;
+    ctx_put();
+    return v;
 }
 
 void *roce_shim_buf(int32_t h)
 {
-    struct shim_ctx *g = ctx_of(h);
-    return g ? g->buf : NULL;
+    struct shim_ctx *g = ctx_take(h);
+    void *v = g ? g->buf : NULL;
+    ctx_put();
+    return v;
 }
 
 uint32_t roce_shim_rkey(int32_t h)
 {
-    struct shim_ctx *g = ctx_of(h);
-    return g && g->mr ? g->mr->rkey : 0;
+    struct shim_ctx *g = ctx_take(h);
+    uint32_t v = g && g->mr ? g->mr->rkey : 0;
+    ctx_put();
+    return v;
 }
 
 uint64_t roce_shim_vaddr(int32_t h)
 {
-    struct shim_ctx *g = ctx_of(h);
-    return g && g->buf ? (uint64_t)(uintptr_t)g->buf : 0;
+    struct shim_ctx *g = ctx_take(h);
+    uint64_t v = g && g->buf ? (uint64_t)(uintptr_t)g->buf : 0;
+    ctx_put();
+    return v;
 }
 
 int32_t roce_shim_connect(int32_t h, const char *peer_gid_hex, uint32_t peer_qp,
@@ -187,9 +233,11 @@ int32_t roce_shim_connect(int32_t h, const char *peer_gid_hex, uint32_t peer_qp,
                           uint32_t peer_rkey, uint64_t peer_vaddr,
                           uint32_t self_psn, int32_t sgid_index)
 {
-    struct shim_ctx *g = ctx_of(h);
-    if (!g || !g->qp)
+    struct shim_ctx *g = ctx_take(h);
+    if (!g || !g->qp) {
+        ctx_put();
         return -4;
+    }
     struct ibv_qp_attr attr;
     memset(&attr, 0, sizeof attr);
     attr.qp_state = IBV_QPS_INIT;
@@ -198,8 +246,10 @@ int32_t roce_shim_connect(int32_t h, const char *peer_gid_hex, uint32_t peer_qp,
     attr.qp_access_flags = IBV_ACCESS_REMOTE_WRITE;
     if (ibv_modify_qp(g->qp, &attr,
                       IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT |
-                      IBV_QP_ACCESS_FLAGS))
+                      IBV_QP_ACCESS_FLAGS)) {
+        ctx_put();
         return -10; /* INIT */
+    }
 
     memset(&attr, 0, sizeof attr);
     attr.qp_state = IBV_QPS_RTR;
@@ -215,8 +265,10 @@ int32_t roce_shim_connect(int32_t h, const char *peer_gid_hex, uint32_t peer_qp,
     attr.ah_attr.grh.sgid_index = (uint8_t)sgid_index;
     for (int i = 0; i < 16; i++) {
         unsigned b;
-        if (sscanf(peer_gid_hex + 2 * i, "%2x", &b) != 1)
+        if (sscanf(peer_gid_hex + 2 * i, "%2x", &b) != 1) {
+            ctx_put();
             return -2;
+        }
         attr.ah_attr.grh.dgid.raw[i] = (uint8_t)b;
     }
     if (ibv_modify_qp(g->qp, &attr,
@@ -224,6 +276,7 @@ int32_t roce_shim_connect(int32_t h, const char *peer_gid_hex, uint32_t peer_qp,
                       IBV_QP_RQ_PSN | IBV_QP_AV |
                       IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER)) {
         fprintf(stderr, "RTR modify_qp errno=%d\n", errno);
+        ctx_put();
         return -11; /* RTR */
     }
 
@@ -237,25 +290,34 @@ int32_t roce_shim_connect(int32_t h, const char *peer_gid_hex, uint32_t peer_qp,
     if (ibv_modify_qp(g->qp, &attr,
                       IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
                       IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
-                      IBV_QP_MAX_QP_RD_ATOMIC))
+                      IBV_QP_MAX_QP_RD_ATOMIC)) {
+        ctx_put();
         return -12; /* RTS */
+    }
 
     g->peer_rkey = peer_rkey;
     g->peer_vaddr = peer_vaddr;
     g->self_psn = self_psn;
+    ctx_put();
     return 0;
 }
 
 /* WRITE src[off..off+n) of our registered buffer to the peer's registered
  * buffer at dst_off (same size buffers, symmetric offsets), completed and
  * status-checked. Used for data (dst_off = off) and for the ack word
- * (dst_off = the peer's ack slot, src_off = our ack slot). */
+ * (dst_off = the peer's ack slot, src_off = our ack slot).
+ *
+ * Holds ctx_lock across the poll: close() joins instead of unmapping the CQ
+ * ring under this loop (the 2026-12-03 Studio exit-139 race). The loop
+ * terminates on its own - hardware retry counters bound the wait. */
 int32_t roce_shim_post_write_to(int32_t h, size_t dst_off, size_t src_off,
                                 size_t n)
 {
-    struct shim_ctx *g = ctx_of(h);
-    if (!g || !g->qp || !g->mr)
+    struct shim_ctx *g = ctx_take(h);
+    if (!g || !g->qp || !g->mr) {
+        ctx_put();
         return -4;
+    }
     struct ibv_sge sge;
     memset(&sge, 0, sizeof sge);
     sge.addr = (uintptr_t)g->buf + src_off;
@@ -270,34 +332,46 @@ int32_t roce_shim_post_write_to(int32_t h, size_t dst_off, size_t src_off,
     wr.send_flags = IBV_SEND_SIGNALED;
     wr.wr.rdma.remote_addr = g->peer_vaddr + dst_off;
     wr.wr.rdma.rkey = g->peer_rkey;
-    if (ibv_post_send(g->qp, &wr, &bad))
+    if (ibv_post_send(g->qp, &wr, &bad)) {
+        ctx_put();
         return -1;
+    }
     struct ibv_wc wc;
     for (;;) {
         int c = ibv_poll_cq(g->cq, 1, &wc);
-        if (c < 0)
+        if (c < 0) {
+            ctx_put();
             return -2;
-        if (c == 1)
+        }
+        if (c == 1) {
+            ctx_put();
             return wc.status == IBV_WC_SUCCESS ? 0 : (int32_t)wc.status;
+        }
     }
 }
 
 int32_t roce_shim_read(int32_t h, size_t off, size_t n, void *out)
 {
-    struct shim_ctx *g = ctx_of(h);
-    if (!g || !g->buf)
+    struct shim_ctx *g = ctx_take(h);
+    if (!g || !g->buf) {
+        ctx_put();
         return -4;
+    }
     memcpy(out, (char *)g->buf + off, n);
+    ctx_put();
     return 0;
 }
 
 int32_t roce_shim_write_local(int32_t h, size_t off, const void *data,
                               size_t n)
 {
-    struct shim_ctx *g = ctx_of(h);
-    if (!g || !g->buf)
+    struct shim_ctx *g = ctx_take(h);
+    if (!g || !g->buf) {
+        ctx_put();
         return -4;
+    }
     memcpy((char *)g->buf + off, data, n);
+    ctx_put();
     return 0;
 }
 
