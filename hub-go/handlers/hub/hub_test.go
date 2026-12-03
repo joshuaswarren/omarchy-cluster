@@ -46,3 +46,14 @@ func TestFactsDropNonFiniteNegativeAndOutOfRangeNumbers(t *testing.T) {
 		t.Fatalf("facts %v err %v", facts, err)
 	}
 }
+
+func TestTrailingDataAfterTheObjectIsRefusedLikePythonJSON(t *testing.T) {
+	for _, body := range []string{`{"name": "n"} garbage`, `{"name": "n"}{"seq": null}`} {
+		if _, _, _, err := parseBeat(strings.NewReader(body), ""); err == nil {
+			t.Errorf("%s: want an error", body)
+		}
+	}
+	if _, _, _, err := parseBeat(strings.NewReader("{\"name\": \"n\"} \n\t "), ""); err != nil {
+		t.Errorf("trailing whitespace refused: %v", err)
+	}
+}
