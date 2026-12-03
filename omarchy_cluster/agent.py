@@ -579,6 +579,17 @@ class Handler(BaseHTTPRequestHandler):
         token = cluster_token.read()
         if token and hmac.compare_digest(token, self.headers.get("X-Cluster-Token", "")):
             return True
+        # drain the request body or the keep-alive connection mis-frames
+        # the next request on this socket
+        try:
+            remaining = int(self.headers.get("Content-Length", 0) or 0)
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (ValueError, OSError):
+            pass
         self._json(403, {"error": "bad or missing cluster token"})
         return False
 
@@ -632,11 +643,14 @@ class Handler(BaseHTTPRequestHandler):
             if shim is None:
                 return self._json(503, {"error": "no RoCE shim on this host"})
             try:
+                # parse before anything is registered: a bad buf_len must
+                # 400 without leaking the freshly loaded shim
+                buf_len = int(recv_info["buf_len"])
                 # the sender's own RoCEv2 GID: match by the sender_ip the
                 # receiver passes, else the first IPv4-mapped table entry -
                 # no configuration required
                 link = roce_transport.RoceLink(
-                    shim, "sender", buf_len=int(recv_info["buf_len"]),
+                    shim, "sender", buf_len=buf_len,
                     path_mtu=recv_info.get("path_mtu"),
                     local_ip=req.get("sender_ip"))
                 self.roce_reap()
@@ -654,6 +668,10 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as e:
                 shim.close()
                 return self._json(500, {"error": str(e)})
+            except (KeyError, ValueError) as e:
+                # bad buf_len/ip fields: nothing registered may leak
+                shim.close()
+                return self._json(400, {"error": str(e)})
         if self.path == "/v1/roce-go":
             try:
                 req = self._body()
@@ -663,7 +681,15 @@ class Handler(BaseHTTPRequestHandler):
             if not req.get("name"):
                 return self._json(400, {"error": "missing name"})
             with self.roce_lock:
-                armed = self.roce_armed.pop(req["name"], None)
+                armed = self.roce_armed.get(req["name"])
+                if armed is None:
+                    # a connected persistent link serves any name; the file
+                    # path comes from THIS request
+                    armed = next((e for e in self.roce_armed.values()
+                                  if getattr(e[1], "connected", False)), None)
+                    if armed is not None:
+                        armed = (armed[0], armed[1],
+                                 kv_file_path(req["name"]), armed[3])
             if armed is None:
                 return self._json(404, {"error": "no armed link for %r"
                                         % req["name"]})
@@ -672,17 +698,23 @@ class Handler(BaseHTTPRequestHandler):
                 recv_info = {k: req[k] for k in ("qp_num", "psn", "gid",
                                                  "rkey", "vaddr", "buf_len",
                                                  "path_mtu")}
-                link.connect(recv_info)
-                n = link.send_file(path, recv_info)
+                # under roce_lock: send_file mutates the kept entry's link,
+                # so it must not race the TTL reaper or a concurrent go
+                with self.roce_lock:
+                    if not getattr(link, "connected", False):
+                        link.connect(recv_info)
+                    n = link.send_file(path, recv_info)
                 return self._json(200, {"bytes": n, **link.info})
             except (KeyError, ValueError) as e:
                 return self._json(400, {"error": str(e)})
             except roce_transport.RoceUnavailable as e:
+                print("GO-503:", str(e), flush=True)
                 return self._json(503, {"error": str(e)})
             except OSError as e:
+                print("GO-500:", str(e), flush=True)
                 return self._json(500, {"error": str(e)})
-            finally:
-                shim.close()
+            # keep-armed reuse: the shim stays open with the entry; the TTL
+            # reaper and a superseding arm own the cleanup
         if self.path.startswith("/v1/kv"):
             try:
                 path = kv_file_path(urllib.parse.parse_qs(

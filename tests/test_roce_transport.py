@@ -627,7 +627,7 @@ def test_transport_reuses_the_hop_across_transfers(kv_agent, monkeypatch, tmp_pa
     for i in range(2):
         r = tr("slot.bin", src_kv, dst_kv, timeout=20.0)
         assert r["path"] == "rocev2" and r["bytes"] == len(b"repeat-payload")
-    assert calls["arm"] == 2  # fresh proven lifecycle per hop
+    assert calls["arm"] == 1  # persistent hop: one arm serves all hops
     assert (dst / "slot.bin").read_bytes() == b"repeat-payload"
 
 
@@ -798,6 +798,7 @@ def test_ctor_failure_still_closes_the_shim(monkeypatch):
         def register(self, size):
             raise roce_transport.RoceUnavailable("register boom")
 
+    roce_transport._HOP_STATE.clear()
     shim = ExplodingShim()
     shim.open()
     monkeypatch.setattr(roce_transport, "load_shim", lambda: shim)
@@ -879,3 +880,93 @@ def test_abort_event_fails_the_hop_fast(kv_agent, monkeypatch, tmp_path):
     elapsed = time.monotonic() - t0
     assert state["go"] == 1
     assert elapsed < 5.0, "aborted hop took %.1fs" % elapsed
+
+
+def test_persistent_hop_reuses_armed_link(monkeypatch, tmp_path, kv_agent):
+    """The persistent hop: the first transfer arms + connects, later hops
+    cost one go POST each - the agent keeps the armed link and the arm count
+    stays at one across transfers. Bytes stay per-file correct."""
+    from omarchy_cluster import agent as agent_mod
+    from omarchy_cluster.joint_engine import AgentKv, LocalKv
+    url, kv_dir = kv_agent
+    for name in ("a.bin", "b.bin"):
+        open(os.path.join(kv_dir, name), "wb").write(name.encode())
+    roce_transport._HOP_STATE.clear()  # drop any stale cached hop
+    tx, rx = _pair_links()
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: rx)
+    armed = {}
+
+    def fake_post(ip, port, payload, timeout=600.0):
+        name = payload["name"]
+        entry = armed.get(name) or next(
+            (e for e in armed.values() if e[1].connected), None)
+        if entry is None:
+            shim = tx.open() or tx
+            sender = roce_transport.RoceLink(shim, "sender",
+                                             buf_len=int(payload["buf_len"]),
+                                             path_mtu=payload.get("path_mtu"),
+                                             gid_index=1)
+            armed[name] = (shim, sender, os.path.join(kv_dir, name))
+            return dict(sender.info)
+        shim, sender, _path = entry
+        # mirrors the agent: a persistent link serves any name, but the
+        # bytes come from THIS request's file
+        path = os.path.join(kv_dir, name)
+        if not sender.connected:
+            sender.connect(payload)
+        n = sender.send_file(path, payload)
+        return {"bytes": n, **sender.info}
+
+    monkeypatch.setattr(roce_transport, "_post_agent_json", fake_post)
+    route = {"a_ip": "169.254.162.115", "b_ip": "169.254.162.106",
+             "path_mtu": 1024, "local_ip": "169.254.162.106",
+             "rdma_capable": True, "latency_us": 7.0}
+    src_kv = AgentKv("10.0.0.1", 8030)
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    tr = roce_transport.roce_kv_transport(route, src_kv, LocalKv(str(dst)))
+    assert tr is not None
+    for name in ("a.bin", "b.bin"):
+        r = tr(name, src_kv, LocalKv(str(dst)), timeout=20.0)
+        assert r["path"] == "rocev2"
+        assert (dst / name).read_bytes() == name.encode()
+    assert (dst / "a.bin").read_bytes() == b"a.bin"
+    assert (dst / "b.bin").read_bytes() == b"b.bin"
+
+
+def test_failed_hop_evicts_cached_state(monkeypatch, tmp_path, kv_agent):
+    """w7R r1: a recv-side failure (the poll never finishing) must evict the
+    cached shim+link - a kept dead link made every later hop pay the full
+    timeout. After the failed hop the next call re-arms from scratch."""
+    roce_transport._HOP_STATE.clear()
+    _url, kv_dir = kv_agent
+    tx, rx = _pair_links()
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: rx)
+    armed = {}
+
+    def fake_post(ip, port, payload, timeout=600.0):
+        if payload.get("go"):
+            return {}  # the go "succeeds" but the poll never completes
+        shim = tx.open() or tx
+        sender = roce_transport.RoceLink(shim, "sender",
+                                         buf_len=int(payload["buf_len"]),
+                                         path_mtu=payload.get("path_mtu"),
+                                         gid_index=1)
+        armed[payload["name"]] = (shim, sender,
+                                  os.path.join(kv_dir, "slot.bin"))
+        return dict(sender.info)
+
+    monkeypatch.setattr(roce_transport, "_post_agent_json", fake_post)
+    route = {"a_ip": "169.254.162.115", "b_ip": "169.254.162.106",
+             "path_mtu": 1024, "local_ip": "169.254.162.106",
+             "rdma_capable": True, "latency_us": 7.0}
+    from omarchy_cluster.joint_engine import AgentKv as _AK, LocalKv as _LK
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    src_kv = _AK("10.0.0.1", 8030)
+    dst_kv = _LK(str(dst))
+    tr = roce_transport.roce_kv_transport(route, src_kv, dst_kv)
+    with pytest.raises(roce_transport.RoceUnavailable):
+        tr("slot.bin", src_kv, dst_kv, timeout=2.0)
+    assert roce_transport._HOP_STATE.get(
+        (route["a_ip"], route["b_ip"])) in (None, {})

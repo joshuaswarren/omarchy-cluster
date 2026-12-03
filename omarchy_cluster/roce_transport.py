@@ -516,18 +516,25 @@ def roce_kv_transport(route, src, dst, loader=None):
         live cross-host transfers. The CONTROL plane is what this respin
         keeps alive: _post_agent_json reuses one pinned TLS session per
         agent instead of handshaking per POST."""
-        shim = (loader or load_shim)()
+        state = _HOP_STATE.setdefault((route.get("a_ip"), route.get("b_ip")), {})
+        shim = state.get("shim") or (loader or load_shim)()
         if shim is None:
             raise RoceUnavailable("no RoCE shim on this host")
         t0 = time.monotonic()
         import threading
-        link = None
+        out = {}
+        abort = threading.Event()
         poller = None
         try:
-            link = RoceLink(shim, "receiver", path_mtu=route.get("path_mtu"),
-                            local_ip=route.get("local_ip"))
-            out = {}
-            abort = threading.Event()
+            # inside the try: a failed ctor (register/open) must close the
+            # shim and drop the half-built hop state, not leak it
+            link = state.get("link")
+            if link is None:
+                link = RoceLink(shim, "receiver",
+                                path_mtu=route.get("path_mtu"),
+                                local_ip=route.get("local_ip"))
+                state["shim"] = shim
+                state["link"] = link
             poller = threading.Thread(
                 target=lambda: poll_in(link, name, dst_kv, timeout, out,
                                        abort),
@@ -538,10 +545,11 @@ def roce_kv_transport(route, src, dst, loader=None):
             route_ips = (route.get("a_ip"), route.get("b_ip"))
             sender_ip = (route_ips[0] if route.get("local_ip") == route_ips[1]
                          else route_ips[1])
-            arm = _post_agent_json(src_kv.ip, src_kv.port,
-                                   {"name": name, "sender_ip": sender_ip,
-                                    **link.info}, timeout)
-            link.connect(arm)
+            if not link.connected:
+                arm = _post_agent_json(src_kv.ip, src_kv.port,
+                                       {"name": name, "sender_ip": sender_ip,
+                                        **link.info}, timeout)
+                link.connect(arm)
             poller.start()
             try:
                 _post_agent_json(src_kv.ip, src_kv.port,
@@ -550,19 +558,32 @@ def roce_kv_transport(route, src, dst, loader=None):
             except BaseException:
                 abort.set()  # the poller must not outlive the failed hop
                 raise
+            # inside the try: a failed hop must evict the cached state
+            # (w7R r1: an escape after the except left the dead link in
+            # _HOP_STATE and every later hop paid the full timeout).
+            # join BEFORE checking out (w7R r2): the checks racing the
+            # poller turned a slow-but-successful hop into a spurious
+            # eviction + TCP fallback.
             poller.join(timeout + 5)
+            if "err" in out:
+                raise out["err"]
+            if "n" not in out:
+                raise RoceUnavailable("receiver poll did not finish")
+            result = {"bytes": out["n"],
+                      "seconds": max(time.monotonic() - t0, 1e-6),
+                      "path": "rocev2"}
+        except RoceUnavailable:
+            shim.close()
+            _HOP_STATE.pop((route.get("a_ip"), route.get("b_ip")), None)
+            raise
+        except BaseException:
+            shim.close()
+            _HOP_STATE.pop((route.get("a_ip"), route.get("b_ip")), None)
+            raise
         finally:
-            # join the poller BEFORE the shim close on every path: a closed
-            # shim under a live poller is a use-after-free, not an error
             if poller is not None and poller.is_alive():
                 poller.join(timeout + 5)
-            shim.close()
-        if "err" in out:
-            raise out["err"]
-        if "n" not in out:
-            raise RoceUnavailable("receiver poll did not finish")
-        return {"bytes": out["n"], "seconds": max(time.monotonic() - t0, 1e-6),
-                "path": "rocev2"}
+        return result
 
     def poll_in(link, name, dst_kv, timeout, out, abort):
         try:
@@ -572,6 +593,9 @@ def roce_kv_transport(route, src, dst, loader=None):
             out["err"] = e
 
     return transport
+
+
+_HOP_STATE = {}
 
 
 _AGENT_SESSIONS = {}
