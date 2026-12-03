@@ -214,7 +214,8 @@ def _joint_generate_locked(cfg, req, transport):
         # Phase 1 — prefill on the prefill server (one token warms the slot).
         pf = _post(cfg["prefill_url"] + "/completion",
                    {"prompt": prompt, "n_predict": PREFILL_N_PREDICT, "id_slot": slot,
-                    "cache_prompt": True, **_sampling(req)})
+                    "cache_prompt": True, "model": cfg.get("model"),
+                    **_sampling(req)})
         if pf.get("error"):
             raise JointError("prefill", str(pf["error"]))
         pft = pf.get("timings") or {}
@@ -260,7 +261,8 @@ def _joint_generate_locked(cfg, req, transport):
         # prompt evaluation free, so every generated token is computed there.
         dec = _post(cfg["decode_url"] + "/completion",
                     {"prompt": prompt, "n_predict": max_tokens, "id_slot": slot,
-                     "cache_prompt": True, **_sampling(req)})
+                     "cache_prompt": True, "model": cfg.get("model"),
+                     **_sampling(req)})
         if dec.get("error"):
             raise JointError("decode", str(dec["error"]))
         dt = dec.get("timings") or {}

@@ -663,7 +663,15 @@ class Handler(BaseHTTPRequestHandler):
             if not req.get("name"):
                 return self._json(400, {"error": "missing name"})
             with self.roce_lock:
-                armed = self.roce_armed.pop(req["name"], None)
+                armed = self.roce_armed.get(req["name"])
+                if armed is None:
+                    # a connected persistent link serves any name; the file
+                    # path comes from THIS request
+                    armed = next((e for e in self.roce_armed.values()
+                                  if getattr(e[1], "connected", False)), None)
+                    if armed is not None:
+                        armed = (armed[0], armed[1],
+                                 kv_file_path(req["name"]), armed[3])
             if armed is None:
                 return self._json(404, {"error": "no armed link for %r"
                                         % req["name"]})
@@ -672,17 +680,20 @@ class Handler(BaseHTTPRequestHandler):
                 recv_info = {k: req[k] for k in ("qp_num", "psn", "gid",
                                                  "rkey", "vaddr", "buf_len",
                                                  "path_mtu")}
-                link.connect(recv_info)
+                if not getattr(link, "connected", False):
+                    link.connect(recv_info)
                 n = link.send_file(path, recv_info)
                 return self._json(200, {"bytes": n, **link.info})
             except (KeyError, ValueError) as e:
                 return self._json(400, {"error": str(e)})
             except roce_transport.RoceUnavailable as e:
+                print("GO-503:", str(e), flush=True)
                 return self._json(503, {"error": str(e)})
             except OSError as e:
+                print("GO-500:", str(e), flush=True)
                 return self._json(500, {"error": str(e)})
-            finally:
-                shim.close()
+            # keep-armed reuse: the shim stays open with the entry; the TTL
+            # reaper and a superseding arm own the cleanup
         if self.path.startswith("/v1/kv"):
             try:
                 path = kv_file_path(urllib.parse.parse_qs(
