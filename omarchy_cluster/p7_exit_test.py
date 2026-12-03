@@ -195,15 +195,22 @@ def main() -> int:
 
     try:
         ok, detail, nodes = check_topology(args.hub, args.timeout, args.min_nodes)
-        report.add("gap-47 topology shows live nodes", ok, detail)
-        ok, detail = check_link_labels(nodes)
-        report.add("gap-48 link labels are plain words", ok, detail)
     except Exception as error:  # noqa: BLE001 - the check reports, not raises
         report.add("gap-47 topology shows live nodes", False, str(error)[:120])
         # gap-48 rides the same fetch: mark it unrun so the footer's
         # denominator stays honest instead of silently dropping a row.
         report.add("gap-48 link labels are plain words", False,
                    "not run: the topology fetch failed")
+    else:
+        report.add("gap-47 topology shows live nodes", ok, detail)
+        # the labels check runs on its own try: a raise here is a gap-48
+        # failure, never a second gap-47 row (the w7z finding).
+        try:
+            ok, detail = check_link_labels(nodes)
+            report.add("gap-48 link labels are plain words", ok, detail)
+        except Exception as error:  # noqa: BLE001
+            report.add("gap-48 link labels are plain words", False,
+                       str(error)[:120])
 
     try:
         ok, detail = check_chat(args.gateway, args.timeout, min_chars=1)
