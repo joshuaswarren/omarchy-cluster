@@ -1,7 +1,7 @@
 """RoCEv2 route facts: media class, latency/mtu slots, output parsers, and the
-plain-words label. The live Studio<->Spark path is 6.96 us typical at MTU 1024
-(receipt 2026-12-03-studio-spark-cx5-rocev2-rdma.md); these tests pin the pure
-logic so planner scoring can later trust the numbers."""
+plain-words label. The live Studio<->Spark ConnectX path measured 6.96 us
+typical latency at path MTU 1024 (9.41 Gbit/s goodput, payload verified);
+these tests pin the pure logic so planner scoring can trust the numbers."""
 import os
 import sys
 
@@ -94,6 +94,41 @@ def test_roce_route_facts_combine_both_outputs():
     facts = probe.roce_route_facts(DEVINFO, LAT_OUT)
     assert facts == {"roce": True, "latency_us": 6.96, "gbps": 9.41,
                      "ops_s": 1122, "path_mtu": 1024}
+
+
+def test_measure_route_populates_roce_numbers(monkeypatch):
+    """End to end with the verbs probe mocked: measure_route on an
+    rdma_capable route fills latency_us/path_mtu from roce_route_facts, and
+    the label earns 'network - fastest' from the measured latency."""
+    monkeypatch.setattr(probe, "check_live", lambda route, nodes: True)
+    monkeypatch.setattr(probe, "measure_bandwidth", lambda *a, **k: None)
+    route = _roce_route()
+    nodes = {"studio": {"ip": "127.0.0.1", "port": 8030},
+             "spark": {"ip": "127.0.0.1", "port": 8030}}
+    probe.measure_route(route, nodes,
+                        roce_probe=lambda r: (DEVINFO, LAT_OUT))
+    assert route["latency_us"] == 6.96
+    assert route["path_mtu"] == 1024
+    assert probe.link_label(route) == "network — fastest"
+
+
+def test_measure_route_falls_back_clean_without_tools(monkeypatch):
+    """Absent or failing verbs binaries: the probe returns empty output, the
+    route keeps None numbers and the plain label - RoCE numbers are optional,
+    never a hard requirement."""
+    monkeypatch.setattr(probe, "check_live", lambda route, nodes: True)
+    monkeypatch.setattr(probe, "measure_bandwidth", lambda *a, **k: None)
+    route = _roce_route()
+    nodes = {"studio": {"ip": "127.0.0.1", "port": 8030},
+             "spark": {"ip": "127.0.0.1", "port": 8030}}
+
+    def dead_tools(route):
+        raise OSError("ibv_devinfo: No such file")
+
+    probe.measure_route(route, nodes, roce_probe=dead_tools)
+    assert route["latency_us"] is None
+    assert route["path_mtu"] is None
+    assert probe.link_label(route) == "network"
 
 
 def test_roce_route_facts_empty_when_port_down():

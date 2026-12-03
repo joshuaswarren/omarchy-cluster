@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 
@@ -155,10 +156,45 @@ def check_live(route, nodes):
     return True
 
 
-def measure_route(route, nodes, seconds=3.0, use_iperf=True):
-    """Liveness, then bandwidth both ways if the route is up. Control plane runs from this CLI host."""
+def _run_tool(cmd, timeout=30):
+    """Run a local command; empty stdout on any failure - verbs numbers are
+    optional facts, so an absent or failing binary is "" not an error."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.stdout if p.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _local_roce_probe(route):
+    """Default RoCE probe: local verbs tools. ibv_devinfo lists the ports;
+    mlx_lat times a small ping/put loop on this host. Live peer orchestration
+    (Spark passive, Studio active) lands with the agent endpoint; absent or
+    failing binaries return empty strings and the route keeps None."""
+    return (_run_tool(["ibv_devinfo"]),
+            _run_tool(["mlx_lat", "-n", "500", "-s", "64"]))
+
+
+def _measure_roce(route, roce_probe):
+    """Fill latency_us/path_mtu on an rdma_capable route from the probe's
+    outputs; anything the probe raises degrades to None (w7Z's graceful
+    fallback), so a tool-less host measures TCP exactly as before."""
+    try:
+        devinfo, lat = roce_probe(route)
+    except Exception:  # noqa: BLE001 - optional facts, never a failure
+        devinfo, lat = "", ""
+    facts = roce_route_facts(devinfo, lat)
+    route["latency_us"] = facts.get("latency_us")
+    route["path_mtu"] = facts.get("path_mtu")
+
+
+def measure_route(route, nodes, seconds=3.0, use_iperf=True, roce_probe=None):
+    """Liveness, then bandwidth both ways if the route is up, then RoCE
+    numbers for rdma_capable routes. Control plane runs from this CLI host."""
     if check_live(route, nodes):
         measure_bandwidth(route, nodes, seconds, use_iperf)
+    if route.get("rdma_capable"):
+        _measure_roce(route, roce_probe or _local_roce_probe)
     return route
 
 
