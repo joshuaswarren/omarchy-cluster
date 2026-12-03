@@ -5,6 +5,7 @@ no pool, no pool-shaped network."""
 import ctypes
 import json
 import os
+import struct
 import sys
 import threading
 import urllib.error
@@ -569,8 +570,8 @@ def test_go_missing_fields_is_400(kv_agent, monkeypatch):
 
 
 def test_transport_reuses_the_hop_across_transfers(kv_agent, monkeypatch, tmp_path):
-    """The persistent hop: the second transfer skips the arm POST entirely
-    (one keep-alive go per hop), and the fake sender link connects once."""
+    """Each hop runs the full proven QP/MR lifecycle (fresh arm per call,
+    per-transfer shim close), while the control TLS session stays alive."""
     url, kv_dir = kv_agent
     open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"repeat-payload")
     tx, rx = _pair_links()
@@ -617,5 +618,33 @@ def test_transport_reuses_the_hop_across_transfers(kv_agent, monkeypatch, tmp_pa
     for i in range(2):
         r = tr("slot.bin", src_kv, dst_kv, timeout=20.0)
         assert r["path"] == "rocev2" and r["bytes"] == len(b"repeat-payload")
-    assert calls["arm"] == 1  # the second hop reused the armed QP pair
+    assert calls["arm"] == 2  # fresh proven lifecycle per hop
     assert (dst / "slot.bin").read_bytes() == b"repeat-payload"
+
+
+def test_recv_file_clears_a_stale_flag_tail():
+    """w82 round: a reused or fresh MR can carry a stale flag word that
+    satisfies the first poll - recv_file must clear it to the idle sentinel
+    before polling, or the previous file's payload returns as success."""
+    tx, rx = _pair_links()
+    frame = roce_transport.frame_chunk(b"stale-payload", 0, 1)
+    flag_off = 1 << 20 - 4
+    rx.write_local(0, frame)
+    rx.write_local((1 << 20) - 4, struct.pack("<I", 1))
+    src = os.path.join("/tmp", "roce-flagclear-src-%d.bin" % os.getpid())
+    open(src, "wb").write(b"real-payload")
+    dst = "/tmp/roce-flagclear-dst-%d.bin" % os.getpid()
+    tx_link = roce_transport.RoceLink(tx, "sender",
+                                      local_ip="169.254.162.106")
+    rx_link = roce_transport.RoceLink(rx, "receiver",
+                                      local_ip="169.254.162.106")
+    tx_link.connect(rx_link.info)
+    rx_link.connect(tx_link.info)
+    th = threading.Thread(target=tx_link.send_file, args=(src, rx_link.info),
+                          daemon=True)
+    th.start()
+    assert rx_link.recv_file(dst, 10.0) == len(b"real-payload")
+    th.join(10.0)
+    assert open(dst, "rb").read() == b"real-payload"
+    os.remove(src)
+    os.remove(dst)
