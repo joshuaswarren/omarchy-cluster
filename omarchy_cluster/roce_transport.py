@@ -248,14 +248,18 @@ GID_SCAN_MAX = 128
 def resolve_gid_index(shim, local_ip=None, explicit=None, port=_PORT):
     """The port's RoCEv2 GID index: an explicit index wins, else the table
     entry whose IPv4-mapped GID carries local_ip (the mlx_lat.c lookup rule -
-    index 0 on ConnectX is RoCEv1 and would not answer), else the first
+    index 0 on ConnectX is RoCEv1 and would not answer), else the last
     IPv4-mapped entry. RoceUnavailable when none is available, so the caller
-    falls back to TCP."""
+    falls back to TCP. The LAST match wins because ConnectX tables repeat
+    the same GID across entries of increasing gid_type - the earlier one can
+    be IB/RoCE v1 typed and its frames never leave the wire as RoCEv2 (seen
+    live: Spark rocep1s0f0 gid 2 = v1-typed, gid 3 = RoCE v2, same GID)."""
     if explicit is not None:
         return int(explicit)
     ip_bytes = ([int(part) for part in local_ip.split(".")]
                 if local_ip else None)
-    first_mapped = None
+    last_matched = None
+    last_mapped = None
     for index in range(GID_SCAN_MAX):
         gid = shim.gid(port, index)
         if gid is None:
@@ -264,11 +268,12 @@ def resolve_gid_index(shim, local_ip=None, explicit=None, port=_PORT):
         if raw[10:12] != b"\xff\xff":
             continue
         if ip_bytes and list(raw[12:16]) == ip_bytes:
-            return index
-        if first_mapped is None:
-            first_mapped = index
-    if first_mapped is not None:
-        return first_mapped
+            last_matched = index
+        last_mapped = index
+    if last_matched is not None:
+        return last_matched
+    if last_mapped is not None:
+        return last_mapped
     raise RoceUnavailable("no RoCEv2 GID entry%s" %
                           (" for %s" % local_ip if local_ip else ""))
 

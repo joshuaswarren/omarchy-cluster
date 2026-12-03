@@ -332,7 +332,7 @@ def test_resolve_gid_index_matches_ipv4_mapped_entry():
     shim.open()
     shim.gid_table = ["00" * 16, "00000000000000000000ffffa9fea26a"]
     assert roce_transport.resolve_gid_index(shim, "169.254.162.106") == 1
-    # an IP with no table entry falls back to the first IPv4-mapped entry
+    # an IP with no table entry falls back to the last IPv4-mapped entry
     assert roce_transport.resolve_gid_index(shim, "169.254.162.1") == 1
     assert roce_transport.resolve_gid_index(shim) == 1
     shim.gid_table = ["00" * 16, "fe80" + "00" * 14]
@@ -341,6 +341,18 @@ def test_resolve_gid_index_matches_ipv4_mapped_entry():
     shim.gid_table = ["00" * 16, "00000000000000000000ffffa9fea26a"]
     assert roce_transport.resolve_gid_index(
         shim, "169.254.162.106", explicit=3) == 3
+
+
+def test_resolve_prefers_the_last_matching_entry():
+    """ConnectX tables repeat the same mapped GID across entries of
+    increasing gid_type (live Spark: gid 2 = IB/RoCE v1, gid 3 = RoCE v2,
+    identical hex). The lookup must land on the LAST match, or the frames
+    leave as RoCE v1 and the peer never ACKs (live cross-host receipt)."""
+    shim = roce_transport.FakeShim()
+    shim.open()
+    shim.gid_table = ["00" * 16, "00000000000000000000ffffa9fea26a",
+                      "00000000000000000000ffffa9fea26a"]
+    assert roce_transport.resolve_gid_index(shim, "169.254.162.106") == 2
 
 
 def test_connect_requires_equal_buf_len():
