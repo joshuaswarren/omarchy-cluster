@@ -536,6 +536,7 @@ def _listener_pids_proc(port):
 
 class Handler(BaseHTTPRequestHandler):
     agent = None  # AgentState
+    roce_armed = {}  # name -> (shim, sender link, kv path)
 
     def log_message(self, *args):
         pass
@@ -596,7 +597,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._authed():
             return
-        if self.path == "/v1/roce-send":
+        if self.path == "/v1/roce-arm":
             try:
                 req = self._body()
             except ValueError:
@@ -612,21 +613,43 @@ class Handler(BaseHTTPRequestHandler):
             if shim is None:
                 return self._json(503, {"error": "no RoCE shim on this host"})
             try:
-                env_gid = os.environ.get("OMARCHY_ROCE_GID_INDEX")
+                # the sender's own RoCEv2 GID: match by the sender_ip the
+                # receiver passes, else the first IPv4-mapped table entry -
+                # no configuration required
                 link = roce_transport.RoceLink(
                     shim, "sender", buf_len=int(recv_info["buf_len"]),
                     path_mtu=recv_info.get("path_mtu"),
-                    gid_index=int(env_gid) if env_gid else None)
-                try:
-                    link.connect(recv_info)
-                    n = link.send_file(path, recv_info)
-                finally:
-                    shim.close()
+                    local_ip=req.get("sender_ip"))
+                self.roce_armed[req["name"]] = (shim, link, path)
+                return self._json(200, {**link.info})
+            except roce_transport.RoceUnavailable as e:
+                shim.close()
+                return self._json(503, {"error": str(e)})
+            except OSError as e:
+                shim.close()
+                return self._json(500, {"error": str(e)})
+        if self.path == "/v1/roce-go":
+            try:
+                req = self._body()
+            except ValueError:
+                return self._json(400, {"error": "bad json"})
+            armed = self.roce_armed.pop(req.get("name"), None)
+            if armed is None:
+                return self._json(400, {"error": "no armed link for name"})
+            shim, link, path = armed
+            try:
+                recv_info = {k: req[k] for k in ("qp_num", "psn", "gid",
+                                                 "rkey", "vaddr", "buf_len",
+                                                 "path_mtu")}
+                link.connect(recv_info)
+                n = link.send_file(path, recv_info)
                 return self._json(200, {"bytes": n, **link.info})
             except roce_transport.RoceUnavailable as e:
                 return self._json(503, {"error": str(e)})
             except OSError as e:
                 return self._json(500, {"error": str(e)})
+            finally:
+                shim.close()
         if self.path.startswith("/v1/kv"):
             try:
                 path = kv_file_path(urllib.parse.parse_qs(
