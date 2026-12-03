@@ -79,3 +79,30 @@ def test_link_labels_pass_on_probe_media_words():
         edge("wired"),               # network
     ])
     assert ok and "plain-words" in detail
+
+
+def test_concurrency_pass_needs_the_pass_verdict_and_zero_errors():
+    # shaped exactly like bench_concurrency.run_batches' return statement
+    report = {"gateway": "gw", "batches": 2, "width": 2, "requests": 4,
+              "ok": 4, "errors": 0, "error_kinds": [],
+              "aggregate_tokens": 16, "aggregate_tokens_per_s": 12.5,
+              "wall_s": 1.3, "batch_wall_s": [0.6, 0.7],
+              "p50_s": 0.1, "p95_s": 0.2,
+              "baseline_sequential": {"requests": 2, "p50_s": 0.2,
+                                      "p95_s": 0.3, "tokens": 8, "errors": 0},
+              "verdict": "pass"}
+    ok, detail, raw = p7.check_concurrency(lambda *a, **k: report, "gw", 2, 2)
+    assert ok and "aggregate_tokens_per_s=12.5" in detail and raw is report
+
+    report["verdict"] = "fail"
+    ok, _, _ = p7.check_concurrency(lambda *a, **k: report, "gw", 2, 2)
+    assert not ok
+
+    report.update({"verdict": "pass", "errors": 2})
+    ok, _, _ = p7.check_concurrency(lambda *a, **k: report, "gw", 2, 2)
+    assert not ok
+
+
+def test_link_labels_fail_when_the_topology_has_no_edges():
+    ok, detail = p7.check_link_labels([])
+    assert not ok and "no links" in detail

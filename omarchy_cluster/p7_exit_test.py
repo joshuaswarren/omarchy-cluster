@@ -124,6 +124,10 @@ def link_plain_label(edge: dict) -> str:
 
 
 def check_link_labels(edges: list) -> tuple[bool, str]:
+    if not edges:
+        # vacuous passes are how gap-48 hid: a topology with no edges means
+        # the probed pairs did not serialize, which is its own failure.
+        return False, "topology surfaces no links to label"
     missing = []
     for edge in edges:
         label = link_plain_label(edge)
@@ -131,7 +135,7 @@ def check_link_labels(edges: list) -> tuple[bool, str]:
             missing.append(label)
     if missing:
         return False, "labels without plain words: " + ", ".join(missing[:4])
-    return True, "every surfaced link carries a plain-words label"
+    return True, f"every one of {len(edges)} surfaced links carries a plain-words label"
 
 
 def check_chat(gateway: str, timeout: int, min_chars: int) -> tuple[bool, str]:
@@ -153,13 +157,15 @@ def check_chat(gateway: str, timeout: int, min_chars: int) -> tuple[bool, str]:
 def check_concurrency(run_batches, gateway: str, batches: int, width: int,
                       ) -> tuple[bool, str, dict]:
     """run_batches is bench_concurrency.run_batches, wired by the caller so
-    this check stays importable without the harness's argument parsing."""
+    this check stays importable without the harness's argument parsing.
+    The report's real keys are ok/errors/aggregate_tokens_per_s/p50_s/p95_s
+    and verdict (bench_concurrency.run_batches)."""
     report = run_batches(gateway, batches, width,
                          "Reply with the single word: ready", 16)
-    ok = bool(report.get("all_200_non_empty")) and not report.get("errors")
+    ok = report.get("verdict") == "pass" and not report.get("errors")
     detail = (f"batches={batches} width={width} "
-              f"tokens_per_s={report.get('tokens_per_s')} "
-              f"p50={report.get('p50_ms')} p95={report.get('p95_ms')}")
+              f"aggregate_tokens_per_s={report.get('aggregate_tokens_per_s')} "
+              f"p50={report.get('p50_s')}s p95={report.get('p95_s')}s")
     return ok, detail, report
 
 
