@@ -62,6 +62,8 @@ def _pair_links():
     """A sender/receiver FakeShim pair whose WRITEs land on the shared wire."""
     tx = roce_transport.FakeShim(qp=1)
     rx = roce_transport.FakeShim(qp=2)
+    tx.open()
+    rx.open()
     tx.peer = rx
     rx.peer = tx
     return tx, rx
@@ -76,8 +78,10 @@ def test_rocelink_chunked_transfer_over_one_mib(tmp_path):
     src.write_bytes(payload)
     dst = tmp_path / "out.bin"
 
-    tx_link = roce_transport.RoceLink(tx, "sender", path_mtu=1024)
-    rx_link = roce_transport.RoceLink(rx, "receiver", path_mtu=1024)
+    tx_link = roce_transport.RoceLink(tx, "sender", path_mtu=1024,
+                                     local_ip="169.254.162.106")
+    rx_link = roce_transport.RoceLink(rx, "receiver", path_mtu=1024,
+                                     local_ip="169.254.162.106")
     errs = []
 
     def sender():
@@ -101,8 +105,10 @@ def test_rocelink_completion_status_raises(tmp_path):
     tx.write_status = 12  # IBV_WC_RETRY_EXC_ERR
     src = tmp_path / "slot.bin"
     src.write_bytes(b"payload")
-    tx_link = roce_transport.RoceLink(tx, "sender")
-    rx_link = roce_transport.RoceLink(rx, "receiver")
+    tx_link = roce_transport.RoceLink(tx, "sender",
+                                     local_ip="169.254.162.106")
+    rx_link = roce_transport.RoceLink(rx, "receiver",
+                                     local_ip="169.254.162.106")
     with pytest.raises(roce_transport.RoceUnavailable):
         tx_link.send_file(str(src), rx_link.info)
 
@@ -193,6 +199,7 @@ def test_agent_roce_send_sends_with_shim(kv_agent, monkeypatch, tmp_path):
     open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"agent-side-payload")
     tx, rx = _pair_links()
     monkeypatch.setattr(roce_transport, "load_shim", lambda: tx)
+    monkeypatch.setenv("OMARCHY_ROCE_GID_INDEX", "1")
     payload = {"name": "slot.bin", "qp_num": 9, "psn": 0, "gid": rx.gid(),
                "rkey": rx.rkey(), "vaddr": rx.vaddr(), "buf_len": rx.buf_len(),
                "path_mtu": 1024}
@@ -252,14 +259,15 @@ def test_joint_engine_uses_roce_hop_when_wired(monkeypatch, tmp_path):
     remote.mkdir()
     (remote / "slot.bin").write_bytes(b"roce-payload")
 
-    monkeypatch.setattr(roce_transport, "load_shim", lambda: rx)
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: rx.open() or rx)
 
     def fake_post(ip, port, payload, timeout=600.0):
         """Stand-in for the prefill agent's /v1/roce-send: its sender link
         WRITEs the file into the receiver's buffer and answers with the
         sender info."""
         sender = roce_transport.RoceLink(tx, "sender",
-                                         path_mtu=payload.get("path_mtu"))
+                                         path_mtu=payload.get("path_mtu"),
+                                         gid_index=1)
         sender.connect(payload)
         sender.send_file(str(remote / "slot.bin"), payload)
         return dict(sender.info)
@@ -270,7 +278,58 @@ def test_joint_engine_uses_roce_hop_when_wired(monkeypatch, tmp_path):
     cfg = {"prefill_url": "http://p", "decode_url": "http://d",
            "prefill_kv": je.AgentKv("10.0.0.1", 8030),
            "decode_kv": je.LocalKv(str(kv)), "slot": 0, "kv_name": "slot.bin",
-           "rdma_route": _route()}
+           "rdma_route": _route(local_ip="169.254.162.106")}
     out = je.joint_generate(cfg, {"prompt": "hi", "max_tokens": 1})
     assert out["telemetry"]["transport"] == "rocev2"
     assert (kv / "slot.bin").read_bytes() == b"roce-payload"
+
+
+def test_register_before_open_raises():
+    """FakeShim mirrors the C shim: register needs an open device."""
+    shim = roce_transport.FakeShim()
+    with pytest.raises(roce_transport.RoceUnavailable):
+        shim.register(1 << 20)
+    shim.open()
+    shim.register(1 << 20)
+
+
+def test_resolve_gid_index_matches_ipv4_mapped_entry():
+    """Index 0 is RoCEv1 on ConnectX: the lookup must pick the table entry
+    whose IPv4-mapped GID carries the local IP (mlx_lat.c's rule)."""
+    shim = roce_transport.FakeShim()
+    shim.open()
+    shim.gid_table = ["00" * 16, "00000000000000000000ffffa9fea26a"]
+    assert roce_transport.resolve_gid_index(shim, "169.254.162.106") == 1
+    with pytest.raises(roce_transport.RoceUnavailable):
+        roce_transport.resolve_gid_index(shim, "169.254.162.1")
+    assert roce_transport.resolve_gid_index(
+        shim, "169.254.162.106", explicit=3) == 3
+
+
+def test_connect_requires_equal_buf_len():
+    """Tail slots must line up: a peer with a different buffer length is
+    refused instead of silently misaddressing flag/ack words."""
+    tx, rx = _pair_links()
+    rx_link = roce_transport.RoceLink(rx, "receiver",
+                                      local_ip="169.254.162.106")
+    with pytest.raises(roce_transport.RoceUnavailable):
+        tx_link = roce_transport.RoceLink(tx, "sender", buf_len=1 << 21,
+                                          local_ip="169.254.162.106")
+        tx_link.connect(rx_link.info)
+
+
+def test_agent_sender_arms_peers_buffer_length(kv_agent, monkeypatch):
+    """The endpoint arms the sender with the receiver's registered length so
+    connect's equality check passes end to end."""
+    url, kv_dir = kv_agent
+    open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"x" * 64)
+    tx, rx = _pair_links()
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: tx)
+    monkeypatch.setenv("OMARCHY_ROCE_GID_INDEX", "1")
+    payload = {"name": "slot.bin", "qp_num": 9, "psn": 0,
+               "gid": rx.gid(1), "rkey": rx.rkey(), "vaddr": rx.vaddr(),
+               "buf_len": (1 << 20) + 4096, "path_mtu": 1024}
+    with _post_roce(url, payload) as r:
+        reply = json.loads(r.read())
+    assert reply["bytes"] == 64
+    assert reply["buf_len"] == (1 << 20) + 4096  # armed the receiver's length

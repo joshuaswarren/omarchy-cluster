@@ -612,10 +612,16 @@ class Handler(BaseHTTPRequestHandler):
             if shim is None:
                 return self._json(503, {"error": "no RoCE shim on this host"})
             try:
-                link = roce_transport.RoceLink(shim, "sender",
-                                               path_mtu=recv_info.get("path_mtu"))
-                link.connect(recv_info)
-                n = link.send_file(path, recv_info)
+                env_gid = os.environ.get("OMARCHY_ROCE_GID_INDEX")
+                link = roce_transport.RoceLink(
+                    shim, "sender", buf_len=int(recv_info["buf_len"]),
+                    path_mtu=recv_info.get("path_mtu"),
+                    gid_index=int(env_gid) if env_gid else None)
+                try:
+                    link.connect(recv_info)
+                    n = link.send_file(path, recv_info)
+                finally:
+                    shim.close()
                 return self._json(200, {"bytes": n, **link.info})
             except roce_transport.RoceUnavailable as e:
                 return self._json(503, {"error": str(e)})

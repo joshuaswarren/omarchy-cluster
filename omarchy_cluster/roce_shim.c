@@ -74,8 +74,11 @@ int32_t roce_shim_register(size_t len)
     if (!g.mr)
         return -1;
     g.cq = ibv_create_cq(g.ctx, 16, NULL, NULL, 0);
-    if (!g.cq)
+    if (!g.cq) {
+        ibv_dereg_mr(g.mr);
+        g.mr = NULL;
         return -1;
+    }
     struct ibv_qp_init_attr ia;
     memset(&ia, 0, sizeof ia);
     ia.send_cq = g.cq;
@@ -86,8 +89,13 @@ int32_t roce_shim_register(size_t len)
     ia.cap.max_recv_sge = 1;
     ia.qp_type = IBV_QPT_RC;
     g.qp = ibv_create_qp(g.pd, &ia);
-    if (!g.qp)
+    if (!g.qp) {
+        ibv_destroy_cq(g.cq);
+        g.cq = NULL;
+        ibv_dereg_mr(g.mr);
+        g.mr = NULL;
         return -1;
+    }
     return 0;
 }
 
@@ -111,10 +119,20 @@ void *roce_shim_buf(void)
     return g.buf;
 }
 
+uint32_t roce_shim_rkey(void)
+{
+    return g.mr ? g.mr->rkey : 0;
+}
+
+uint64_t roce_shim_vaddr(void)
+{
+    return g.buf ? (uint64_t)(uintptr_t)g.buf : 0;
+}
+
 int32_t roce_shim_connect(const char *peer_gid_hex, uint32_t peer_qp,
                           uint32_t peer_psn, int32_t mtu_enum,
                           uint32_t peer_rkey, uint64_t peer_vaddr,
-                          uint32_t self_psn)
+                          uint32_t self_psn, int32_t sgid_index)
 {
     struct ibv_qp_attr attr;
     memset(&attr, 0, sizeof attr);
@@ -135,6 +153,7 @@ int32_t roce_shim_connect(const char *peer_gid_hex, uint32_t peer_qp,
     attr.ah_attr.is_global = 1;
     attr.ah_attr.port_num = 1;
     attr.ah_attr.grh.hop_limit = 1;
+    attr.ah_attr.grh.sgid_index = (uint8_t)sgid_index;
     for (int i = 0; i < 16; i++) {
         unsigned b;
         if (sscanf(peer_gid_hex + 2 * i, "%2x", &b) != 1)

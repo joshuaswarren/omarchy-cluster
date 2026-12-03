@@ -809,14 +809,24 @@ def _rdma_route_argv(prefill_kv):
     except (OSError, ValueError):
         return []
     host = prefill_kv.rpartition(":")[0]
+    local_host = socket.gethostname()
     for pair in links.get("pairs", []):
         for route in ([pair.get("pinned")] if pair.get("pinned") else pair.get("routes", [])):
-            if not route or {route.get("a_ip"), route.get("b_ip")} is None:
+            if not route or route.get("a_ip") is None or route.get("b_ip") is None:
                 continue
             if host not in (route.get("a_ip"), route.get("b_ip")):
                 continue
-            if roce_transport.prefer_roce(route):
-                return ["--rdma-route", json.dumps(route)]
+            if not roce_transport.prefer_roce(route):
+                continue
+            # the engine host's own RoCE address on this route: the GID
+            # table lookup in the shim matches it (mlx_lat.c's rule)
+            if route.get("a_node") == local_host:
+                route = {**route, "local_ip": route["a_ip"]}
+            elif route.get("b_node") == local_host:
+                route = {**route, "local_ip": route["b_ip"]}
+            else:
+                continue
+            return ["--rdma-route", json.dumps(route)]
     return []
 
 

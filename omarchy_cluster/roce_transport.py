@@ -129,11 +129,23 @@ class Shim:
             raise RoceUnavailable("shim open failed: %d" % rc)
 
     def gid(self, port=_PORT, index=0):
+        """The port's GID table entry at index, or None past the table end -
+        the caller scans for the RoCEv2 (IPv4-mapped) entry."""
         out = ctypes.create_string_buffer(33)
         if self._i("roce_shim_gid", ctypes.c_int32, ctypes.c_int32,
                    ctypes.c_int32, ctypes.c_char_p)(port, index, out) != 0:
-            raise RoceUnavailable("shim gid failed")
-        return out.value.decode()
+            return None
+        return out.value.decode() or None
+
+    def rkey(self):
+        fn = getattr(self.lib, "roce_shim_rkey")
+        fn.restype = ctypes.c_uint32
+        return fn()
+
+    def vaddr(self):
+        fn = getattr(self.lib, "roce_shim_vaddr")
+        fn.restype = ctypes.c_uint64
+        return fn()
 
     def register(self, size):
         rc = self._i("roce_shim_register", ctypes.c_int32,
@@ -187,13 +199,13 @@ class Shim:
             raise RoceUnavailable("completion status %d" % rc)
 
     def connect(self, peer_gid_hex, peer_qp, peer_psn, mtu_enum,
-                peer_rkey, peer_vaddr, self_psn=0):
+                peer_rkey, peer_vaddr, self_psn=0, sgid_index=0):
         rc = self._i("roce_shim_connect",
                      ctypes.c_int32, ctypes.c_char_p, ctypes.c_uint32,
                      ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint32,
-                     ctypes.c_uint64, ctypes.c_uint32)(
+                     ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int32)(
             peer_gid_hex.encode(), peer_qp, peer_psn, mtu_enum,
-            peer_rkey, peer_vaddr, self_psn)
+            peer_rkey, peer_vaddr, self_psn, sgid_index)
         if rc != 0:
             raise RoceUnavailable("shim connect failed: %d" % rc)
 
@@ -205,7 +217,7 @@ class Shim:
 
 
 def load_shim():
-    """A Shim over the built C shim, or None. OMARCHY_ROCE_SHIM names an
+    """A Shim with its device opened, or None. OMARCHY_ROCE_SHIM names an
     explicit path; otherwise the package default libroce_shim.so is used
     (build it with tools/build-roce-shim.sh)."""
     path = os.environ.get("OMARCHY_ROCE_SHIM") \
@@ -213,9 +225,34 @@ def load_shim():
     if not os.path.exists(path):
         return None
     try:
-        return Shim(ctypes.CDLL(path))
-    except OSError:
+        shim = Shim(ctypes.CDLL(path))
+        shim.open()
+        return shim
+    except (OSError, RoceUnavailable):
         return None
+
+
+GID_SCAN_MAX = 128
+
+
+def resolve_gid_index(shim, local_ip=None, explicit=None, port=_PORT):
+    """The port's RoCEv2 GID index: an explicit index wins, else the table
+    entry whose IPv4-mapped GID carries local_ip (the mlx_lat.c lookup rule -
+    index 0 on ConnectX is RoCEv1 and would not answer). RoceUnavailable when
+    neither is available, so the caller falls back to TCP."""
+    if explicit is not None:
+        return int(explicit)
+    if not local_ip:
+        raise RoceUnavailable("no local RoCE IP to match a GID index")
+    ip_bytes = [int(part) for part in local_ip.split(".")]
+    for index in range(GID_SCAN_MAX):
+        gid = shim.gid(port, index)
+        if gid is None:
+            break
+        raw = bytes.fromhex(gid)
+        if raw[10:12] == b"\xff\xff" and list(raw[12:16]) == ip_bytes:
+            return index
+    raise RoceUnavailable("no RoCEv2 GID entry for %s" % local_ip)
 
 
 class FakeShim:
@@ -223,10 +260,18 @@ class FakeShim:
     A pair's sender post_write lands in the receiver's buffer, matching RDMA
     WRITE semantics; write_status lets tests fail a completion."""
 
-    def __init__(self, qp=1, wire=None, write_status=0):
+    def __init__(self, qp=1, wire=None, write_status=0,
+                 gid_table=None, local_ip="169.254.162.106"):
         self.qp_n = qp
         self.psn_n = 0
-        self.gid_hex = ("%02x" * 16) % tuple(range(16))
+        # RoCEv2 (IPv4-mapped) entry last, matching a ConnectX GID table
+        ip_hex = "".join("%02x" % int(b) for b in
+                         (int(x) for x in local_ip.split(".")))
+        self.gid_table = gid_table if gid_table is not None else [
+            ("%02x" * 16) % tuple(range(16)),
+            "00000000000000000000ffff" + ip_hex,
+        ]
+        self.opened = False
         self.wire = wire if wire is not None else bytearray(1 << 20)
         self.rkey_n = 7
         self.vaddr_n = 0x1000
@@ -236,11 +281,18 @@ class FakeShim:
 
     def open(self, index=0):
         self.calls.append("open")
+        self.opened = True
 
     def gid(self, port=1, index=0):
-        return self.gid_hex
+        if not self.opened:
+            raise RoceUnavailable("device not opened")
+        if 0 <= index < len(self.gid_table):
+            return self.gid_table[index]
+        return None
 
     def register(self, size):
+        if not self.opened:
+            raise RoceUnavailable("register before open")
         self.calls.append("register")
         self.wire = bytearray(size)
 
@@ -280,10 +332,11 @@ class FakeShim:
                 self.wire[src_off:src_off + n]
 
     def connect(self, peer_gid_hex, peer_qp, peer_psn, mtu_enum,
-                peer_rkey, peer_vaddr, self_psn=0):
+                peer_rkey, peer_vaddr, self_psn=0, sgid_index=0):
         self.calls.append(("connect", peer_qp, mtu_enum))
         self.peer_gid = peer_gid_hex
         self.peer_qp = peer_qp
+        self.sgid_index = sgid_index
 
     def close(self):
         pass
@@ -297,7 +350,8 @@ class RoceLink:
     the registered buffer's tail; recv_file polls the flag per chunk,
     verifies each crc and streams the payload to disk."""
 
-    def __init__(self, shim, role, buf_len=1 << 20, path_mtu=None):
+    def __init__(self, shim, role, buf_len=1 << 20, path_mtu=None,
+                 gid_index=None, local_ip=None):
         self.shim = shim
         self.role = role
         shim.register(buf_len)
@@ -305,10 +359,11 @@ class RoceLink:
         self.flag_off = self.buf_len - 4   # peer's tail: sender writes it
         self.ack_off = self.buf_len - 8    # our tail: receiver writes it
         self.chunk = chunk_len(self.buf_len)
+        self.gid_index = resolve_gid_index(shim, local_ip, gid_index)
         self.info = {"qp_num": shim.qp_num(), "psn": shim.psn(),
-                     "gid": shim.gid(), "rkey": shim.rkey(),
+                     "gid": shim.gid(self.gid_index), "rkey": shim.rkey(),
                      "vaddr": shim.vaddr(), "buf_len": shim.buf_len(),
-                     "path_mtu": path_mtu}
+                     "path_mtu": path_mtu, "gid_index": self.gid_index}
 
     def connect(self, peer):
         if int(peer.get("buf_len") or 0) < self.buf_len:
@@ -318,7 +373,7 @@ class RoceLink:
         self.shim.connect(peer["gid"], int(peer["qp_num"]),
                           int(peer["psn"]), mtu_enum,
                           int(peer["rkey"]), int(peer["vaddr"]),
-                          int(self.info["psn"]))
+                          int(self.info["psn"]), int(self.gid_index))
 
     def send_file(self, path, peer, deadline_s=600.0):
         """Stream the file in framed chunks. Layout (both buffers symmetric):
@@ -408,11 +463,15 @@ def roce_kv_transport(route, src, dst, loader=None):
         if shim is None:
             raise RoceUnavailable("no RoCE shim on this host")
         t0 = time.monotonic()
-        link = RoceLink(shim, "receiver", path_mtu=route.get("path_mtu"))
-        reply = _post_agent_json(src_kv.ip, src_kv.port,
-                                 {"name": name, **link.info}, timeout)
-        link.connect(reply)
-        n = link.recv_file(os.path.join(dst_kv.path, name), timeout)
+        try:
+            link = RoceLink(shim, "receiver", path_mtu=route.get("path_mtu"),
+                            local_ip=route.get("local_ip"))
+            reply = _post_agent_json(src_kv.ip, src_kv.port,
+                                     {"name": name, **link.info}, timeout)
+            link.connect(reply)
+            n = link.recv_file(os.path.join(dst_kv.path, name), timeout)
+        finally:
+            shim.close()
         return {"bytes": n, "seconds": max(time.monotonic() - t0, 1e-6),
                 "path": "rocev2"}
 
