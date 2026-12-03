@@ -81,6 +81,15 @@ def test_parse_mlx_lat_reads_real_tool_format():
     assert facts["ops_s"] == 1122
 
 
+def test_parse_mlx_lat_reads_label_first_ops():
+    """mlx_lat can also print printf-style 'ops/s %.0f' (w7R round 2): the
+    number may follow the label instead of preceding it."""
+    facts = probe.parse_mlx_lat_out("goodput 1 MiB depth 32 3s:\n"
+                                    "ops/s 1122 9.41 Gbit/s\n")
+    assert facts["gbps"] == 9.41
+    assert facts["ops_s"] == 1122
+
+
 def test_roce_route_facts_combine_both_outputs():
     facts = probe.roce_route_facts(DEVINFO, LAT_OUT)
     assert facts == {"roce": True, "latency_us": 6.96, "gbps": 9.41,

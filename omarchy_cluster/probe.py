@@ -100,9 +100,9 @@ def parse_mlx_lat_out(lat_out):
     m = re.search(r"([0-9.]+)\s*Gbit/s", lat_out or "")
     if m:
         out["gbps"] = float(m.group(1))
-    m = re.search(r"(\d+)\s*ops/s", lat_out or "")
+    m = re.search(r"ops/s\s+([0-9.]+)|([0-9.]+)\s*ops/s", lat_out or "")
     if m:
-        out["ops_s"] = int(m.group(1))
+        out["ops_s"] = int(float(m.group(1) or m.group(2)))
     return out
 
 
