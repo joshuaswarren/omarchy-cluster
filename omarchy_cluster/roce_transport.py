@@ -385,6 +385,7 @@ class RoceLink:
                  gid_index=None, local_ip=None):
         self.shim = shim
         self.role = role
+        self.connected = False
         shim.register(buf_len)
         self.buf_len = shim.buf_len()
         self.flag_off = self.buf_len - 4   # peer's tail: sender writes it
@@ -405,6 +406,7 @@ class RoceLink:
                           int(peer["psn"]), mtu_enum,
                           int(peer["rkey"]), int(peer["vaddr"]),
                           int(self.info["psn"]), int(self.gid_index))
+        self.connected = True
 
     def send_file(self, path, peer, deadline_s=600.0):
         """Stream the file in framed chunks. Layout (both buffers symmetric):
@@ -414,6 +416,10 @@ class RoceLink:
         (the ack is itself an RDMA WRITE)."""
         if self.role != "sender":
             raise RoceUnavailable("send on a receiver link")
+        # a reused QP carries the PREVIOUS transfer's consumed-count ack in
+        # our tail; clear it before the first flag write or the flow-control
+        # wait passes on stale state while the peer still reads old data
+        self.shim.write_local(self.ack_off, struct.pack("<I", 0))
         size = os.path.getsize(path)
         # an empty payload still ships one zero-length frame so the
         # receiver's flag poll terminates instead of stalling
@@ -495,24 +501,38 @@ def roce_kv_transport(route, src, dst, loader=None):
     if not (hasattr(src, "ip") and hasattr(dst, "path")):
         return None  # only remote-agent -> local-dir hops use RoCE here
 
+    state = {"link": None, "shim": None}
+
     def transport(name, src_kv, dst_kv, timeout=600.0):
-        shim = (loader or load_shim)()
-        if shim is None:
-            raise RoceUnavailable("no RoCE shim on this host")
+        """Persistent hop: the shim, QP pair and MR stay registered across
+        transfers, and the sender keeps its armed link on the agent, so a
+        repeat hop costs one keep-alive control POST instead of a fresh TLS
+        handshake plus QP/MR setup."""
+        if state["link"] is None:
+            shim = (loader or load_shim)()
+            if shim is None:
+                raise RoceUnavailable("no RoCE shim on this host")
+            state["shim"] = shim
+            state["link"] = RoceLink(
+                shim, "receiver", path_mtu=route.get("path_mtu"),
+                local_ip=route.get("local_ip"))
+        link = state["link"]
+        shim = state["shim"]
         t0 = time.monotonic()
         try:
-            link = RoceLink(shim, "receiver", path_mtu=route.get("path_mtu"),
-                            local_ip=route.get("local_ip"))
-            # 2-step arm+go: the sender's QP only enters RTS inside the go
-            # handler - after this side has connected its own QP to RTR - so
-            # no WRITE can ever arrive at an unconfigured QP.
-            route_ips = (route.get("a_ip"), route.get("b_ip"))
-            sender_ip = (route_ips[0] if route.get("local_ip") == route_ips[1]
-                         else route_ips[1])
-            arm = _post_agent_json(src_kv.ip, src_kv.port,
-                                   {"name": name, "sender_ip": sender_ip,
-                                    **link.info}, timeout)
-            link.connect(arm)
+            if not link.connected:
+                # 2-step arm+go: the sender's QP only enters RTS inside the
+                # go handler - after this side has connected its own QP to
+                # RTR - so no WRITE can ever arrive at an unconfigured QP.
+                route_ips = (route.get("a_ip"), route.get("b_ip"))
+                sender_ip = (route_ips[0]
+                             if route.get("local_ip") == route_ips[1]
+                             else route_ips[1])
+                arm = _post_agent_json(src_kv.ip, src_kv.port,
+                                       {"name": name,
+                                        "sender_ip": sender_ip,
+                                        **link.info}, timeout)
+                link.connect(arm)
             import threading
             out = {}
 
@@ -533,8 +553,14 @@ def roce_kv_transport(route, src, dst, loader=None):
             if "n" not in out:
                 raise RoceUnavailable("receiver poll did not finish")
             n = out["n"]
-        finally:
-            shim.close()
+        except RoceUnavailable:
+            # a dead hop must not poison the cached link: drop it so the
+            # next call re-arms from scratch
+            if state["shim"] is not None:
+                state["shim"].close()
+            state["shim"] = None
+            state["link"] = None
+            raise
         return {"bytes": n, "seconds": max(time.monotonic() - t0, 1e-6),
                 "path": "rocev2"}
 

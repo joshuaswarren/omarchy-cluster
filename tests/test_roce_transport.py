@@ -312,7 +312,7 @@ def test_joint_engine_uses_roce_hop_when_wired(monkeypatch, tmp_path):
            "decode_kv": je.LocalKv(str(kv)), "slot": 0, "kv_name": "slot.bin",
            "rdma_route": _route(local_ip="169.254.162.106")}
     out = je.joint_generate(cfg, {"prompt": "hi", "max_tokens": 1})
-    assert out["telemetry"]["transport"] == "rocev2"
+    assert out["telemetry"]["transport"] == "rocev2", out.get("error")
     assert (kv / "slot.bin").read_bytes() == b"roce-payload"
 
 
@@ -566,3 +566,56 @@ def test_go_missing_fields_is_400(kv_agent, monkeypatch):
                         path="/v1/roce-go") as r:
             r.read()
     assert e.value.code == 400
+
+
+def test_transport_reuses_the_hop_across_transfers(kv_agent, monkeypatch, tmp_path):
+    """The persistent hop: the second transfer skips the arm POST entirely
+    (one keep-alive go per hop), and the fake sender link connects once."""
+    url, kv_dir = kv_agent
+    open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"repeat-payload")
+    tx, rx = _pair_links()
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: rx)
+    monkeypatch.setattr(roce_transport, "_post_agent_json",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("control posts must be faked")))
+    # run the REAL transport against a fake agent implemented in-process
+    calls = {"arm": 0, "go": 0}
+    armed = {}
+
+    def fake_post(ip, port, payload, timeout=600.0):
+        if payload.get("go"):
+            shim, sender, path = armed[payload["name"]]
+            try:
+                if not getattr(sender, "connected", False):
+                    sender.connect(payload)
+                n = sender.send_file(path, payload)
+                return {"bytes": n, **sender.info}
+            finally:
+                pass
+        else:
+            calls["arm"] += 1
+            shim = tx.open() or tx
+            sender = roce_transport.RoceLink(shim, "sender",
+                                             buf_len=int(payload["buf_len"]),
+                                             path_mtu=payload.get("path_mtu"),
+                                             gid_index=1)
+            armed[payload["name"]] = (shim, sender,
+                                      os.path.join(kv_dir, "slot.bin"))
+            return dict(sender.info)
+
+    monkeypatch.setattr(roce_transport, "_post_agent_json", fake_post)
+    route = {"a_ip": "169.254.162.115", "b_ip": "169.254.162.106",
+             "path_mtu": 1024, "local_ip": "169.254.162.106",
+             "rdma_capable": True, "latency_us": 7.0}
+    from omarchy_cluster.joint_engine import AgentKv as _AK, LocalKv as _LK
+    dst = tmp_path / "dst"
+    tr = roce_transport.roce_kv_transport(
+        route, _AK("10.0.0.1", 8030), _LK(str(dst)))
+    assert tr is not None
+    src_kv = _AK("10.0.0.1", 8030)
+    dst_kv = _LK(str(dst))
+    for i in range(2):
+        r = tr("slot.bin", src_kv, dst_kv, timeout=20.0)
+        assert r["path"] == "rocev2" and r["bytes"] == len(b"repeat-payload")
+    assert calls["arm"] == 1  # the second hop reused the armed QP pair
+    assert (dst / "slot.bin").read_bytes() == b"repeat-payload"
