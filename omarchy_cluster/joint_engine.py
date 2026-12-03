@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import client, facts
+from . import client, facts, roce_transport
 
 KV_DIR = os.path.expanduser("~/.local/state/omarchy-cluster/kv")
 PREFILL_N_PREDICT = 1  # warm the slot; this one token is dropped by prefix reuse on decode
@@ -178,11 +178,23 @@ def joint_generate(cfg, req, transport=None):
     """One joint request: prefill -> slot save -> KV transport -> restore -> decode.
 
     cfg: prefill_url, decode_url, prefill_kv (LocalKv|AgentKv), decode_kv,
-    slot, kv_name, probes ({side: callable -> dict|None} for the memory metric).
+    slot, kv_name, probes ({side: callable -> dict|None} for the memory metric),
+    optional rdma_route (a links.json route with a measured RoCE hop).
     Always returns a dict with `telemetry`; failures carry `error` too.
     The slot file and both servers' slot state are shared, so the whole
     handoff runs under a module lock."""
     transport = transport or transport_kv
+    if cfg.get("rdma_route"):
+        roce = roce_transport.roce_kv_transport(
+            cfg["rdma_route"], cfg["prefill_kv"], cfg["decode_kv"])
+        if roce is not None:
+            base = transport
+
+            def transport(name, src, dst, timeout=600.0):
+                try:
+                    return roce(name, src, dst, timeout)
+                except roce_transport.RoceUnavailable:
+                    return base(name, src, dst, timeout)  # tools absent: TCP as before
     with _REQUEST_LOCK:
         return _joint_generate_locked(cfg, req, transport)
 
@@ -384,12 +396,17 @@ def main(argv=None):
     ap.add_argument("--kv-name", default="joint-kv.bin")
     ap.add_argument("--port", type=int, default=8031)
     ap.add_argument("--model", default=None, help="label reported on /status")
+    ap.add_argument("--rdma-route", default=None,
+                    help="links.json route dict (JSON) whose pinned path is a "
+                         "live RoCE hop: enables the RDMA KV transport when "
+                         "verbs is available, HTTP otherwise")
     args = ap.parse_args(argv)
     cfg = {"prefill_url": args.prefill_url.rstrip("/"),
            "decode_url": args.decode_url.rstrip("/"),
            "prefill_kv": kv_endpoint(args.prefill_kv, args.kv_dir),
            "decode_kv": kv_endpoint(args.decode_kv, args.kv_dir),
            "slot": args.slot, "kv_name": args.kv_name, "model": args.model,
+           "rdma_route": json.loads(args.rdma_route) if args.rdma_route else None,
            "probes": {}}
     cfg["probes"] = {"prefill": default_probe(cfg["prefill_kv"]),
                      "decode": default_probe(cfg["decode_kv"])}

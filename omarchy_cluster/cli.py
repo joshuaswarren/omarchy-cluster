@@ -13,7 +13,7 @@ import urllib.request
 import signal
 
 from . import AGENT_VERSION
-from . import client, discover, probe as probe_mod, tls
+from . import client, discover, probe as probe_mod, roce_transport, tls
 
 GB = 1024.0 ** 3
 
@@ -796,6 +796,40 @@ def _serve_sushi(args):
     _start_gateway(state, args.port, engine_url, args.max_concurrent)
 
 
+def _rdma_route_argv(prefill_kv):
+    """`--rdma-route JSON` for the joint engine when the pinned route between
+    the prefill node and this host is a live RoCE path (rdma_capable, measured
+    sub-50 us hop). A missing links table or no qualifying route passes
+    nothing - the engine then transports over the agent HTTP path as before."""
+    if not prefill_kv or prefill_kv.startswith("local"):
+        return []
+    try:
+        with open(probe_mod.links_path()) as f:
+            links = json.load(f)
+    except (OSError, ValueError):
+        return []
+    host = prefill_kv.rpartition(":")[0]
+    local_host = socket.gethostname()
+    for pair in links.get("pairs", []):
+        for route in ([pair.get("pinned")] if pair.get("pinned") else pair.get("routes", [])):
+            if not route or route.get("a_ip") is None or route.get("b_ip") is None:
+                continue
+            if host not in (route.get("a_ip"), route.get("b_ip")):
+                continue
+            if not roce_transport.prefer_roce(route):
+                continue
+            # the engine host's own RoCE address on this route: the GID
+            # table lookup in the shim matches it (mlx_lat.c's rule)
+            if route.get("a_node") == local_host:
+                route = {**route, "local_ip": route["a_ip"]}
+            elif route.get("b_node") == local_host:
+                route = {**route, "local_ip": route["b_ip"]}
+            else:
+                continue
+            return ["--rdma-route", json.dumps(route)]
+    return []
+
+
 def _serve_joint(args):
     """Phase-separated serving (CL08): a llama-server on another host — a CUDA
     box, a big CPU node — evaluates each prompt once and saves its slot KV;
@@ -848,7 +882,8 @@ def _serve_joint(args):
                           "--prefill-kv", args.prefill_kv, "--decode-kv", "local=" + kv_dir,
                           "--kv-dir", kv_dir, "--slot", str(args.joint_slot),
                           "--kv-name", args.joint_kv_name,
-                          "--port", str(args.engine_port), "--model", os.path.basename(args.model)],
+                          "--port", str(args.engine_port), "--model", os.path.basename(args.model)]
+                         + _rdma_route_argv(args.prefill_kv),
                          "joint-engine.log")
     state["local_pids"].append(engine.pid)
     _write_state(state)
