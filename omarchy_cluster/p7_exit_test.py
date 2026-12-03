@@ -73,6 +73,14 @@ def get_json(url: str, timeout: int) -> dict:
         return json.loads(response.read().decode())
 
 
+def answer_discover_names(found: dict) -> list[str]:
+    """The discovered nodes whose agent actually answered: discover's node
+    dicts carry {name, ip, port, source, facts|None, error} and there is no
+    status key - a node answers when its error is None (discover.py)."""
+    return sorted(name for name, info in found.items()
+                  if isinstance(info, dict) and info.get("error") is None)
+
+
 def check_discover_nodes(run_discover, min_nodes: int) -> tuple[bool, str]:
     """run_discover returns the discover table's ok entries as node names."""
     names = run_discover()
@@ -81,31 +89,46 @@ def check_discover_nodes(run_discover, min_nodes: int) -> tuple[bool, str]:
 
 
 def check_topology_data(topology: dict, min_nodes: int) -> tuple[bool, str, list]:
-    nodes = topology.get("nodes") or []
-    detail = f"{len(nodes)} nodes"
-    ok = len(nodes) >= min_nodes
-    for node in nodes:
-        mem = node.get("mem_total") if isinstance(node, dict) else None
-        if not isinstance(mem, (int, float)) or mem <= 0:
+    # the hub serializes nodes as a dict {name: {age_s, seq, up, facts}} and
+    # edges as the top-level "links" list (hub.py /v1/topology).
+    raw = topology.get("nodes") or {}
+    pairs = sorted(raw.items()) if isinstance(raw, dict) else [
+        (f"node{i}", n) for i, n in enumerate(raw)]
+    detail = f"{len(pairs)} nodes"
+    ok = len(pairs) >= min_nodes
+    for name, node in pairs:
+        facts = node.get("facts") if isinstance(node, dict) else None
+        mem = facts.get("memory_total_bytes") if isinstance(facts, dict) else None
+        if not isinstance(mem, (int, float)) or isinstance(mem, bool) or mem <= 0:
             ok = False
-            detail += f"; {node!r} has no live memory number"
-    return ok, detail, nodes
+            detail += f"; {name} has no live memory number"
+    return ok, detail, topology.get("links") or []
 
 
 def check_topology(hub: str, timeout: int, min_nodes: int) -> tuple[bool, str, list]:
     return check_topology_data(get_json(f"{hub}/v1/topology", timeout), min_nodes)
 
 
-def check_link_labels(nodes: list) -> tuple[bool, str]:
+def link_plain_label(edge: dict) -> str:
+    """The plain-words label the page derives from one serialized edge,
+    mirroring probe.link_label's mapping over the fields /v1/topology emits
+    (media in {wired, wifi, tailscale, ?} plus the measured gbps)."""
+    media = str(edge.get("media", "?")) if isinstance(edge, dict) else "?"
+    if media == "wifi":
+        return "Wi-Fi — slower"
+    gbps = [edge[k] for k in ("gbps_a2b", "gbps_b2a")
+            if isinstance(edge.get(k), (int, float)) and edge[k] > 0]
+    if media in ("wired", "tailscale"):
+        return "network — fast" if gbps else "network"
+    return "?"  # unknown media: no plain label derivable
+
+
+def check_link_labels(edges: list) -> tuple[bool, str]:
     missing = []
-    for node in nodes:
-        links = node.get("links") if isinstance(node, dict) else None
-        if not links:
-            continue
-        for link in links:
-            label = str(link.get("label", "")) if isinstance(link, dict) else ""
-            if not any(marker in label.lower() for marker in PLAIN_WORD_MARKERS):
-                missing.append(label)
+    for edge in edges:
+        label = link_plain_label(edge)
+        if not any(marker in label.lower() for marker in PLAIN_WORD_MARKERS):
+            missing.append(label)
     if missing:
         return False, "labels without plain words: " + ", ".join(missing[:4])
     return True, "every surfaced link carries a plain-words label"
@@ -156,9 +179,7 @@ def main() -> int:
 
     def discover_names() -> list[str]:
         from omarchy_cluster import discover
-        found = discover.discover_nodes()
-        return sorted(name for name, info in found.items()
-                      if str(info.get("status", "ok")) == "ok")
+        return answer_discover_names(discover.discover_nodes())
 
     ok, detail = check_discover_nodes(discover_names, args.min_nodes)
     report.add("gap-50 discover answers", ok, detail)
