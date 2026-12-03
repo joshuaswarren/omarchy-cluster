@@ -66,7 +66,9 @@ int32_t roce_shim_open(int32_t index)
     if (!list || index < 0 || index >= n) {
         if (list)
             ibv_free_device_list(list);
+        pthread_mutex_lock(&ctx_lock);
         ctxs[h].in_use = 0;
+        pthread_mutex_unlock(&ctx_lock);
         return -1;
     }
     struct ibv_device *dev = list[index];
