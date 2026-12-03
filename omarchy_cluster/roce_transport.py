@@ -126,7 +126,10 @@ class Shim:
         return fn
 
     def open(self, index=0):
-        rc = self._i("roce_shim_open", ctypes.c_int32)(index)
+        fn = getattr(self.lib, "roce_shim_open")
+        fn.restype = ctypes.c_int32
+        fn.argtypes = [ctypes.c_int32]
+        rc = fn(index)
         if rc < 0:
             raise RoceUnavailable("shim open failed: %d" % rc)
         self.h = rc
@@ -136,52 +139,57 @@ class Shim:
         """The port's GID table entry at index, or None past the table end -
         the caller scans for the RoCEv2 (IPv4-mapped) entry."""
         out = ctypes.create_string_buffer(33)
-        if self._i("roce_shim_gid", ctypes.c_int32,
-                   ctypes.c_char_p)(port, index, out) != 0:
+        if self._i("roce_shim_gid", ctypes.c_int32, ctypes.c_int32,
+                   ctypes.c_char_p)(self.h, port, index, out) != 0:
             return None
         return out.value.decode() or None
 
     def rkey(self):
         fn = getattr(self.lib, "roce_shim_rkey")
         fn.restype = ctypes.c_uint32
-        return fn()
+        fn.argtypes = [ctypes.c_int32]
+        return fn(self.h)
 
     def vaddr(self):
         fn = getattr(self.lib, "roce_shim_vaddr")
         fn.restype = ctypes.c_uint64
-        return fn()
+        fn.argtypes = [ctypes.c_int32]
+        return fn(self.h)
 
     def register(self, size):
         rc = self._i("roce_shim_register",
-                     ctypes.c_size_t)(size)
+                     ctypes.c_size_t)(self.h, size)
         if rc != 0:
             raise RoceUnavailable("shim register failed: %d" % rc)
 
     def qp_num(self):
         fn = getattr(self.lib, "roce_shim_qp_num")
         fn.restype = ctypes.c_uint32
-        return fn()
+        fn.argtypes = [ctypes.c_int32]
+        return fn(self.h)
 
     def psn(self):
         fn = getattr(self.lib, "roce_shim_psn")
         fn.restype = ctypes.c_uint32
-        return fn()
+        fn.argtypes = [ctypes.c_int32]
+        return fn(self.h)
 
     def buf_len(self):
         fn = getattr(self.lib, "roce_shim_buf_len")
         fn.restype = ctypes.c_size_t
-        return fn()
+        fn.argtypes = [ctypes.c_int32]
+        return fn(self.h)
 
     def read(self, off, n):
         out = ctypes.create_string_buffer(n)
         if self._i("roce_shim_read", ctypes.c_size_t,
-                   ctypes.c_size_t, ctypes.c_void_p)(off, n, out) != 0:
+                   ctypes.c_size_t, ctypes.c_void_p)(self.h, off, n, out) != 0:
             raise RoceUnavailable("shim read failed")
         return out.raw[:n]
 
     def write_local(self, off, data):
         if self._i("roce_shim_write_local", ctypes.c_size_t,
-                   ctypes.c_char_p, ctypes.c_size_t)(off, bytes(data),
+                   ctypes.c_char_p, ctypes.c_size_t)(self.h, off, bytes(data),
                                                      len(data)) != 0:
             raise RoceUnavailable("shim write_local failed")
 
@@ -194,7 +202,7 @@ class Shim:
         """RDMA WRITE of [src_off, src_off+n) to the peer's dst_off."""
         rc = self._i("roce_shim_post_write_to", ctypes.c_size_t,
                      ctypes.c_size_t,
-                     ctypes.c_size_t)(dst_off, src_off, n)
+                     ctypes.c_size_t)(self.h, dst_off, src_off, n)
         if rc != 0:
             raise RoceUnavailable("completion status %d" % rc)
 
@@ -204,7 +212,7 @@ class Shim:
                      ctypes.c_char_p, ctypes.c_uint32,
                      ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint32,
                      ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int32)(
-            peer_gid_hex.encode(), peer_qp, peer_psn, mtu_enum,
+            self.h, peer_gid_hex.encode(), peer_qp, peer_psn, mtu_enum,
             peer_rkey, peer_vaddr, self_psn, sgid_index)
         if rc != 0:
             raise RoceUnavailable("shim connect failed: %d" % rc)
@@ -284,6 +292,7 @@ class FakeShim:
         self.opened = False
         self.gid_query = None
         self.qp_state = "RESET"
+        self.closed = False
         self.wire = wire if wire is not None else bytearray(1 << 20)
         self.rkey_n = 7
         self.vaddr_n = 0x1000
@@ -356,7 +365,7 @@ class FakeShim:
         self.qp_state = "RTS"
 
     def close(self):
-        pass
+        self.closed = True
 
 
 class RoceLink:
@@ -502,14 +511,19 @@ def roce_kv_transport(route, src, dst, loader=None):
             out = {}
 
             def poll_in():
-                out["n"] = link.recv_file(
-                    os.path.join(dst_kv.path, name), timeout)
+                try:
+                    out["n"] = link.recv_file(
+                        os.path.join(dst_kv.path, name), timeout)
+                except BaseException as e:  # surfaced on the joiner thread
+                    out["err"] = e
 
             poller = threading.Thread(target=poll_in, daemon=True)
             poller.start()
             _post_agent_json(src_kv.ip, src_kv.port,
                              {"name": name, "go": True, **link.info}, timeout)
             poller.join(timeout + 5)
+            if "err" in out:
+                raise out["err"]
             if "n" not in out:
                 raise RoceUnavailable("receiver poll did not finish")
             n = out["n"]
@@ -522,16 +536,19 @@ def roce_kv_transport(route, src, dst, loader=None):
 
 
 def _post_agent_json(ip, port, payload, timeout=600.0):
-    """Control POST to the file's home agent: /v1/roce-send carries the
-    receiver's QP/PSN/GID/rkey/vaddr/buf_len and returns the sender's.
-    HTTP 503 (verbs absent) and connection errors both raise
-    RoceUnavailable so the joint engine's zero-crash fallback engages."""
+    """Control POST to the file's home agent: /v1/roce-arm (or -go) carries
+    the receiver's QP/PSN/GID/rkey/vaddr/buf_len and returns the sender's.
+    Pinned-TLS + token like every other agent route; HTTP 503 (verbs absent)
+    and connection errors both raise RoceUnavailable so the joint engine's
+    zero-crash fallback engages."""
+    from . import client
+    path = "/v1/roce-go" if payload.get("go") else "/v1/roce-arm"
     req = urllib.request.Request(
-        "http://%s:%d/v1/roce-send" % (ip, port),
+        client.agent_url(ip, port, path),
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"})
+        headers=client._headers({"Content-Type": "application/json"}))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with client.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         raise RoceUnavailable("agent roce-send answered %d" % e.code) from None

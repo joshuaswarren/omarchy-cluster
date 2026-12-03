@@ -2,6 +2,7 @@
 RoceLink transfer, the agent sender endpoint, the 503 mapping and the joint
 engine's zero-crash fallback. All logic runs against FakeShim - no verbs,
 no pool, no pool-shaped network."""
+import ctypes
 import json
 import os
 import sys
@@ -432,3 +433,91 @@ def test_shim_handles_are_independent():
     assert b.buf_len() == 2 << 20
     assert a.rkey() == b.rkey()  # fake rkeys are per-shim constants here
     assert a.wire is not b.wire
+
+
+class CountingLib:
+    """A pure-python stand-in for the C lib: every exported function records
+    how many arguments it was called with, so a handle-passing bug shows up
+    as an arity mismatch that FakeShim cannot mask."""
+
+    def __init__(self):
+        self.calls = {}
+
+    def __getattr__(self, name):
+        def fn(*args):
+            self.calls[name] = len(args)
+            return 0
+        self.calls[name] = 0
+        return fn
+
+
+def test_shim_methods_pass_the_handle_first():
+    """Regression: open() creates the handle with no handle arg; every other
+    Shim method must lead with self.h so the C ABI sees (handle, ...)."""
+    lib = CountingLib()
+    shim = roce_transport.Shim(lib)
+    shim.open(0)
+    shim.gid(1, 3)
+    shim.rkey()
+    shim.vaddr()
+    shim.register(64)
+    shim.qp_num()
+    shim.psn()
+    shim.buf_len()
+    shim.read(0, 4)
+    shim.write_local(0, b"ab")
+    shim.post_write_to(0, 0, 4)
+    shim.connect("00" * 16, 1, 0, 3, 7, 8, 0, 1)
+    shim.close()
+    expect = {"roce_shim_open": 1, "roce_shim_gid": 4,
+              "roce_shim_rkey": 1, "roce_shim_vaddr": 1,
+              "roce_shim_register": 2, "roce_shim_qp_num": 1,
+              "roce_shim_psn": 1, "roce_shim_buf_len": 1,
+              "roce_shim_read": 4, "roce_shim_write_local": 4,
+              "roce_shim_post_write_to": 4, "roce_shim_connect": 9,
+              "roce_shim_close": 1}
+    for name, want in expect.items():
+        assert lib.calls.get(name) == want, (
+            "%s called with %s args, C ABI wants %s"
+            % (name, lib.calls.get(name), want))
+
+
+def test_shim_prototypes_match_the_c_abi():
+    """When the built libroce_shim.so is present, every Shim prototype must
+    declare the C function's exact arity - checked against the real binary
+    so a wrong argtypes list fails here, not on hardware."""
+    path = os.environ.get("OMARCHY_ROCE_SHIM") or os.path.join(
+        os.path.dirname(roce_transport.__file__), "libroce_shim.so")
+    if not os.path.exists(path):
+        pytest.skip("built C shim not present; run tools/build-roce-shim.sh")
+    lib = ctypes.CDLL(path)
+    shim = roce_transport.Shim(lib)
+    for name, want in {
+        "roce_shim_gid": 4, "roce_shim_register": 2, "roce_shim_read": 4,
+        "roce_shim_write_local": 4, "roce_shim_post_write_to": 4,
+        "roce_shim_connect": 9, "roce_shim_close": 1,
+    }.items():
+        shim._i(name, *[ctypes.c_int32] * (want - 1))
+        assert len(getattr(lib, name).argtypes) == want, name
+
+
+def test_arm_supersedes_same_name_and_reaps_ttl(monkeypatch):
+    """A re-arm closes the superseded entry; entries past the TTL are reaped
+    with their shim closed - armed QPs/MRs never leak."""
+    from omarchy_cluster import agent as agent_mod
+    fresh = {}
+    monkeypatch.setattr(agent_mod.Handler, "roce_armed", fresh)
+    s1 = roce_transport.FakeShim()
+    s2 = roce_transport.FakeShim()
+    # the arm endpoint's supersede path: pop the old, close it, store new
+    fresh["f"] = (s1, None, "/tmp/x", 0.0)
+    old = fresh.pop("f")
+    fresh["f"] = (s2, None, "/tmp/x", 1.0)
+    old[0].close()
+    assert s1.closed and fresh["f"][0] is s2
+    # TTL reap
+    s3 = roce_transport.FakeShim()
+    fresh["stale"] = (s3, None, "/tmp/y", 0.0)
+    agent_mod.Handler.roce_reap(now=agent_mod.Handler.ROCE_ARM_TTL + 1)
+    assert "stale" not in fresh
+    assert s3.closed

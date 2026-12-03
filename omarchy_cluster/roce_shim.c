@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #define ROCE_SHIM_MAX_CTX 16
 
@@ -178,7 +179,7 @@ int32_t roce_shim_connect(int32_t h, const char *peer_gid_hex, uint32_t peer_qp,
     if (ibv_modify_qp(g->qp, &attr,
                       IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT |
                       IBV_QP_ACCESS_FLAGS))
-        return -1;
+        return -10; /* INIT */
 
     memset(&attr, 0, sizeof attr);
     attr.qp_state = IBV_QPS_RTR;
@@ -197,8 +198,10 @@ int32_t roce_shim_connect(int32_t h, const char *peer_gid_hex, uint32_t peer_qp,
     }
     if (ibv_modify_qp(g->qp, &attr,
                       IBV_QP_STATE | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
-                      IBV_QP_RQ_PSN | IBV_QP_AV))
-        return -1;
+                      IBV_QP_RQ_PSN | IBV_QP_AV)) {
+        fprintf(stderr, "RTR modify_qp errno=%d\n", errno);
+        return -11; /* RTR */
+    }
 
     memset(&attr, 0, sizeof attr);
     attr.qp_state = IBV_QPS_RTS;
@@ -209,7 +212,7 @@ int32_t roce_shim_connect(int32_t h, const char *peer_gid_hex, uint32_t peer_qp,
     if (ibv_modify_qp(g->qp, &attr,
                       IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
                       IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN))
-        return -1;
+        return -12; /* RTS */
 
     g->peer_rkey = peer_rkey;
     g->peer_vaddr = peer_vaddr;
