@@ -314,18 +314,26 @@ def stream_bytes_per_token(free_bytes, n, info, ctx_tokens=DEFAULT_CTX_TOKENS):
     return info["top_k"] * missing / info["experts"] * info["expert_bytes"]
 
 
-def choose_stream_split(layer_ms, free, caps, read_bps, info, ctx_tokens=DEFAULT_CTX_TOKENS):
+def choose_stream_split(layer_ms, free, caps, read_bps, info, ctx_tokens=DEFAULT_CTX_TOKENS, hit_rates=None):
     """Per-rank layer counts (rank order) for a model whose experts stream, minimising the decode step: the sum over
     ranks of layers x ms per layer plus the rank's expert reads at its read rate. Each layer goes to the rank whose
     step grows least. That is optimal when every layer adds the same KV; with mixed window and full-attention layers
     the worst-window KV charge is not convex and the greedy split can be a little off the best. None when the caps
-    cannot hold the layers."""
+    cannot hold the layers.
+
+    Real telemetry replaces the uniform-routing assumption when the nodes carry it: layer_ms[r] is the rank's measured
+    ms per streamed layer (bench receipts) and hit_rates[r] its measured expert hit rate (0..1) - a rank whose
+    resident experts catch that share of the picks streams only the misses, so its effective read shrinks by
+    (1 - hit rate). Missing or None entries keep the uniform 0 ms / full-miss defaults."""
     size, n_layers = len(layer_ms), info["layers"]
     if n_layers < size or min(caps) < 1 or sum(caps) < n_layers:
         return None
 
     def step_ms(r, n):
-        return n * layer_ms[r] + 1000 * stream_bytes_per_token(free[r], n, info, ctx_tokens) / read_bps[r]
+        hit = hit_rates[r] if hit_rates and r < len(hit_rates) and hit_rates[r] is not None else 0.0
+        hit = min(max(hit, 0.0), 1.0)
+        return (n * layer_ms[r]
+                + 1000 * stream_bytes_per_token(free[r], n, info, ctx_tokens) * (1.0 - hit) / read_bps[r])
 
     split = [1] * size
     for _ in range(n_layers - size):
@@ -395,6 +403,43 @@ def pinned_route(links, a, b):
     return None
 
 
+def pair_weight(links, a, b):
+    """Sort weight for putting b directly after a: the pinned route's measured Gb/s first, the
+    lower hop latency second. A pair with no pinned route weighs (0, 0) so it ranks below any
+    measured route but still chains - the boundary check rejects the plan either way."""
+    route = pinned_route(links, a, b)
+    if not route:
+        return (0.0, 0.0)
+    hop = route.get("latency_us")
+    hop_ms = (hop or 0.0) / 1000.0 if hop else (route.get("rtt_tcp_ms") or 0.0)
+    return (probe.measured_gbps(route), -hop_ms)
+
+
+def order_by_links(names, links, anchor=None, keep_last=None, anchor_at_end=False):
+    """Reorder `names` so consecutive stages ride their best measured links: greedily extend the
+    chain from `anchor` (held fixed at the start) through the neighbour with the highest measured
+    Gb/s, ties by the lower hop latency then the list order; `anchor_at_end` holds the anchor as
+    the final stage instead (the pipeline decode tail) and chains its predecessors; `keep_last`
+    (the embedding rank of a streamed plan) stays the last element. The decode tail never moves:
+    the serve command's rank order and the engine's slot both depend on it."""
+    rest = [n for n in names if n not in (anchor, keep_last)]
+    chain = [anchor] if anchor else []
+    while rest:
+        if not chain:
+            chain.append(rest.pop(0))
+            continue
+        if anchor_at_end:
+            best = max(rest, key=lambda n: pair_weight(links, n, chain[0]))
+            chain.insert(0, best)
+        else:
+            best = max(rest, key=lambda n: pair_weight(links, chain[-1], n))
+            chain.append(best)
+        rest.remove(best)
+    if keep_last:
+        chain.append(keep_last)
+    return chain
+
+
 def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(), max_stages=None, _disk=True):
     """nodes: {name: facts}; links: links dict. Returns the plan dict. A node's layers are capped by its free memory and
     by the free space of its model volume (issue 81)."""
@@ -447,6 +492,9 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
                 break
         if chosen is None:
             continue
+        # link-aware stage order: the decode tail stays last, the rest chain by
+        # their best measured links (RoCEv2 / highest Gb/s, lowest hop first)
+        chosen = order_by_links(chosen, links, anchor=chosen[-1], anchor_at_end=True)
         caps = {n: cap(n) for n in chosen}
         if min(caps.values()) < 1 or sum(caps.values()) < L:
             continue
@@ -525,7 +573,9 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(),
     def usable(n):
         return min(stream_layers(nodes[n]["memory_free_bytes"], info, ctx_tokens), disk_layers(nodes[n], info)) >= 1
     names = sorted((n for n, f in nodes.items() if f.get("unified_memory", True) and usable(n)),
-                   key=lambda n: (n in no_decode, -nodes[n]["memory_total_bytes"], n))
+                   key=lambda n: (n in no_decode,
+                                  -(nodes[n].get("model_volume_read_bps") or DEFAULT_READ_BPS),
+                                  -nodes[n]["memory_total_bytes"], n))
     if max_stages:
         if len(names) < max_stages:
             return {"mode": "none", "reason": "no feasible plan: fewer than %d nodes can hold a streamed layer" % max_stages}
@@ -541,6 +591,12 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(),
         if last is None:
             return {"mode": "none", "reason": "no feasible plan: no node holds the embedding and a layer"}
         names = [n for n in names if n != last] + [last]
+    # link-aware rank order: the decode tail (rank 0, fastest storage) stays put, the
+    # embedding rank stays last, and the middle ranks chain by their best measured
+    # links (RoCEv2 / highest Gb/s, lowest hop first). Everything below is indexed
+    # by position in `names`, so this runs before the caps and the split.
+    names = order_by_links(names, links, anchor=names[0],
+                           keep_last=names[-1] if info.get("prunes_tables") else None)
     free = [nodes[n]["memory_free_bytes"] - table_bytes(info, r, len(names)) / 0.9 for r, n in enumerate(names)]
     memory = [stream_layers(f, info, ctx_tokens) for f in free]
     disk = [disk_layers(nodes[n], info) for n in names]
@@ -549,8 +605,13 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(),
     if short and not max_stages and len(names) - len(short) >= 2:
         return plan_stream({n: f for n, f in nodes.items() if n not in short}, links, info, ctx_tokens, no_decode)
     read_bps = [nodes[n].get("model_volume_read_bps") or DEFAULT_READ_BPS for n in names]
+    # real telemetry replaces the uniform-routing assumption: measured ms per
+    # streamed layer and the live expert hit rate, when the nodes carry them
+    layer_ms = [nodes[n].get("stream_ms_per_layer") or 0.0 for n in names]
+    hit_rates = [nodes[n].get("expert_hit_rate") for n in names]
     # no ms/layer is measured yet: the split minimises the expert reads
-    split = choose_stream_split([0.0] * len(names), free, caps, read_bps, info, ctx_tokens)
+    split = choose_stream_split(layer_ms, free, caps, read_bps, info, ctx_tokens,
+                                hit_rates=hit_rates)
     if split is None:
         if len(names) <= info["layers"] and min(memory) >= 1 and sum(memory) >= info["layers"]:
             return {"mode": "none", "reason": "no feasible plan: memory holds the dense part of %d layers, but the model "
@@ -572,6 +633,10 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(),
                  "stream_ms_per_token": round(1000 * streamed / read_bps[r], 2),
                  "shard_bytes": int(count * per_layer),
                  "max_disk_layers": disk[r]}
+        if nodes[n].get("stream_ms_per_layer") is not None:
+            stage["stream_ms_per_layer"] = layer_ms[r]
+        if nodes[n].get("expert_hit_rate") is not None:
+            stage["expert_hit_rate"] = hit_rates[r]
         if info.get("weight_map"):
             stage["shards"] = layer_shards(info["weight_map"], first, first + count - 1, L)
         stages.append(stage)
