@@ -4,6 +4,8 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
+import subprocess
 import threading
 import time
 
@@ -40,6 +42,7 @@ def candidate_routes(a, b):
             seen.add((ipa, ipb))
             wireless = bool(ifa.get("wireless") or ifb.get("wireless"))
             ts = _is_tailscale(ipa) or _is_tailscale(ipb)
+            roce = bool(ifa.get("rdma") and ifb.get("rdma"))
             route = {
                 "a_node": a["name"], "b_node": b["name"],
                 "a_iface": ifa["name"], "a_ip": ipa,
@@ -47,9 +50,10 @@ def candidate_routes(a, b):
                 "media": "tailscale" if ts else ("wifi" if wireless else "wired"),
                 "eligible_for_decode": not (wireless or ts),
                 "thunderbolt": bool(ifa.get("thunderbolt") and ifb.get("thunderbolt")),
-                "rdma_capable": bool(ifa.get("rdma") and ifb.get("rdma")),
+                "rdma_capable": roce,
                 "rtt_tcp_ms": None, "rtt_udp_ms": None,
                 "gbps_a2b": None, "gbps_b2a": None,
+                "latency_us": None, "path_mtu": None,
             }
             route["link_class"] = link_class(route)
             routes.append(route)
@@ -65,14 +69,68 @@ def link_class(route):
     return "network"
 
 
+_IB_MTU_BYTES = {1: 256, 2: 512, 3: 1024, 4: 2048, 5: 4096}
+
+
+def parse_ibv_port(devinfo_out):
+    """ibv_devinfo text for one port -> {"active": bool, "path_mtu": bytes} or
+    None when the port is not active. The mtu enum maps like ibv_mtu."""
+    if not devinfo_out:
+        return None
+    active = "PORT_ACTIVE" in devinfo_out
+    if not active:
+        return None
+    mtu = None
+    m = re.search(r"active_mtu:\s*(\d+)", devinfo_out)
+    if m:
+        n = int(m.group(1))
+        # verbs builds differ: some print the byte count, some the ibv_mtu enum.
+        mtu = _IB_MTU_BYTES.get(n, n if n in (256, 512, 1024, 2048, 4096) else None)
+    return {"active": True, "path_mtu": mtu}
+
+
+def parse_mlx_lat_out(lat_out):
+    """mlx_lat output -> {"latency_us", "gbps", "ops_s"} from its latency and
+    goodput lines. The two numbers are matched independently: the tool's own
+    print order is "ops/s" first with no comma, prose writes it the other
+    way - neither order nor separator is assumed."""
+    out = {"latency_us": None, "gbps": None, "ops_s": None}
+    m = re.search(r"typical\s+([0-9.]+)", lat_out or "")
+    if m:
+        out["latency_us"] = float(m.group(1))
+    m = re.search(r"([0-9.]+)\s*Gbit/s", lat_out or "")
+    if m:
+        out["gbps"] = float(m.group(1))
+    m = re.search(r"ops/s\s+([0-9.]+)|([0-9.]+)\s*ops/s", lat_out or "")
+    if m:
+        out["ops_s"] = int(float(m.group(1) or m.group(2)))
+    return out
+
+
+def roce_route_facts(devinfo_out, lat_out):
+    """Live RoCE probe outputs -> route facts, or {} when the port is down
+    (an inactive port proves nothing about the path)."""
+    port = parse_ibv_port(devinfo_out)
+    if not port:
+        return {}
+    facts = {"roce": True}
+    facts.update(parse_mlx_lat_out(lat_out))
+    facts["path_mtu"] = port["path_mtu"]
+    return facts
+
+
 def link_label(route):
     """One plain-words label for the link: class plus a measured-speed word.
-    'Fastest' always requires a measurement, never an interface-name guess."""
+    'Fastest' always requires a measurement, never an interface-name guess.
+    A RoCE path whose measured latency is sub-50 us earns 'fastest': per-token
+    pipeline hops are latency-bound, and 6.96 us beats TCP's ~350 us RTT."""
     if route.get("errors"):
         return "slow or broken — check the cable"
     cls = route.get("link_class") or link_class(route)
     if cls == "wifi":
         return "Wi-Fi — slower"
+    if route.get("rdma_capable") and 0 < (route.get("latency_us") or 0) <= 50:
+        return "network — fastest"
     if measured_gbps(route) <= 0:
         return cls
     return "cable — fastest" if cls == "cable" else "network — fast"
@@ -98,10 +156,45 @@ def check_live(route, nodes):
     return True
 
 
-def measure_route(route, nodes, seconds=3.0, use_iperf=True):
-    """Liveness, then bandwidth both ways if the route is up. Control plane runs from this CLI host."""
+def _run_tool(cmd, timeout=30):
+    """Run a local command; empty stdout on any failure - verbs numbers are
+    optional facts, so an absent or failing binary is "" not an error."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.stdout if p.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _local_roce_probe(route):
+    """Default RoCE probe: local verbs tools. ibv_devinfo lists the ports;
+    mlx_lat times a small ping/put loop on this host. Live peer orchestration
+    (Spark passive, Studio active) lands with the agent endpoint; absent or
+    failing binaries return empty strings and the route keeps None."""
+    return (_run_tool(["ibv_devinfo"]),
+            _run_tool(["mlx_lat", "-n", "500", "-s", "64"]))
+
+
+def _measure_roce(route, roce_probe):
+    """Fill latency_us/path_mtu on an rdma_capable route from the probe's
+    outputs; anything the probe raises degrades to None (w7Z's graceful
+    fallback), so a tool-less host measures TCP exactly as before."""
+    try:
+        devinfo, lat = roce_probe(route)
+    except Exception:  # noqa: BLE001 - optional facts, never a failure
+        devinfo, lat = "", ""
+    facts = roce_route_facts(devinfo, lat)
+    route["latency_us"] = facts.get("latency_us")
+    route["path_mtu"] = facts.get("path_mtu")
+
+
+def measure_route(route, nodes, seconds=3.0, use_iperf=True, roce_probe=None):
+    """Liveness, then bandwidth both ways if the route is up, then RoCE
+    numbers for rdma_capable routes. Control plane runs from this CLI host."""
     if check_live(route, nodes):
         measure_bandwidth(route, nodes, seconds, use_iperf)
+    if route.get("rdma_capable"):
+        _measure_roce(route, roce_probe or _local_roce_probe)
     return route
 
 
