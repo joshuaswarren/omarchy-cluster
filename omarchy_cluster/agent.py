@@ -602,17 +602,23 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._json(400, {"error": "bad json"})
             try:
-                n = roce_transport.agent_send_kv(
-                    KV_DIR, req["name"],
-                    {k: req[k] for k in ("qp_num", "psn", "gid", "rkey",
-                                         "vaddr", "buf_len")})
-                return self._json(200, {"bytes": n, **{k: req[k] for k in
-                                                       ("qp_num", "psn", "gid", "rkey",
-                                                        "vaddr", "buf_len")}})
-            except roce_transport.RoceUnavailable as e:
-                return self._json(503, {"error": str(e)})
+                path = kv_file_path(req["name"])
+                recv_info = {k: req[k] for k in ("qp_num", "psn", "gid",
+                                                 "rkey", "vaddr", "buf_len",
+                                                 "path_mtu")}
             except (KeyError, ValueError) as e:
                 return self._json(400, {"error": str(e)})
+            shim = roce_transport.load_shim()
+            if shim is None:
+                return self._json(503, {"error": "no RoCE shim on this host"})
+            try:
+                link = roce_transport.RoceLink(shim, "sender",
+                                               path_mtu=recv_info.get("path_mtu"))
+                link.connect(recv_info)
+                n = link.send_file(path, recv_info)
+                return self._json(200, {"bytes": n, **link.info})
+            except roce_transport.RoceUnavailable as e:
+                return self._json(503, {"error": str(e)})
             except OSError as e:
                 return self._json(500, {"error": str(e)})
         if self.path.startswith("/v1/kv"):

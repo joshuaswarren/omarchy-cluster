@@ -5,3 +5,4 @@ ios/out/
 packaging/*.tar.gz
 packaging/pkg/
 packaging/src/
+libroce_shim.so

@@ -1,0 +1,257 @@
+/* roce_shim.c - a flat C ABI over libibverbs for the RoCEv2 activation hop.
+ *
+ * Compiled against <infiniband/verbs.h> (see tools/build-roce-shim.sh); the
+ * Python side of omarchy_cluster.roce_transport loads this shared object and
+ * calls only these flat functions, so no struct offsets are guessed anywhere.
+ * Every function returns 0 on success, a negative number on local failure, or
+ * a positive ibv_wc status on a completion error (e.g. IBV_WC_RETRY_EXC_ERR
+ * = 12 when the peer's path MTU cannot carry the frames).
+ */
+#include <infiniband/verbs.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct shim_ctx {
+    struct ibv_context *ctx;
+    struct ibv_pd *pd;
+    struct ibv_cq *cq;
+    struct ibv_qp *qp;
+    struct ibv_mr *mr;
+    void *buf;
+    size_t len;
+    uint64_t peer_vaddr;
+    uint32_t peer_rkey;
+    uint32_t self_psn;
+};
+
+static struct shim_ctx g;
+
+int32_t roce_shim_open(int32_t index)
+{
+    int n = 0;
+    struct ibv_device **list = ibv_get_device_list(&n);
+    if (!list || index < 0 || index >= n) {
+        if (list)
+            ibv_free_device_list(list);
+        return -1;
+    }
+    struct ibv_device *dev = list[index];
+    ibv_free_device_list(list);
+    struct ibv_context *ctx = ibv_open_device(dev);
+    if (!ctx)
+        return -1;
+    struct ibv_pd *pd = ibv_alloc_pd(ctx);
+    if (!pd) {
+        ibv_close_device(ctx);
+        return -2;
+    }
+    g.ctx = ctx;
+    g.pd = pd;
+    return 0;
+}
+
+int32_t roce_shim_gid(int32_t port, int32_t index, char out[33])
+{
+    union ibv_gid gid;
+    if (ibv_query_gid(g.ctx, (uint8_t)port, (uint8_t)index, &gid))
+        return -1;
+    for (int i = 0; i < 16; i++)
+        sprintf(out + 2 * i, "%02x", gid.raw[i]);
+    out[32] = 0;
+    return 0;
+}
+
+int32_t roce_shim_register(size_t len)
+{
+    if (posix_memalign(&g.buf, 4096, len))
+        return -1;
+    memset(g.buf, 0, len);
+    g.len = len;
+    g.mr = ibv_reg_mr(g.pd, g.buf, len,
+                      IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+    if (!g.mr)
+        return -1;
+    g.cq = ibv_create_cq(g.ctx, 16, NULL, NULL, 0);
+    if (!g.cq)
+        return -1;
+    struct ibv_qp_init_attr ia;
+    memset(&ia, 0, sizeof ia);
+    ia.send_cq = g.cq;
+    ia.recv_cq = g.cq;
+    ia.cap.max_send_wr = 16;
+    ia.cap.max_recv_wr = 1;
+    ia.cap.max_send_sge = 1;
+    ia.cap.max_recv_sge = 1;
+    ia.qp_type = IBV_QPT_RC;
+    g.qp = ibv_create_qp(g.pd, &ia);
+    if (!g.qp)
+        return -1;
+    return 0;
+}
+
+uint32_t roce_shim_qp_num(void)
+{
+    return g.qp ? g.qp->qp_num : 0;
+}
+
+uint32_t roce_shim_psn(void)
+{
+    return 0;
+}
+
+size_t roce_shim_buf_len(void)
+{
+    return g.len;
+}
+
+void *roce_shim_buf(void)
+{
+    return g.buf;
+}
+
+int32_t roce_shim_connect(const char *peer_gid_hex, uint32_t peer_qp,
+                          uint32_t peer_psn, int32_t mtu_enum,
+                          uint32_t peer_rkey, uint64_t peer_vaddr,
+                          uint32_t self_psn)
+{
+    struct ibv_qp_attr attr;
+    memset(&attr, 0, sizeof attr);
+    attr.qp_state = IBV_QPS_INIT;
+    attr.pkey_index = 0;
+    attr.port_num = 1;
+    attr.qp_access_flags = IBV_ACCESS_REMOTE_WRITE;
+    if (ibv_modify_qp(g.qp, &attr,
+                      IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT |
+                      IBV_QP_ACCESS_FLAGS))
+        return -1;
+
+    memset(&attr, 0, sizeof attr);
+    attr.qp_state = IBV_QPS_RTR;
+    attr.path_mtu = (enum ibv_mtu)mtu_enum;
+    attr.dest_qp_num = peer_qp;
+    attr.rq_psn = peer_psn;
+    attr.ah_attr.is_global = 1;
+    attr.ah_attr.port_num = 1;
+    attr.ah_attr.grh.hop_limit = 1;
+    for (int i = 0; i < 16; i++) {
+        unsigned b;
+        if (sscanf(peer_gid_hex + 2 * i, "%2x", &b) != 1)
+            return -2;
+        attr.ah_attr.grh.dgid.raw[i] = (uint8_t)b;
+    }
+    if (ibv_modify_qp(g.qp, &attr,
+                      IBV_QP_STATE | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+                      IBV_QP_RQ_PSN | IBV_QP_AV))
+        return -1;
+
+    memset(&attr, 0, sizeof attr);
+    attr.qp_state = IBV_QPS_RTS;
+    attr.sq_psn = self_psn;
+    attr.timeout = 14;
+    attr.retry_cnt = 3;
+    attr.rnr_retry = 3;
+    if (ibv_modify_qp(g.qp, &attr,
+                      IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
+                      IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN))
+        return -1;
+
+    g.peer_rkey = peer_rkey;
+    g.peer_vaddr = peer_vaddr;
+    g.self_psn = self_psn;
+    return 0;
+}
+
+/* WRITE g.buf[off .. off+n) to the peer's registered buffer, then poll one
+ * completion and check its status. The caller keeps writes in order on one
+ * QP, so a trailing commit write always lands after its payload. */
+int32_t roce_shim_post_write(size_t off, size_t n)
+{
+    struct ibv_sge sge;
+    memset(&sge, 0, sizeof sge);
+    sge.addr = (uintptr_t)g.buf + off;
+    sge.length = n;
+    sge.lkey = g.mr->lkey;
+    struct ibv_send_wr wr, *bad = NULL;
+    memset(&wr, 0, sizeof wr);
+    wr.wr_id = 1;
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+    wr.opcode = IBV_WR_RDMA_WRITE;
+    wr.send_flags = IBV_SEND_SIGNALED;
+    wr.wr.rdma.remote_addr = g.peer_vaddr + off;
+    wr.wr.rdma.rkey = g.peer_rkey;
+    if (ibv_post_send(g.qp, &wr, &bad))
+        return -1;
+    struct ibv_wc wc;
+    for (;;) {
+        int c = ibv_poll_cq(g.cq, 1, &wc);
+        if (c < 0)
+            return -2;
+        if (c == 1)
+            return wc.status == IBV_WC_SUCCESS ? 0 : (int32_t)wc.status;
+    }
+}
+
+/* WRITE src[off..off+n) of our registered buffer to the peer's registered
+ * buffer at dst_off (same size buffers, symmetric offsets), completed and
+ * status-checked. Used for data (dst_off = off) and for the ack word
+ * (dst_off = the peer's ack slot, src_off = our ack slot). */
+int32_t roce_shim_post_write_to(size_t dst_off, size_t src_off, size_t n)
+{
+    struct ibv_sge sge;
+    memset(&sge, 0, sizeof sge);
+    sge.addr = (uintptr_t)g.buf + src_off;
+    sge.length = n;
+    sge.lkey = g.mr->lkey;
+    struct ibv_send_wr wr, *bad = NULL;
+    memset(&wr, 0, sizeof wr);
+    wr.wr_id = 2;
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+    wr.opcode = IBV_WR_RDMA_WRITE;
+    wr.send_flags = IBV_SEND_SIGNALED;
+    wr.wr.rdma.remote_addr = g.peer_vaddr + dst_off;
+    wr.wr.rdma.rkey = g.peer_rkey;
+    if (ibv_post_send(g.qp, &wr, &bad))
+        return -1;
+    struct ibv_wc wc;
+    for (;;) {
+        int c = ibv_poll_cq(g.cq, 1, &wc);
+        if (c < 0)
+            return -2;
+        if (c == 1)
+            return wc.status == IBV_WC_SUCCESS ? 0 : (int32_t)wc.status;
+    }
+}
+
+int32_t roce_shim_read(size_t off, size_t n, void *out)
+{
+    memcpy(out, (char *)g.buf + off, n);
+    return 0;
+}
+
+int32_t roce_shim_write_local(size_t off, const void *data, size_t n)
+{
+    memcpy((char *)g.buf + off, data, n);
+    return 0;
+}
+
+int32_t roce_shim_close(void)
+{
+    int rc = 0;
+    if (g.mr && ibv_dereg_mr(g.mr))
+        rc = -1;
+    if (g.qp && ibv_destroy_qp(g.qp))
+        rc = -1;
+    if (g.cq && ibv_destroy_cq(g.cq))
+        rc = -1;
+    if (g.pd && ibv_dealloc_pd(g.pd))
+        rc = -1;
+    if (g.ctx && ibv_close_device(g.ctx))
+        rc = -1;
+    free(g.buf);
+    memset(&g, 0, sizeof g);
+    return rc;
+}
