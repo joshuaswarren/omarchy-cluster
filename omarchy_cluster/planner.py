@@ -476,7 +476,10 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
 
 
 def _boundaries(links, names, info):
-    """One boundary per neighbouring pair of `names` over its pinned route, or None when a pair has none."""
+    """One boundary per neighbouring pair of `names` over its pinned route, or None when a pair has none.
+    The per-token hop cost is transfer time at the measured gbps plus the hop's measured latency: a RoCE
+    route carries latency_us (microseconds, e.g. 6.96 on the live Studio<->Spark ConnectX path), a TCP
+    route falls back to its rtt_tcp_ms. Bulk stays gbps-driven - streaming reads never consume hop latency."""
     out = []
     for a, b in zip(names, names[1:]):
         route = pinned_route(links, a, b)
@@ -485,11 +488,14 @@ def _boundaries(links, names, info):
         gbps = probe.measured_gbps(route)
         act_bytes = 2 * info["hidden"] * 2  # 1 token, bf16 hidden states
         rtt = route.get("rtt_tcp_ms") or 0.0
+        lat_us = route.get("latency_us")
+        hop_ms = lat_us / 1000.0 if lat_us else rtt
         out.append({
             "from": a, "to": b,
             "route": "%s:%s -> %s:%s" % (route["a_iface"], route["a_ip"], route["b_iface"], route["b_ip"]),
             "gbps": gbps, "rtt_ms": round(rtt, 3),
-            "per_token_ms": round(act_bytes * 8 / 1e9 / gbps * 1000 + rtt, 4),
+            "latency_us": lat_us, "path_mtu": route.get("path_mtu"),
+            "per_token_ms": round(act_bytes * 8 / 1e9 / gbps * 1000 + hop_ms, 4),
         })
     return out
 
@@ -601,7 +607,9 @@ def plan_table(plan):
         lines.append("  serve --rank-env MLX_OMARCHY_PIPELINE_PRUNE=1 --nodes %s --split %s" % (",".join(s["node"] for s in plan["stages"]),
                                                        ",".join(str(n) for n in plan["split"])))
     for b in plan["boundaries"]:
-        lines.append("  boundary %s -> %s via %s  %.1f Gb/s rtt %.2f ms  ~%.3f ms/token"
-                     % (b["from"], b["to"], b["route"], b["gbps"], b["rtt_ms"],
+        hop = ("hop %.2f us" % b["latency_us"]) if b.get("latency_us") \
+            else "rtt %.2f ms" % b["rtt_ms"]
+        lines.append("  boundary %s -> %s via %s  %.1f Gb/s %s  ~%.3f ms/token"
+                     % (b["from"], b["to"], b["route"], b["gbps"], hop,
                         b["per_token_ms"]))
     return "\n".join(lines)
