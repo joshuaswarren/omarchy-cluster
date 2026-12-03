@@ -246,7 +246,9 @@ int32_t roce_shim_connect(int32_t h, const char *peer_gid_hex, uint32_t peer_qp,
                           uint32_t self_psn, int32_t sgid_index)
 {
     struct shim_ctx *g = ctx_take(h);
-    if (!g || !g->qp) {
+    if (!g)
+        return -4; /* ctx_take already released the lock */
+    if (!g->qp) {
         ctx_put();
         return -4;
     }
@@ -326,7 +328,9 @@ int32_t roce_shim_post_write_to(int32_t h, size_t dst_off, size_t src_off,
                                 size_t n)
 {
     struct shim_ctx *g = ctx_take(h);
-    if (!g || !g->qp || !g->mr) {
+    if (!g)
+        return -4; /* ctx_take already released the lock */
+    if (!g->qp || !g->mr) {
         ctx_put();
         return -4;
     }
@@ -365,7 +369,9 @@ int32_t roce_shim_post_write_to(int32_t h, size_t dst_off, size_t src_off,
 int32_t roce_shim_read(int32_t h, size_t off, size_t n, void *out)
 {
     struct shim_ctx *g = ctx_take(h);
-    if (!g || !g->buf) {
+    if (!g)
+        return -4; /* ctx_take already released the lock */
+    if (!g->buf) {
         ctx_put();
         return -4;
     }
@@ -378,7 +384,9 @@ int32_t roce_shim_write_local(int32_t h, size_t off, const void *data,
                               size_t n)
 {
     struct shim_ctx *g = ctx_take(h);
-    if (!g || !g->buf) {
+    if (!g)
+        return -4; /* ctx_take already released the lock */
+    if (!g->buf) {
         ctx_put();
         return -4;
     }
