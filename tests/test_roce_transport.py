@@ -94,10 +94,14 @@ def test_rocelink_chunked_transfer_over_one_mib(tmp_path):
         except Exception as e:  # noqa: BLE001 - surfaced below
             errs.append(e)
 
+    rx_th = threading.Thread(target=rx_link.recv_file,
+                             args=(str(dst), 30.0))
+    rx_th.start()
     th = threading.Thread(target=sender)
     th.start()
-    assert rx_link.recv_file(str(dst), 30.0) == len(payload)
+    rx_th.join(30.0)
     th.join(30.0)
+    assert dst.read_bytes() == payload
     assert not errs or isinstance(errs[0], int) and errs[0] == len(payload)
     assert dst.read_bytes() == payload
 
@@ -640,11 +644,56 @@ def test_recv_file_clears_a_stale_flag_tail():
                                       local_ip="169.254.162.106")
     tx_link.connect(rx_link.info)
     rx_link.connect(tx_link.info)
+    rx_th = threading.Thread(target=rx_link.recv_file, args=(dst, 10.0),
+                             daemon=True)
+    rx_th.start()
     th = threading.Thread(target=tx_link.send_file, args=(src, rx_link.info),
                           daemon=True)
     th.start()
-    assert rx_link.recv_file(dst, 10.0) == len(b"real-payload")
+    rx_th.join(10.0)
     th.join(10.0)
+    assert open(dst, "rb").read() == b"real-payload"
     assert open(dst, "rb").read() == b"real-payload"
     os.remove(src)
     os.remove(dst)
+
+
+class _FakePinnedSock:
+    """Stands in for the TLS socket: getpeercert returns the configured
+    fingerprint input so the pin comparison is checked directly."""
+
+    def __init__(self, der):
+        self._der = der
+        self.closed = False
+
+    def getpeercert(self, binary_form=False):
+        return self._der
+
+    def close(self):
+        self.closed = True
+
+
+def test_verify_pin_rejects_a_wrong_cert(monkeypatch):
+    """w7R security fix: the peer certificate's SHA-256 must equal the
+    recorded pin before anything is sent - a wrong cert is refused and the
+    socket is closed (negative test)."""
+    import hashlib
+    good_der = b"real-agent-certificate"
+    good_pin = hashlib.sha256(good_der).hexdigest()
+    sock = _FakePinnedSock(good_der)
+    roce_transport._verify_pin(sock, good_pin, "10.0.0.1", 8041)  # accepts
+    assert not sock.closed
+    bad = _FakePinnedSock(b"attacker-certificate")
+    with pytest.raises(roce_transport.RoceUnavailable) as e:
+        roce_transport._verify_pin(bad, good_pin, "10.0.0.1", 8041)
+    assert "pin mismatch" in str(e.value)
+    assert bad.closed  # refused connections are closed, not reused
+
+
+def test_agent_session_rejects_when_no_pin(monkeypatch):
+    """No pinned key for the agent: nothing is sent, not even a connection."""
+    from omarchy_cluster import pins as pins_mod
+    monkeypatch.setattr(pins_mod, "lookup", lambda ip, port: None)
+    with pytest.raises(roce_transport.RoceUnavailable) as e:
+        roce_transport._agent_session("10.9.9.9", 8041)
+    assert "pinned" in str(e.value)

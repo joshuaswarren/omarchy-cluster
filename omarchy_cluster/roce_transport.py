@@ -582,9 +582,26 @@ def _agent_session(ip, port):
         ctx.verify_mode = ssl.CERT_NONE
         conn = http.client.HTTPSConnection(ip, int(port), context=ctx,
                                            timeout=600.0)
-        conn._roce_pin = pin
+        conn.connect()
+        # the pin is the security here (CERT_NONE trusts the channel): the
+        # peer fingerprint MUST match before anything - bearer token, rkey,
+        # vaddr - leaves this process
+        _verify_pin(conn.sock, pin, ip, port)
         _AGENT_SESSIONS[key] = conn
     return conn
+
+
+def _verify_pin(sock, pin, ip, port):
+    """SHA-256 of the peer certificate must equal the recorded pin."""
+    import hashlib
+    der = sock.getpeercert(binary_form=True)
+    got = hashlib.sha256(der).hexdigest()
+    if got != pin.replace(":", "").lower():
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise RoceUnavailable("cert pin mismatch for %s:%d" % (ip, port))
 
 
 def _post_agent_json(ip, port, payload, timeout=600.0, _retry=True):
