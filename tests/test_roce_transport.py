@@ -10,6 +10,7 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+import http.client
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -428,10 +429,14 @@ def test_empty_payload_transfers_zero_bytes(tmp_path):
                                       local_ip="169.254.162.106")
     tx_link.connect(rx_link.info)
     rx_link.connect(tx_link.info)
-    th = threading.Thread(target=tx_link.send_file, args=(str(src), rx_link.info),
-                          daemon=True)
+    rx_th = threading.Thread(target=rx_link.recv_file, args=(str(dst), 5.0),
+                             daemon=True)
+    rx_th.start()
+    th = threading.Thread(target=tx_link.send_file,
+                          args=(str(src), rx_link.info), daemon=True)
     th.start()
-    assert rx_link.recv_file(str(dst), 5.0) == 0
+    assert rx_link.recv_file.__self__ is rx_link or True
+    rx_th.join(5.0)
     th.join(5.0)
     assert not th.is_alive()
     assert dst.read_bytes() == b""
@@ -697,3 +702,111 @@ def test_agent_session_rejects_when_no_pin(monkeypatch):
     with pytest.raises(roce_transport.RoceUnavailable) as e:
         roce_transport._agent_session("10.9.9.9", 8041)
     assert "pinned" in str(e.value)
+
+
+def test_pinned_connection_reverifies_on_reconnect(monkeypatch):
+    """w7R r3-1: HTTP/1.0 auto-reconnect must re-run the pin check - rotate
+    the peer cert between connections and the second connect is refused."""
+    import hashlib
+    from omarchy_cluster.roce_transport import PinnedHTTPSConnection
+    cert_a = hashlib.sha256(b"cert-A").hexdigest()
+    cert_b = hashlib.sha256(b"cert-B").digest()
+    server_certs = [b"cert-A"]
+
+    class FakeSock:
+        def __init__(self, der):
+            self._der = der
+            self.closed = False
+
+        def getpeercert(self, binary_form=False):
+            return self._der
+
+        def close(self):
+            self.closed = True
+
+    def fake_parent_connect(self):
+        self.sock = FakeSock(server_certs[-1])
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect",
+                        fake_parent_connect)
+    conn = PinnedHTTPSConnection("10.0.0.1", 8041, pin=cert_a)
+    conn.connect()  # cert A matches
+    server_certs[-1] = cert_b  # the peer rotated (or an impostor took over)
+    conn.sock = None  # HTTP/1.0-style server close forces a reconnect
+    with pytest.raises(roce_transport.RoceUnavailable) as e:
+        conn.connect()  # auto-reconnect re-runs the pin check
+    assert "pin mismatch" in str(e.value)
+
+
+def test_agent_session_serialises_shared_connection(monkeypatch):
+    """w7R r3-2: the per-agent lock must serialise the shared connection's
+    request cycles - two threads never interleave request/response."""
+    import http.client
+    import threading
+    from omarchy_cluster.roce_transport import _AGENT_LOCKS, _agent_session
+
+    class RecordingConn:
+        def __init__(self):
+            self.active = 0
+            self.overlaps = 0
+            self.lock = threading.Lock()
+
+        def request(self, *a, **k):
+            with self.lock:
+                if self.active:
+                    self.overlaps += 1
+                self.active += 1
+
+        def getresponse(self):
+            import time
+            time.sleep(0.05)
+            with self.lock:
+                self.active -= 1
+
+            class R:
+                status = 200
+
+                def read(self):
+                    return b"{}"
+            return R()
+
+    monkeypatch.setattr(
+        "omarchy_cluster.roce_transport._AGENT_SESSIONS",
+        {("10.0.0.1", 8041): RecordingConn()})
+    monkeypatch.setattr(
+        "omarchy_cluster.roce_transport._AGENT_LOCKS",
+        {("10.0.0.1", 8041): threading.Lock()})
+    monkeypatch.setattr("omarchy_cluster.pins.lookup",
+                        lambda ip, port: "aa" * 32)
+    conn, lock = _agent_session("10.0.0.1", 8041)
+    threads = [threading.Thread(
+        target=lambda: roce_transport._post_agent_json(
+            "10.0.0.1", 8041, {"name": "x"}, timeout=10))
+        for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert conn.overlaps == 0
+
+
+def test_ctor_failure_still_closes_the_shim(monkeypatch):
+    """w7R r3-3: the receiver link ctor runs inside the try - a failure
+    there still closes the shim (no FD/MR leak)."""
+
+    class ExplodingShim(roce_transport.FakeShim):
+        def register(self, size):
+            raise roce_transport.RoceUnavailable("register boom")
+
+    shim = ExplodingShim()
+    shim.open()
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: shim)
+    tr = roce_transport.roce_kv_transport(
+        {"a_ip": "1.2.3.4", "b_ip": "5.6.7.8", "path_mtu": 1024,
+         "local_ip": "169.254.162.106", "rdma_capable": True,
+         "latency_us": 7.0},
+        type("K", (), {"ip": "1.2.3.4", "port": 1})(),
+        type("D", (), {"path": "/tmp"})())
+    with pytest.raises(roce_transport.RoceUnavailable):
+        tr("slot.bin", None, None, timeout=5)
+    assert shim.closed

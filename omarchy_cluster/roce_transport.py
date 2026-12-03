@@ -43,12 +43,13 @@ Pieces:
 from __future__ import annotations
 
 import ctypes
+import http.client
 import json
-import ssl
 import os
-import struct
-import time
 import ssl
+import struct
+import threading
+import time
 import urllib.error
 import urllib.request
 import zlib
@@ -517,13 +518,15 @@ def roce_kv_transport(route, src, dst, loader=None):
             raise RoceUnavailable("no RoCE shim on this host")
         t0 = time.monotonic()
         import threading
-        link = RoceLink(shim, "receiver", path_mtu=route.get("path_mtu"),
-                        local_ip=route.get("local_ip"))
-        out = {}
-        poller = threading.Thread(target=lambda: poll_in(link, name, dst_kv,
-                                                          timeout, out),
-                                  daemon=True)
+        link = None
+        poller = None
         try:
+            link = RoceLink(shim, "receiver", path_mtu=route.get("path_mtu"),
+                            local_ip=route.get("local_ip"))
+            out = {}
+            poller = threading.Thread(
+                target=lambda: poll_in(link, name, dst_kv, timeout, out),
+                daemon=True)
             # 2-step arm+go: the sender's QP only enters RTS inside the go
             # handler - after this side has connected its own QP to RTR - so
             # no WRITE can ever arrive at an unconfigured QP.
@@ -541,7 +544,7 @@ def roce_kv_transport(route, src, dst, loader=None):
         finally:
             # join the poller BEFORE the shim close on every path: a closed
             # shim under a live poller is a use-after-free, not an error
-            if poller.is_alive():
+            if poller is not None and poller.is_alive():
                 poller.join(timeout + 5)
             shim.close()
         if "err" in out:
@@ -562,33 +565,51 @@ def roce_kv_transport(route, src, dst, loader=None):
 
 
 _AGENT_SESSIONS = {}
+_AGENT_LOCKS = {}
+_AGENT_LOCKS_GUARD = threading.Lock()
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that re-verifies the peer certificate pin on EVERY
+    connect - including the silent auto-reconnect after a server close,
+    which would otherwise skip the check and send the token to an
+    unverified peer."""
+
+    def __init__(self, *args, pin=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._roce_pin = pin
+
+    def connect(self):
+        super().connect()
+        _verify_pin(self.sock, self._roce_pin, self.host, self.port)
 
 
 def _agent_session(ip, port):
     """One pinned-TLS HTTPS connection per agent, kept alive across hops:
     the per-transfer TLS handshake dominated the hop latency (measured
-    36.7-40.5 ms per 4-64 KiB transfer, ~7 us of which is the WRITE)."""
+    36.7-40.5 ms per 4-64 KiB transfer, ~7 us of which is the WRITE).
+    Returns (connection, lock) - the lock serialises the shared
+    connection's request cycles across threads."""
     import http.client
-    from . import client, pins, tls
+    from . import pins
     key = (ip, int(port))
-    conn = _AGENT_SESSIONS.get(key)
-    if conn is None:
-        pin = pins.lookup(ip, int(port))
-        if not pin:
-            raise RoceUnavailable("no key is pinned for %s:%d" % (ip, port))
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        conn = http.client.HTTPSConnection(ip, int(port), context=ctx,
-                                           timeout=600.0)
-        conn.connect()
-        # the pin is the security here (CERT_NONE trusts the channel): the
-        # peer fingerprint MUST match before anything - bearer token, rkey,
-        # vaddr - leaves this process
-        _verify_pin(conn.sock, pin, ip, port)
-        _AGENT_SESSIONS[key] = conn
-    return conn
+    with _AGENT_LOCKS_GUARD:
+        conn = _AGENT_SESSIONS.get(key)
+        if conn is None:
+            pin = pins.lookup(ip, int(port))
+            if not pin:
+                raise RoceUnavailable("no key is pinned for %s:%d"
+                                      % (ip, port))
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            conn = PinnedHTTPSConnection(ip, int(port), context=ctx,
+                                         timeout=600.0, pin=pin)
+            conn.connect()  # verifies the pin on the first handshake too
+            _AGENT_SESSIONS[key] = conn
+            _AGENT_LOCKS[key] = threading.Lock()
+        return conn, _AGENT_LOCKS[key]
 
 
 def _verify_pin(sock, pin, ip, port):
@@ -614,12 +635,13 @@ def _post_agent_json(ip, port, payload, timeout=600.0, _retry=True):
     from . import client, tls
     path = "/v1/roce-go" if payload.get("go") else "/v1/roce-arm"
     try:
-        conn = _agent_session(ip, port)
+        conn, lock = _agent_session(ip, port)
         headers = client._headers({"Content-Type": "application/json"})
-        conn.request("POST", path, body=json.dumps(payload),
-                     headers=headers)
-        resp = conn.getresponse()
-        body = resp.read()
+        with lock:  # the shared connection is not thread-safe
+            conn.request("POST", path, body=json.dumps(payload),
+                         headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
         if resp.status != 200:
             raise RoceUnavailable("agent roce-send answered %d" % resp.status)
         return json.loads(body)
