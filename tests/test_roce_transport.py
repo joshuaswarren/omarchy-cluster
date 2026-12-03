@@ -932,3 +932,41 @@ def test_persistent_hop_reuses_armed_link(monkeypatch, tmp_path, kv_agent):
         assert (dst / name).read_bytes() == name.encode()
     assert (dst / "a.bin").read_bytes() == b"a.bin"
     assert (dst / "b.bin").read_bytes() == b"b.bin"
+
+
+def test_failed_hop_evicts_cached_state(monkeypatch, tmp_path, kv_agent):
+    """w7R r1: a recv-side failure (the poll never finishing) must evict the
+    cached shim+link - a kept dead link made every later hop pay the full
+    timeout. After the failed hop the next call re-arms from scratch."""
+    roce_transport._HOP_STATE.clear()
+    _url, kv_dir = kv_agent
+    tx, rx = _pair_links()
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: rx)
+    armed = {}
+
+    def fake_post(ip, port, payload, timeout=600.0):
+        if payload.get("go"):
+            return {}  # the go "succeeds" but the poll never completes
+        shim = tx.open() or tx
+        sender = roce_transport.RoceLink(shim, "sender",
+                                         buf_len=int(payload["buf_len"]),
+                                         path_mtu=payload.get("path_mtu"),
+                                         gid_index=1)
+        armed[payload["name"]] = (shim, sender,
+                                  os.path.join(kv_dir, "slot.bin"))
+        return dict(sender.info)
+
+    monkeypatch.setattr(roce_transport, "_post_agent_json", fake_post)
+    route = {"a_ip": "169.254.162.115", "b_ip": "169.254.162.106",
+             "path_mtu": 1024, "local_ip": "169.254.162.106",
+             "rdma_capable": True, "latency_us": 7.0}
+    from omarchy_cluster.joint_engine import AgentKv as _AK, LocalKv as _LK
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    src_kv = _AK("10.0.0.1", 8030)
+    dst_kv = _LK(str(dst))
+    tr = roce_transport.roce_kv_transport(route, src_kv, dst_kv)
+    with pytest.raises(roce_transport.RoceUnavailable):
+        tr("slot.bin", src_kv, dst_kv, timeout=2.0)
+    assert roce_transport._HOP_STATE.get(
+        (route["a_ip"], route["b_ip"])) in (None, {})

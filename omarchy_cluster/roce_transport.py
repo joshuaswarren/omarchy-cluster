@@ -558,20 +558,28 @@ def roce_kv_transport(route, src, dst, loader=None):
             except BaseException:
                 abort.set()  # the poller must not outlive the failed hop
                 raise
-            poller.join(timeout + 5)
+            # inside the try: a failed hop must evict the cached state
+            # (w7R r1: an escape after the except left the dead link in
+            # _HOP_STATE and every later hop paid the full timeout)
+            if "err" in out:
+                raise out["err"]
+            if "n" not in out:
+                raise RoceUnavailable("receiver poll did not finish")
+            result = {"bytes": out["n"],
+                      "seconds": max(time.monotonic() - t0, 1e-6),
+                      "path": "rocev2"}
         except RoceUnavailable:
+            shim.close()
+            _HOP_STATE.pop((route.get("a_ip"), route.get("b_ip")), None)
+            raise
+        except BaseException:
             shim.close()
             _HOP_STATE.pop((route.get("a_ip"), route.get("b_ip")), None)
             raise
         finally:
             if poller is not None and poller.is_alive():
                 poller.join(timeout + 5)
-        if "err" in out:
-            raise out["err"]
-        if "n" not in out:
-            raise RoceUnavailable("receiver poll did not finish")
-        return {"bytes": out["n"], "seconds": max(time.monotonic() - t0, 1e-6),
-                "path": "rocev2"}
+        return result
 
     def poll_in(link, name, dst_kv, timeout, out, abort):
         try:
