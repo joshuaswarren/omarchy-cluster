@@ -432,15 +432,16 @@ class RoceLink:
                 self.shim.post_write_to(self.flag_off, self.flag_off, 4)
                 sent += len(chunk)
                 seq += 1
-                if seq < total:
-                    # flow control: the ack word lives in OUR tail and only
-                    # the receiver writes it - wait until it consumed this
-                    # chunk before overwriting the data area.
-                    while struct.unpack("<I", self.shim.read(
-                            self.ack_off, 4))[0] != seq:
-                        if time.monotonic() > deadline:
-                            raise RoceUnavailable("receiver ack timeout")
-                        time.sleep(0.001)
+                # flow control: the ack word lives in OUR tail and only
+                # the receiver writes it - wait until it consumed this
+                # chunk (the last one too: go's caller closes the shim the
+                # moment send_file returns, which would kill an in-flight
+                # ack otherwise).
+                while struct.unpack("<I", self.shim.read(
+                        self.ack_off, 4))[0] != seq:
+                    if time.monotonic() > deadline:
+                        raise RoceUnavailable("receiver ack timeout")
+                    time.sleep(0.001)
         return sent
 
     def recv_file(self, dst_path, deadline_s=600.0):

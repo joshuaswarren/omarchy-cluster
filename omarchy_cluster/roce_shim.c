@@ -186,6 +186,9 @@ int32_t roce_shim_connect(int32_t h, const char *peer_gid_hex, uint32_t peer_qp,
     attr.path_mtu = (enum ibv_mtu)mtu_enum;
     attr.dest_qp_num = peer_qp;
     attr.rq_psn = peer_psn;
+    /* mlx5 refuses RTR without a valid atomic-response depth and RNR timer */
+    attr.max_dest_rd_atomic = 1;
+    attr.min_rnr_timer = 12;
     attr.ah_attr.is_global = 1;
     attr.ah_attr.port_num = 1;
     attr.ah_attr.grh.hop_limit = 1;
@@ -198,7 +201,8 @@ int32_t roce_shim_connect(int32_t h, const char *peer_gid_hex, uint32_t peer_qp,
     }
     if (ibv_modify_qp(g->qp, &attr,
                       IBV_QP_STATE | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
-                      IBV_QP_RQ_PSN | IBV_QP_AV)) {
+                      IBV_QP_RQ_PSN | IBV_QP_AV |
+                      IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER)) {
         fprintf(stderr, "RTR modify_qp errno=%d\n", errno);
         return -11; /* RTR */
     }
@@ -209,9 +213,11 @@ int32_t roce_shim_connect(int32_t h, const char *peer_gid_hex, uint32_t peer_qp,
     attr.timeout = 14;
     attr.retry_cnt = 3;
     attr.rnr_retry = 3;
+    attr.max_rd_atomic = 1;
     if (ibv_modify_qp(g->qp, &attr,
                       IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
-                      IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN))
+                      IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
+                      IBV_QP_MAX_QP_RD_ATOMIC))
         return -12; /* RTS */
 
     g->peer_rkey = peer_rkey;
