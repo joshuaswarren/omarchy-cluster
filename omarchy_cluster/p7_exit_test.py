@@ -187,8 +187,11 @@ def main() -> int:
         from omarchy_cluster import discover
         return answer_discover_names(discover.discover_nodes())
 
-    ok, detail = check_discover_nodes(discover_names, args.min_nodes)
-    report.add("gap-50 discover answers", ok, detail)
+    try:
+        ok, detail = check_discover_nodes(discover_names, args.min_nodes)
+        report.add("gap-50 discover answers", ok, detail)
+    except Exception as error:  # noqa: BLE001 - the check reports, not raises
+        report.add("gap-50 discover answers", False, str(error)[:120])
 
     try:
         ok, detail, nodes = check_topology(args.hub, args.timeout, args.min_nodes)
@@ -197,6 +200,10 @@ def main() -> int:
         report.add("gap-48 link labels are plain words", ok, detail)
     except Exception as error:  # noqa: BLE001 - the check reports, not raises
         report.add("gap-47 topology shows live nodes", False, str(error)[:120])
+        # gap-48 rides the same fetch: mark it unrun so the footer's
+        # denominator stays honest instead of silently dropping a row.
+        report.add("gap-48 link labels are plain words", False,
+                   "not run: the topology fetch failed")
 
     try:
         ok, detail = check_chat(args.gateway, args.timeout, min_chars=1)
