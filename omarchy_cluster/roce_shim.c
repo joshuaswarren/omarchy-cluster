@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <pthread.h>
 
 #define ROCE_SHIM_MAX_CTX 16
 
@@ -34,6 +35,9 @@ struct shim_ctx {
 };
 
 static struct shim_ctx ctxs[ROCE_SHIM_MAX_CTX];
+/* the GIL drops across ctypes FFI calls, so two threads can race the
+ * handle-table claim in open() and the release in close() */
+static pthread_mutex_t ctx_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static struct shim_ctx *ctx_of(int32_t h)
 {
@@ -45,16 +49,24 @@ static struct shim_ctx *ctx_of(int32_t h)
 int32_t roce_shim_open(int32_t index)
 {
     int32_t h;
+    pthread_mutex_lock(&ctx_lock);
     for (h = 0; h < ROCE_SHIM_MAX_CTX; h++)
         if (!ctxs[h].in_use)
             break;
-    if (h == ROCE_SHIM_MAX_CTX)
+    if (h == ROCE_SHIM_MAX_CTX) {
+        pthread_mutex_unlock(&ctx_lock);
         return -3; /* no free handle */
+    }
+    /* claim the slot first so a racing thread cannot take it */
+    memset(&ctxs[h], 0, sizeof ctxs[h]);
+    ctxs[h].in_use = 1;
+    pthread_mutex_unlock(&ctx_lock);
     int n = 0;
     struct ibv_device **list = ibv_get_device_list(&n);
     if (!list || index < 0 || index >= n) {
         if (list)
             ibv_free_device_list(list);
+        ctxs[h].in_use = 0;
         return -1;
     }
     struct ibv_device *dev = list[index];
@@ -67,7 +79,6 @@ int32_t roce_shim_open(int32_t index)
         ibv_close_device(ctx);
         return -2;
     }
-    ctxs[h].in_use = 1;
     ctxs[h].ctx = ctx;
     ctxs[h].pd = pd;
     return h;
@@ -283,9 +294,13 @@ int32_t roce_shim_write_local(int32_t h, size_t off, const void *data,
 
 int32_t roce_shim_close(int32_t h)
 {
-    struct shim_ctx *g = ctx_of(h);
-    if (!g)
+    struct shim_ctx *g;
+    pthread_mutex_lock(&ctx_lock);
+    g = ctx_of(h);
+    if (!g) {
+        pthread_mutex_unlock(&ctx_lock);
         return -4;
+    }
     int rc = 0;
     if (g->mr && ibv_dereg_mr(g->mr))
         rc = -1;
@@ -299,5 +314,6 @@ int32_t roce_shim_close(int32_t h)
         rc = -1;
     free(g->buf);
     memset(g, 0, sizeof *g);
+    pthread_mutex_unlock(&ctx_lock);
     return rc;
 }

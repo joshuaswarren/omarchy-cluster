@@ -538,18 +538,20 @@ class Handler(BaseHTTPRequestHandler):
     agent = None  # AgentState
     roce_armed = {}  # name -> (shim, sender link, kv path, armed at)
     ROCE_ARM_TTL = 600.0  # an armed link older than this is reaped
+    roce_lock = __import__("threading").Lock()
 
     @classmethod
     def roce_reap(cls, now=None):
-        """Close and drop armed links past their TTL, and close any entry a
-        re-arm supersedes - armed QPs/MRs never leak."""
+        """Close and drop armed links past their TTL - armed QPs/MRs never
+        leak. Callers hold roce_lock across pop/close/store sequences."""
         import time as _t
         now = now if now is not None else _t.monotonic()
-        for name in list(cls.roce_armed):
-            entry = cls.roce_armed.get(name)
-            if entry and now - entry[3] > cls.ROCE_ARM_TTL:
-                shim = cls.roce_armed.pop(name)[0]
-                shim.close()
+        with cls.roce_lock:
+            for name in list(cls.roce_armed):
+                entry = cls.roce_armed.get(name)
+                if entry and now - entry[3] > cls.ROCE_ARM_TTL:
+                    shim = cls.roce_armed.pop(name)[0]
+                    shim.close()
 
     def log_message(self, *args):
         pass
@@ -634,12 +636,13 @@ class Handler(BaseHTTPRequestHandler):
                     path_mtu=recv_info.get("path_mtu"),
                     local_ip=req.get("sender_ip"))
                 self.roce_reap()
-                old = self.roce_armed.pop(req["name"], None)
-                if old is not None:
-                    old[0].close()  # superseded same-name arm
-                import time as _t
-                self.roce_armed[req["name"]] = (shim, link, path,
-                                                _t.monotonic())
+                with self.roce_lock:
+                    old = self.roce_armed.pop(req["name"], None)
+                    if old is not None:
+                        old[0].close()  # superseded same-name arm
+                    import time as _t
+                    self.roce_armed[req["name"]] = (shim, link, path,
+                                                    _t.monotonic())
                 return self._json(200, {**link.info})
             except roce_transport.RoceUnavailable as e:
                 shim.close()
@@ -653,9 +656,13 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._json(400, {"error": "bad json"})
             self.roce_reap()
-            armed = self.roce_armed.pop(req.get("name"), None)
+            if not req.get("name"):
+                return self._json(400, {"error": "missing name"})
+            with self.roce_lock:
+                armed = self.roce_armed.pop(req["name"], None)
             if armed is None:
-                return self._json(400, {"error": "no armed link for name"})
+                return self._json(404, {"error": "no armed link for %r"
+                                        % req["name"]})
             shim, link, path, _armed_at = armed
             try:
                 recv_info = {k: req[k] for k in ("qp_num", "psn", "gid",
@@ -664,6 +671,8 @@ class Handler(BaseHTTPRequestHandler):
                 link.connect(recv_info)
                 n = link.send_file(path, recv_info)
                 return self._json(200, {"bytes": n, **link.info})
+            except (KeyError, ValueError) as e:
+                return self._json(400, {"error": str(e)})
             except roce_transport.RoceUnavailable as e:
                 return self._json(503, {"error": str(e)})
             except OSError as e:

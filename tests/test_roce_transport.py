@@ -521,3 +521,36 @@ def test_arm_supersedes_same_name_and_reaps_ttl(monkeypatch):
     agent_mod.Handler.roce_reap(now=agent_mod.Handler.ROCE_ARM_TTL + 1)
     assert "stale" not in fresh
     assert s3.closed
+
+
+def test_go_unknown_name_is_404(kv_agent, monkeypatch):
+    """A go for a missing or already-reaped arm answers 404, never an
+    unguarded KeyError (w7R round 7, item 3)."""
+    url, kv_dir = kv_agent
+    open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"x")
+    tx, rx = _pair_links()
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: tx)
+    with pytest.raises(urllib.error.HTTPError) as e:
+        with _post_roce(url, {"name": "never-armed", "go": True},
+                        path="/v1/roce-go") as r:
+            r.read()
+    assert e.value.code == 404
+
+
+def test_go_missing_fields_is_400(kv_agent, monkeypatch):
+    """A go whose payload lacks the receiver fields answers 400."""
+    url, kv_dir = kv_agent
+    open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"x")
+    tx, rx = _pair_links()
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: tx)
+    with _post_roce(url, {"name": "slot.bin",
+                          "qp_num": tx.qp_num(), "psn": tx.psn(),
+                          "gid": tx.gid(1, 1), "rkey": tx.rkey(),
+                          "vaddr": tx.vaddr(), "buf_len": tx.buf_len(),
+                          "path_mtu": 1024}) as r:
+        json.loads(r.read())
+    with pytest.raises(urllib.error.HTTPError) as e:
+        with _post_roce(url, {"name": "slot.bin", "go": True},
+                        path="/v1/roce-go") as r:
+            r.read()
+    assert e.value.code == 400
