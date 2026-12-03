@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import AGENT_VERSION
 from . import facts as facts_mod
+from . import roce_transport
 from . import tls
 from . import token as cluster_token
 from .discover import advertise_start
@@ -595,6 +596,25 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._authed():
             return
+        if self.path == "/v1/roce-send":
+            try:
+                req = self._body()
+            except ValueError:
+                return self._json(400, {"error": "bad json"})
+            try:
+                n = roce_transport.agent_send_kv(
+                    KV_DIR, req["name"],
+                    {k: req[k] for k in ("qp_num", "psn", "gid", "rkey",
+                                         "vaddr", "buf_len")})
+                return self._json(200, {"bytes": n, **{k: req[k] for k in
+                                                       ("qp_num", "psn", "gid", "rkey",
+                                                        "vaddr", "buf_len")}})
+            except roce_transport.RoceUnavailable as e:
+                return self._json(503, {"error": str(e)})
+            except (KeyError, ValueError) as e:
+                return self._json(400, {"error": str(e)})
+            except OSError as e:
+                return self._json(500, {"error": str(e)})
         if self.path.startswith("/v1/kv"):
             try:
                 path = kv_file_path(urllib.parse.parse_qs(
