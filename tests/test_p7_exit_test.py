@@ -3,6 +3,8 @@ like the real producers (hub.py's /v1/topology serializer, probe.py's edge
 fields, discover.py's node dicts) so the pass/fail logic is proven without a
 pool. The HTTP-facing driver is exercised against the live pool per the
 ticket; these tests pin the logic."""
+from __future__ import annotations
+
 import pytest
 
 from omarchy_cluster import p7_exit_test as p7
