@@ -184,6 +184,8 @@ uint32_t roce_shim_qp_num(int32_t h)
 {
     struct shim_ctx *g = ctx_take(h);
     uint32_t v = g && g->qp ? g->qp->qp_num : 0;
+    if (!g)
+        return v; /* ctx_take already released the lock */
     ctx_put();
     return v;
 }
@@ -191,6 +193,8 @@ uint32_t roce_shim_qp_num(int32_t h)
 uint32_t roce_shim_psn(int32_t h)
 {
     struct shim_ctx *g = ctx_take(h);
+    if (!g)
+        return 0; /* ctx_take already released the lock */
     (void)g;
     ctx_put();
     return 0;
@@ -200,6 +204,8 @@ size_t roce_shim_buf_len(int32_t h)
 {
     struct shim_ctx *g = ctx_take(h);
     size_t v = g ? g->len : 0;
+    if (!g)
+        return v; /* ctx_take already released the lock */
     ctx_put();
     return v;
 }
@@ -208,6 +214,8 @@ void *roce_shim_buf(int32_t h)
 {
     struct shim_ctx *g = ctx_take(h);
     void *v = g ? g->buf : NULL;
+    if (!g)
+        return v; /* ctx_take already released the lock */
     ctx_put();
     return v;
 }
@@ -216,6 +224,8 @@ uint32_t roce_shim_rkey(int32_t h)
 {
     struct shim_ctx *g = ctx_take(h);
     uint32_t v = g && g->mr ? g->mr->rkey : 0;
+    if (!g)
+        return v; /* ctx_take already released the lock */
     ctx_put();
     return v;
 }
@@ -224,6 +234,8 @@ uint64_t roce_shim_vaddr(int32_t h)
 {
     struct shim_ctx *g = ctx_take(h);
     uint64_t v = g && g->buf ? (uint64_t)(uintptr_t)g->buf : 0;
+    if (!g)
+        return v; /* ctx_take already released the lock */
     ctx_put();
     return v;
 }
