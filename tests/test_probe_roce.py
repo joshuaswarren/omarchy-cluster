@@ -70,6 +70,17 @@ def test_parse_mlx_lat_reads_typical_and_goodput():
     assert facts["ops_s"] == 1122
 
 
+def test_parse_mlx_lat_reads_real_tool_format():
+    """The real mlx_lat prints ops/s first, no comma (w7R's review of the
+    receipt shape); the parser must not assume the prose order."""
+    real = """mlx_lat goodput 1 MiB depth 32 3s mtu 1024:
+1122 ops/s 9.41 Gbit/s payload verified
+"""
+    facts = probe.parse_mlx_lat_out(real)
+    assert facts["gbps"] == 9.41
+    assert facts["ops_s"] == 1122
+
+
 def test_roce_route_facts_combine_both_outputs():
     facts = probe.roce_route_facts(DEVINFO, LAT_OUT)
     assert facts == {"roce": True, "latency_us": 6.96, "gbps": 9.41,

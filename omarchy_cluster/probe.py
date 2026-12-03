@@ -90,15 +90,19 @@ def parse_ibv_port(devinfo_out):
 
 def parse_mlx_lat_out(lat_out):
     """mlx_lat output -> {"latency_us", "gbps", "ops_s"} from its latency and
-    goodput lines (tools/mlx_lat.c's print shapes)."""
+    goodput lines. The two numbers are matched independently: the tool's own
+    print order is "ops/s" first with no comma, prose writes it the other
+    way - neither order nor separator is assumed."""
     out = {"latency_us": None, "gbps": None, "ops_s": None}
     m = re.search(r"typical\s+([0-9.]+)", lat_out or "")
     if m:
         out["latency_us"] = float(m.group(1))
-    m = re.search(r"([0-9.]+)\s*Gbit/s,\s*(\d+)\s*ops/s", lat_out or "")
+    m = re.search(r"([0-9.]+)\s*Gbit/s", lat_out or "")
     if m:
         out["gbps"] = float(m.group(1))
-        out["ops_s"] = int(m.group(2))
+    m = re.search(r"(\d+)\s*ops/s", lat_out or "")
+    if m:
+        out["ops_s"] = int(m.group(1))
     return out
 
 
