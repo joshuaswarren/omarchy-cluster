@@ -1142,3 +1142,52 @@ def test_buf_ptr_keepalive_and_shim_buffer_view_format():
     assert mv.tobytes() == b"12345678"
 
 
+def test_tensor_channel_variable_size_does_not_alias_completion_flag():
+    """Regression: a smaller transfer reusing a slot must never match stale
+    payload bytes from a larger prior transfer as its completion seq."""
+    c0, c1 = _pair_tensor_channels(max_bytes=64)
+    # seq 1: 16B payload whose bytes [8:16] equal uint64(3)
+    got1 = []
+    t1 = threading.Thread(target=lambda: got1.append(c1.recv_tensor(16, timeout_s=2.0)))
+    t1.start()
+    c0.send_tensor(struct.pack("<QQ", 111, 3), timeout_s=2.0)
+    t1.join(timeout=2.0)
+    assert got1 == [struct.pack("<QQ", 111, 3)]
+
+    # seq 2: uses slot 0 (16B)
+    t2 = threading.Thread(target=lambda: c1.recv_tensor(16, timeout_s=2.0))
+    t2.start()
+    c0.send_tensor(b"B" * 16, timeout_s=2.0)
+    t2.join(timeout=2.0)
+
+    # seq 3: reuses slot 1 for an 8B recv WITHOUT sending; must time out, not
+    # return stale value 111 from seq 1!
+    with pytest.raises(roce_transport.RoceUnavailable):
+        c1.recv_tensor(8, timeout_s=0.05)
+    c0.close()
+    c1.close()
+
+
+def test_ring_allreduce_rejects_readonly_and_non_contiguous_buffers():
+    """Regression: ring_allreduce_f32 and _writable_buf_ptr_keepalive must
+    refuse read-only bytes and non-C-contiguous memoryviews before any I/O."""
+    from omarchy_cluster.roce_transport import _writable_buf_ptr_keepalive
+
+    c0, c1 = _pair_tensor_channels(max_bytes=64)
+    immutable = bytes(16)
+    with pytest.raises(TypeError):
+        c0.ring_allreduce_f32(immutable, rank=0, timeout_s=1.0)
+    with pytest.raises(TypeError):
+        _writable_buf_ptr_keepalive(memoryview(immutable))
+
+    non_contig = memoryview(bytearray(32))[::2]  # 16 bytes, stride=2
+    assert not non_contig.c_contiguous
+    with pytest.raises(ValueError):
+        c0.ring_allreduce_f32(non_contig, rank=0, timeout_s=1.0)
+    with pytest.raises(ValueError):
+        _writable_buf_ptr_keepalive(non_contig)
+    c0.close()
+    c1.close()
+
+
+

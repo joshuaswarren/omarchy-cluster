@@ -459,11 +459,66 @@ static int32_t post_write_locked(struct shim_ctx *g, size_t dst_off,
                                    IBV_SEND_SIGNALED);
 }
 
+/* Post payload (unsignaled) + 8-byte flag (signaled) as a single linked
+ * 2-WR ibv_post_send call (one MMIO doorbell) in strict RC FIFO order. */
+static int32_t post_payload_and_flag_locked(struct shim_ctx *g,
+                                            size_t rx_off, size_t tx_off,
+                                            size_t data_off, size_t data_len,
+                                            size_t flag_rel, uint64_t seq)
+{
+    if (!g->qp || !g->mr || !g->buf)
+        return -4;
+    if (!range_ok(g->len, tx_off + data_off, data_len) ||
+        !range_ok(g->len, tx_off + flag_rel, sizeof(uint64_t)))
+        return -6;
+    if (data_len == 0) {
+        return post_write_flags_locked(g, rx_off + flag_rel, tx_off + flag_rel,
+                                       sizeof(uint64_t), seq,
+                                       IBV_SEND_SIGNALED);
+    }
+    if (data_off + data_len == flag_rel) {
+        return post_write_flags_locked(g, rx_off + data_off, tx_off + data_off,
+                                       data_len + sizeof(uint64_t), seq,
+                                       IBV_SEND_SIGNALED);
+    }
+    struct ibv_sge sge[2];
+    struct ibv_send_wr wr[2], *bad = NULL;
+    memset(sge, 0, sizeof sge);
+    memset(wr, 0, sizeof wr);
+
+    sge[0].addr = (uintptr_t)g->buf + tx_off + data_off;
+    sge[0].length = (uint32_t)data_len;
+    sge[0].lkey = g->mr->lkey;
+    wr[0].wr_id = seq;
+    wr[0].sg_list = &sge[0];
+    wr[0].num_sge = 1;
+    wr[0].opcode = IBV_WR_RDMA_WRITE;
+    wr[0].send_flags = 0;
+    wr[0].wr.rdma.remote_addr = g->peer_vaddr + rx_off + data_off;
+    wr[0].wr.rdma.rkey = g->peer_rkey;
+    wr[0].next = &wr[1];
+
+    sge[1].addr = (uintptr_t)g->buf + tx_off + flag_rel;
+    sge[1].length = (uint32_t)sizeof(uint64_t);
+    sge[1].lkey = g->mr->lkey;
+    wr[1].wr_id = seq;
+    wr[1].sg_list = &sge[1];
+    wr[1].num_sge = 1;
+    wr[1].opcode = IBV_WR_RDMA_WRITE;
+    wr[1].send_flags = IBV_SEND_SIGNALED;
+    wr[1].wr.rdma.remote_addr = g->peer_vaddr + rx_off + flag_rel;
+    wr[1].wr.rdma.rkey = g->peer_rkey;
+    wr[1].next = NULL;
+
+    return ibv_post_send(g->qp, &wr[0], &bad) ? -1 : 0;
+}
+
 /* Copy (optional src != NULL) into tx_off and post RDMA_WRITE(s) to peer
- * rx_off + trailing 8-byte seq at flag_rel. For payloads > 512 KiB with an
- * external src buffer, pipelines chunk memcpy with unsignaled RDMA_WRITE WQEs
- * (<= 16 chunks, final chunk + seq signaled) so NIC DMA of chunk 0 overlaps
- * CPU copy of chunks 1..N-1 in strict RC FIFO order. */
+ * rx_off followed by the 8-byte completion seq at fixed offset flag_rel
+ * (outside reusable payload storage so variable tensor sizes never alias
+ * old payload bytes). For payloads > 512 KiB with external src, pipelines
+ * chunk memcpy with unsignaled RDMA_WRITE WQEs (<= 16 chunks) so NIC DMA of
+ * chunk 0 overlaps CPU copy of chunks 1..N-1 in strict RC FIFO order. */
 static int32_t post_write_pipelined_locked(struct shim_ctx *g, size_t rx_off,
                                            size_t tx_off, const void *src,
                                            size_t payload_bytes,
@@ -474,13 +529,10 @@ static int32_t post_write_pipelined_locked(struct shim_ctx *g, size_t rx_off,
     if (!src_base || payload_bytes <= ROCE_SHIM_PIPE_THRESHOLD) {
         if (src_base && payload_bytes > 0)
             memcpy(dst_base, src_base, payload_bytes);
-        if (flag_rel > payload_bytes)
-            memset(dst_base + payload_bytes, 0, flag_rel - payload_bytes);
         __atomic_store_n((uint64_t *)(dst_base + flag_rel), seq,
                          __ATOMIC_RELEASE);
-        return post_write_flags_locked(g, rx_off, tx_off,
-                                       flag_rel + sizeof(uint64_t), seq,
-                                       IBV_SEND_SIGNALED);
+        return post_payload_and_flag_locked(g, rx_off, tx_off, 0,
+                                            payload_bytes, flag_rel, seq);
     }
     size_t chunk = ROCE_SHIM_PIPE_CHUNK;
     if (payload_bytes > chunk * ROCE_SHIM_PIPE_MAX_CHUNKS) {
@@ -500,12 +552,9 @@ static int32_t post_write_pipelined_locked(struct shim_ctx *g, size_t rx_off,
     size_t rem = payload_bytes - off;
     if (rem > 0)
         memcpy(dst_base + off, src_base + off, rem);
-    if (flag_rel > payload_bytes)
-        memset(dst_base + payload_bytes, 0, flag_rel - payload_bytes);
     __atomic_store_n((uint64_t *)(dst_base + flag_rel), seq, __ATOMIC_RELEASE);
-    return post_write_flags_locked(g, rx_off + off, tx_off + off,
-                                   (flag_rel - off) + sizeof(uint64_t), seq,
-                                   IBV_SEND_SIGNALED);
+    return post_payload_and_flag_locked(g, rx_off, tx_off, off, rem,
+                                        flag_rel, seq);
 }
 
 /* Wait for a little-endian uint64_t at buf+off to equal expected.
@@ -542,24 +591,23 @@ int32_t roce_shim_wait_u64(int32_t h, size_t off, uint64_t expected,
 }
 
 /* One-way in-memory tensor push: optionally copies & pipelines from external
- * `src` (NULL = caller already wrote tx_off in MR), stamps trailing seq at
- * tx_off + flag_rel, posts RDMA_WRITE(s) to peer rx_off, drains SQ CQE, and
+ * `src` (NULL = caller already wrote tx_off in MR), stamps completion seq at
+ * fixed offset tx_off + flag_rel (must satisfy flag_rel >= payload_bytes and
+ * 8-byte alignment), posts RDMA_WRITE(s) to peer rx_off, drains SQ CQE, and
  * optionally waits for peer's consumed ack at ack_off (SIZE_MAX skips ack). */
 int32_t roce_shim_send_tensor(int32_t h, size_t tx_off, size_t rx_off,
-                              size_t ack_off, const void *src,
-                              size_t payload_bytes, uint64_t seq,
-                              uint64_t timeout_us)
+                              size_t ack_off, size_t flag_rel,
+                              const void *src, size_t payload_bytes,
+                              uint64_t seq, uint64_t timeout_us)
 {
-    if (seq == 0)
-        return -6;
-    size_t flag_rel = (payload_bytes + 7u) & ~(size_t)7u;
-    if (flag_rel < payload_bytes)
+    if (seq == 0 || flag_rel < payload_bytes || (flag_rel & 7u) != 0)
         return -6;
     struct shim_ctx *g = ctx_take(h);
     if (!g)
         return -4;
     if (!g->buf || !g->qp || !g->mr || !g->cq ||
         !range_ok(g->len, tx_off, flag_rel + sizeof(uint64_t)) ||
+        !range_ok(g->len, rx_off, flag_rel + sizeof(uint64_t)) ||
         (ack_off != (size_t)-1 && !range_ok(g->len, ack_off, sizeof(uint64_t)))) {
         ctx_put();
         return -6;
@@ -613,17 +661,14 @@ int32_t roce_shim_send_tensor(int32_t h, size_t tx_off, size_t rx_off,
     return roce_shim_wait_u64(h, ack_off, seq, rem);
 }
 
-/* One-way in-memory tensor receive: waits for trailing seq at rx_off +
- * payload_bytes, then optionally RDMA-WRITEs 8-byte seq ack to peer ack_off
- * (pass SIZE_MAX to skip ack). */
+/* One-way in-memory tensor receive: waits for completion seq at fixed offset
+ * rx_off + flag_rel, then optionally RDMA-WRITEs 8-byte seq ack to peer
+ * ack_off (pass SIZE_MAX to skip ack). */
 int32_t roce_shim_recv_tensor(int32_t h, size_t rx_off, size_t ack_off,
-                              size_t payload_bytes, uint64_t seq,
-                              uint64_t timeout_us)
+                              size_t flag_rel, size_t payload_bytes,
+                              uint64_t seq, uint64_t timeout_us)
 {
-    if (seq == 0)
-        return -6;
-    size_t flag_rel = (payload_bytes + 7u) & ~(size_t)7u;
-    if (flag_rel < payload_bytes)
+    if (seq == 0 || flag_rel < payload_bytes || (flag_rel & 7u) != 0)
         return -6;
     int32_t wrc = roce_shim_wait_u64(h, rx_off + flag_rel, seq, timeout_us);
     if (wrc != 0 || ack_off == (size_t)-1)
@@ -676,17 +721,15 @@ int32_t roce_shim_recv_tensor(int32_t h, size_t rx_off, size_t ack_off,
 
 /* Simultaneous bidirectional RDMA tensor exchange (ring-allreduce / KV-slice
  * swap): optionally copies & pipelines from external `src` (NULL = caller
- * already wrote tx_off in MR), posts RDMA_WRITE(s) of tx_off -> peer rx_off,
- * then concurrently polls BOTH our SQ CQE and our local rx_off+flag_rel seq
- * word until both TX and RX complete. Zero deadlock, full-duplex wire! */
+ * already wrote tx_off in MR), posts RDMA_WRITE(s) of tx_off -> peer rx_off
+ * plus completion seq at fixed offset flag_rel, then concurrently polls BOTH
+ * our SQ CQE and our local rx_off+flag_rel seq word until both complete. */
 int32_t roce_shim_exchange_buf(int32_t h, size_t tx_off, size_t rx_off,
-                               const void *src, size_t payload_bytes,
-                               uint64_t seq, uint64_t timeout_us)
+                               size_t flag_rel, const void *src,
+                               size_t payload_bytes, uint64_t seq,
+                               uint64_t timeout_us)
 {
-    if (seq == 0)
-        return -6;
-    size_t flag_rel = (payload_bytes + 7u) & ~(size_t)7u;
-    if (flag_rel < payload_bytes)
+    if (seq == 0 || flag_rel < payload_bytes || (flag_rel & 7u) != 0)
         return -6;
     struct shim_ctx *g = ctx_take(h);
     if (!g)

@@ -146,6 +146,12 @@ class TcpTensorChannel:
     def ring_allreduce_f32(self, buf, rank):
         """Exact 2-rank float32 ring-allreduce over persistent TCP."""
         mv = memoryview(buf)
+        if mv.readonly:
+            raise TypeError("ring_allreduce_f32 requires a writable buffer")
+        if not mv.c_contiguous:
+            raise ValueError("ring_allreduce_f32 requires a C-contiguous buffer")
+        if mv.ndim != 1 or mv.format != "B":
+            mv = mv.cast("B")
         total_bytes = len(mv)
         if total_bytes == 0:
             return
