@@ -52,6 +52,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 import zlib
 
 COMMIT_STEP = 1  # the tail flag carries (seq + COMMIT_STEP); 0 means idle
@@ -113,6 +114,23 @@ def exchange_info(send, recv, my):
     return peer
 
 
+def _track_view(views, mv):
+    key = id(mv)
+    views[key] = weakref.ref(
+        mv, lambda r, d=views, k=key: d.pop(k, None) if d.get(k) is r else None)
+
+
+def _release_views(views):
+    for ref in list(views.values()):
+        v = ref()
+        if v is not None:
+            try:
+                v.release()
+            except (ValueError, BufferError):
+                pass
+    views.clear()
+
+
 class Shim:
     """ctypes wrapper over the flat C shim ABI (roce_shim.c). open() returns
     a per-handle context (two Shims never share device state); every method
@@ -121,6 +139,7 @@ class Shim:
     def __init__(self, lib):
         self.lib = lib
         self.h = -1
+        self._views = {}
 
     def _i(self, name, *argtypes):
         fn = getattr(self.lib, name)
@@ -183,6 +202,29 @@ class Shim:
         fn.argtypes = [ctypes.c_int32]
         return fn(self.h)
 
+    def buf_addr(self):
+        fn = getattr(self.lib, "roce_shim_buf")
+        fn.restype = ctypes.c_void_p
+        fn.argtypes = [ctypes.c_int32]
+        return fn(self.h) or 0
+
+    def buffer_view(self, off, n):
+        """Zero-copy writable memoryview into the registered RDMA MR.
+        Valid only while this shim remains open; released on close()."""
+        if self.h < 0:
+            raise RoceUnavailable("shim is closed")
+        total = self.buf_len()
+        if off < 0 or n < 0 or off + n > total:
+            raise ValueError("buffer_view [%d:%d] out of bounds (%d)"
+                             % (off, off + n, total))
+        addr = self.buf_addr()
+        if not addr:
+            raise RoceUnavailable("shim buffer not registered")
+        mv = memoryview(
+            (ctypes.c_ubyte * n).from_address(addr + off)).cast("B")
+        _track_view(self._views, mv)
+        return mv
+
     def read(self, off, n):
         out = ctypes.create_string_buffer(n)
         if self._i("roce_shim_read", ctypes.c_size_t,
@@ -209,6 +251,62 @@ class Shim:
         if rc != 0:
             raise RoceUnavailable("completion status %d" % rc)
 
+    def wait_u64(self, off, expected, timeout_us=10_000_000):
+        rc = self._i("roce_shim_wait_u64", ctypes.c_size_t,
+                     ctypes.c_uint64, ctypes.c_uint64)(
+            self.h, off, expected, timeout_us)
+        if rc != 0:
+            raise RoceUnavailable("wait_u64 failed: %d" % rc)
+
+    def send_tensor(self, tx_off, rx_off, ack_off, flag_rel, payload_bytes,
+                    seq, timeout_us=10_000_000, src=None):
+        c_ack = ctypes.c_size_t(-1).value if ack_off is None else ack_off
+        ptr, _keep = _buf_ptr_keepalive(src)
+        rc = self._i("roce_shim_send_tensor", ctypes.c_size_t,
+                     ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
+                     ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64,
+                     ctypes.c_uint64)(
+            self.h, tx_off, rx_off, c_ack, flag_rel, ptr, payload_bytes,
+            seq, timeout_us)
+        if rc != 0:
+            raise RoceUnavailable("send_tensor failed: %d" % rc)
+
+    def recv_tensor(self, rx_off, ack_off, flag_rel, payload_bytes, seq,
+                    timeout_us=10_000_000):
+        c_ack = ctypes.c_size_t(-1).value if ack_off is None else ack_off
+        rc = self._i("roce_shim_recv_tensor", ctypes.c_size_t,
+                     ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
+                     ctypes.c_uint64, ctypes.c_uint64)(
+            self.h, rx_off, c_ack, flag_rel, payload_bytes, seq, timeout_us)
+        if rc != 0:
+            raise RoceUnavailable("recv_tensor failed: %d" % rc)
+
+    def exchange_buf(self, tx_off, rx_off, flag_rel, payload_bytes, seq,
+                     timeout_us=10_000_000, src=None):
+        ptr, _keep = _buf_ptr_keepalive(src)
+        rc = self._i("roce_shim_exchange_buf", ctypes.c_size_t,
+                     ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p,
+                     ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint64)(
+            self.h, tx_off, rx_off, flag_rel, ptr, payload_bytes,
+            seq, timeout_us)
+        if rc != 0:
+            raise RoceUnavailable("exchange_buf failed: %d" % rc)
+
+    def reduce_add_f32(self, dst_off, src_off, count):
+        rc = self._i("roce_shim_reduce_add_f32", ctypes.c_size_t,
+                     ctypes.c_size_t, ctypes.c_size_t)(
+            self.h, dst_off, src_off, count)
+        if rc != 0:
+            raise RoceUnavailable("reduce_add_f32 failed: %d" % rc)
+
+    def reduce_copy_add_f32(self, dst_off, rx_off, keep_mv, count):
+        ptr, _keep = _writable_buf_ptr_keepalive(keep_mv)
+        rc = self._i("roce_shim_reduce_copy_add_f32", ctypes.c_size_t,
+                     ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t)(
+            self.h, dst_off, rx_off, ptr, count)
+        if rc != 0:
+            raise RoceUnavailable("reduce_copy_add_f32 failed: %d" % rc)
+
     def connect(self, peer_gid_hex, peer_qp, peer_psn, mtu_enum,
                 peer_rkey, peer_vaddr, self_psn=0, sgid_index=0):
         rc = self._i("roce_shim_connect",
@@ -221,6 +319,7 @@ class Shim:
             raise RoceUnavailable("shim connect failed: %d" % rc)
 
     def close(self):
+        _release_views(self._views)
         if self.h >= 0:
             fn = getattr(self.lib, "roce_shim_close")
             fn.restype = ctypes.c_int32
@@ -307,6 +406,7 @@ class FakeShim:
         self.peer = None
         self.write_status = write_status
         self.calls = []
+        self._views = {}
 
     def open(self, index=0):
         self.calls.append("open")
@@ -344,6 +444,16 @@ class FakeShim:
     def read(self, off, n):
         return bytes(self.wire[off:off + n])
 
+    def buffer_view(self, off, n):
+        if self.closed:
+            raise RoceUnavailable("shim is closed")
+        if off < 0 or n < 0 or off + n > len(self.wire):
+            raise ValueError("buffer_view [%d:%d] out of bounds (%d)"
+                             % (off, off + n, len(self.wire)))
+        mv = memoryview(self.wire)[off:off + n]
+        _track_view(self._views, mv)
+        return mv
+
     def clear_tail(self, tail_len):
         self.wire[len(self.wire) - tail_len:] = b"\x00" * tail_len
 
@@ -364,6 +474,75 @@ class FakeShim:
             self.peer.wire[dst_off:dst_off + n] = \
                 self.wire[src_off:src_off + n]
 
+    def wait_u64(self, off, expected, timeout_us=10_000_000):
+        deadline = time.monotonic() + timeout_us / 1e6
+        while True:
+            if self.closed:
+                raise RoceUnavailable("wait_u64 failed: -4")
+            if struct.unpack_from("<Q", self.wire, off)[0] == expected:
+                return
+            if time.monotonic() >= deadline:
+                raise RoceUnavailable("wait_u64 failed: -5")
+            time.sleep(0.0001)
+
+    def send_tensor(self, tx_off, rx_off, ack_off, flag_rel, payload_bytes,
+                    seq, timeout_us=10_000_000, src=None):
+        if seq == 0 or flag_rel < payload_bytes or (flag_rel & 7) != 0:
+            raise RoceUnavailable("send_tensor failed: -6")
+        if src is not None and payload_bytes > 0:
+            self.wire[tx_off:tx_off + payload_bytes] = src
+        if payload_bytes > 0:
+            self.post_write_to(rx_off, tx_off, payload_bytes)
+        struct.pack_into("<Q", self.wire, tx_off + flag_rel, seq)
+        self.post_write_to(rx_off + flag_rel, tx_off + flag_rel, 8)
+        if ack_off is not None:
+            self.wait_u64(ack_off, seq, timeout_us)
+
+    def recv_tensor(self, rx_off, ack_off, flag_rel, payload_bytes, seq,
+                    timeout_us=10_000_000):
+        if seq == 0 or flag_rel < payload_bytes or (flag_rel & 7) != 0:
+            raise RoceUnavailable("recv_tensor failed: -6")
+        self.wait_u64(rx_off + flag_rel, seq, timeout_us)
+        if ack_off is not None:
+            struct.pack_into("<Q", self.wire, ack_off, seq)
+            self.post_write_to(ack_off, ack_off, 8)
+
+    def exchange_buf(self, tx_off, rx_off, flag_rel, payload_bytes, seq,
+                     timeout_us=10_000_000, src=None):
+        if seq == 0 or flag_rel < payload_bytes or (flag_rel & 7) != 0:
+            raise RoceUnavailable("exchange_buf failed: -6")
+        if src is not None and payload_bytes > 0:
+            self.wire[tx_off:tx_off + payload_bytes] = src
+        if payload_bytes > 0:
+            self.post_write_to(rx_off, tx_off, payload_bytes)
+        struct.pack_into("<Q", self.wire, tx_off + flag_rel, seq)
+        self.post_write_to(rx_off + flag_rel, tx_off + flag_rel, 8)
+        self.wait_u64(rx_off + flag_rel, seq, timeout_us)
+
+    def reduce_add_f32(self, dst_off, src_off, count):
+        import array
+        nb = count * 4
+        a = array.array("f")
+        b = array.array("f")
+        a.frombytes(self.wire[dst_off:dst_off + nb])
+        b.frombytes(self.wire[src_off:src_off + nb])
+        for i in range(count):
+            a[i] += b[i]
+        self.wire[dst_off:dst_off + nb] = a.tobytes()
+
+    def reduce_copy_add_f32(self, dst_off, rx_off, keep_mv, count):
+        import array
+        nb = count * 4
+        a = array.array("f")
+        b = array.array("f")
+        a.frombytes(keep_mv)
+        b.frombytes(self.wire[rx_off:rx_off + nb])
+        for i in range(count):
+            a[i] += b[i]
+        out = a.tobytes()
+        keep_mv[:] = out
+        self.wire[dst_off:dst_off + nb] = out
+
     def connect(self, peer_gid_hex, peer_qp, peer_psn, mtu_enum,
                 peer_rkey, peer_vaddr, self_psn=0, sgid_index=0):
         self.calls.append(("connect", peer_qp, mtu_enum))
@@ -373,6 +552,7 @@ class FakeShim:
         self.qp_state = "RTS"
 
     def close(self):
+        _release_views(self._views)
         self.closed = True
 
 
@@ -401,8 +581,8 @@ class RoceLink:
                      "path_mtu": path_mtu, "gid_index": self.gid_index}
 
     def connect(self, peer):
-        if int(peer.get("buf_len") or 0) < self.buf_len:
-            raise RoceUnavailable("peer buffer %s too small for %d bytes"
+        if int(peer.get("buf_len") or 0) != self.buf_len:
+            raise RoceUnavailable("peer buffer %s mismatches local %d bytes"
                                   % (peer.get("buf_len"), self.buf_len))
         mtu_enum = MTU_ENUM.get(int(peer.get("path_mtu") or 1024), 3)
         self.shim.connect(peer["gid"], int(peer["qp_num"]),
@@ -451,11 +631,13 @@ class RoceLink:
                 # chunk (the last one too: go's caller closes the shim the
                 # moment send_file returns, which would kill an in-flight
                 # ack otherwise).
+                t_wait = time.monotonic()
                 while struct.unpack("<I", self.shim.read(
                         self.ack_off, 4))[0] != seq:
-                    if time.monotonic() > deadline:
+                    now = time.monotonic()
+                    if now > deadline:
                         raise RoceUnavailable("receiver ack timeout")
-                    time.sleep(0.001)
+                    _spin_pause(now - t_wait)
         return sent
 
     def recv_file(self, dst_path, deadline_s=600.0, abort=None):
@@ -474,8 +656,10 @@ class RoceLink:
         self.shim.write_local(self.flag_off, struct.pack("<I", 0))
         os.makedirs(os.path.dirname(dst_path) or ".", exist_ok=True)
         with open(dst_path, "wb") as f:
+            t_wait = time.monotonic()
             while total is None or expect < total:
-                if time.monotonic() > deadline:
+                now = time.monotonic()
+                if now > deadline:
                     raise RoceUnavailable("chunk %d never arrived within %ss"
                                           % (expect, deadline_s))
                 consumed = struct.unpack("<I",
@@ -483,8 +667,9 @@ class RoceLink:
                 if consumed != expect + COMMIT_STEP:
                     if abort is not None and abort.is_set():
                         raise RoceUnavailable("hop aborted")
-                    time.sleep(0.001)
+                    _spin_pause(now - t_wait)
                     continue
+                t_wait = time.monotonic()
                 head = self.shim.read(0, FRAME_HEAD.size)
                 payload, _seq, total = unframe_chunk(
                     head + self.shim.read(FRAME_HEAD.size,
@@ -499,6 +684,260 @@ class RoceLink:
                                       struct.pack("<I", expect))
                 self.shim.post_write_to(self.ack_off, self.ack_off, 4)
         return written
+
+
+def _spin_pause(elapsed_s):
+    """Adaptive wait for RoceLink file hops: avoid sleeping 1 ms on sub-100 us
+    RoCE completions while yielding CPU if a peer stalls."""
+    if elapsed_s < 0.0005:
+        return
+    if elapsed_s < 0.005:
+        time.sleep(0.0001)
+    else:
+        time.sleep(0.001)
+
+
+def _buf_ptr_keepalive(mv):
+    """Return (void_ptr_int, keepalive_obj) for a 1-D byte memoryview or None.
+    Zero-copy for writable C-contiguous buffers and whole bytes objects."""
+    if mv is None:
+        return 0, None
+    n = len(mv)
+    if n == 0:
+        return 0, None
+    if not mv.readonly and mv.c_contiguous:
+        arr = (ctypes.c_char * n).from_buffer(mv)
+        return ctypes.addressof(arr), arr
+    if isinstance(mv.obj, bytes) and mv.c_contiguous and len(mv.obj) == n:
+        cp = ctypes.c_char_p(mv.obj)
+        return ctypes.cast(cp, ctypes.c_void_p).value, (cp, mv.obj)
+    raw = mv.tobytes()
+    cp = ctypes.c_char_p(raw)
+    return ctypes.cast(cp, ctypes.c_void_p).value, (cp, raw)
+
+
+def _writable_buf_ptr_keepalive(mv):
+    """Return (void_ptr_int, keepalive_obj) for a writable C-contiguous
+    memoryview. Rejects read-only or non-contiguous views so C kernels never
+    mutate immutable Python objects or write into discarded temp copies."""
+    if mv is None:
+        return 0, None
+    if mv.readonly:
+        raise TypeError("writable buffer required")
+    if not mv.c_contiguous:
+        raise ValueError("C-contiguous buffer required")
+    n = len(mv)
+    if n == 0:
+        return 0, None
+    arr = (ctypes.c_char * n).from_buffer(mv)
+    return ctypes.addressof(arr), arr
+
+
+def _align64(n):
+    return (n + 63) & ~63
+
+
+class RoceTensorChannel:
+    """Persistent in-memory RoCEv2 tensor & ring-allreduce channel over Shim
+    (Linux libibverbs / macOS MelonDMA) or FakeShim.
+
+    Registered MR layout (symmetric on both peers, double-buffered so back-to-
+    back exchanges never overwrite an unread peer buffer with zero extra ACKs):
+      tx_slots[0]: [0, slot_stride)
+      tx_slots[1]: [slot_stride, 2 * slot_stride)
+      rx_slots[0]: [2 * slot_stride, 3 * slot_stride)
+      rx_slots[1]: [3 * slot_stride, 4 * slot_stride)
+      ack_off:     [4 * slot_stride, 4 * slot_stride + 8)
+    Each slot reserves [0, max_bytes) for payload and a disjoint 8-byte
+    completion flag at fixed offset flag_rel = _align64(max_bytes).
+    Per-side monotonic sequence counters advance on every op, so both peers
+    must issue ops in paired lockstep order. Zero-copy views returned by
+    tx_view()/rx_view() or copy=False are valid only while open and are
+    released on close().
+    """
+
+    def __init__(self, shim, max_bytes=16 << 20, path_mtu=1024,
+                 gid_index=None, local_ip=None):
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        self.shim = shim
+        self.max_bytes = int(max_bytes)
+        # Keep each slot's 8-byte completion flag strictly outside [0, max_bytes)
+        # so variable-size payloads can never alias a prior transfer's payload.
+        self.flag_rel = _align64(self.max_bytes)
+        self.slot_stride = self.flag_rel + 64
+        self.tx_slots = (0, self.slot_stride)
+        self.rx_slots = (2 * self.slot_stride, 3 * self.slot_stride)
+        self.ack_off = 4 * self.slot_stride
+        self.buf_len = self.ack_off + 64
+        self.connected = False
+        self._seq = 0
+
+        shim.register(self.buf_len)
+        self.gid_index = resolve_gid_index(shim, local_ip=local_ip,
+                                           explicit=gid_index)
+        gid = shim.gid(_PORT, self.gid_index)
+        if not gid:
+            raise RoceUnavailable("no GID at port %d index %d"
+                                  % (_PORT, self.gid_index))
+        self.info = {
+            "gid": gid,
+            "qp_num": shim.qp_num(),
+            "psn": shim.psn(),
+            "rkey": shim.rkey(),
+            "vaddr": shim.vaddr(),
+            "buf_len": shim.buf_len(),
+            "max_bytes": self.max_bytes,
+            "flag_rel": self.flag_rel,
+            "path_mtu": int(path_mtu or 1024),
+            "gid_index": self.gid_index,
+        }
+
+    def connect(self, peer):
+        if int(peer.get("buf_len") or 0) != self.buf_len:
+            raise RoceUnavailable("peer buffer %s mismatches local %d bytes"
+                                  % (peer.get("buf_len"), self.buf_len))
+        if peer.get("flag_rel") is not None and int(peer["flag_rel"]) != self.flag_rel:
+            raise RoceUnavailable("peer flag_rel %s mismatches local %d"
+                                  % (peer.get("flag_rel"), self.flag_rel))
+        mtu_enum = MTU_ENUM.get(int(peer.get("path_mtu") or 1024), 3)
+        self.shim.connect(peer["gid"], int(peer["qp_num"]),
+                          int(peer["psn"]), mtu_enum,
+                          int(peer["rkey"]), int(peer["vaddr"]),
+                          int(self.info["psn"]), int(self.gid_index))
+        self.connected = True
+
+    def _next_seq(self):
+        self._seq += 1
+        return self._seq
+
+    def tx_view(self, nbytes, slot=0):
+        if nbytes < 0 or nbytes > self.max_bytes:
+            raise ValueError("tensor size %d exceeds max_bytes %d"
+                             % (nbytes, self.max_bytes))
+        return self.shim.buffer_view(self.tx_slots[slot & 1], nbytes)
+
+    def rx_view(self, nbytes, slot=0):
+        if nbytes < 0 or nbytes > self.max_bytes:
+            raise ValueError("tensor size %d exceeds max_bytes %d"
+                             % (nbytes, self.max_bytes))
+        return self.shim.buffer_view(self.rx_slots[slot & 1], nbytes)
+
+    def send_tensor(self, data, timeout_s=10.0, wait_ack=True):
+        """Send an in-memory tensor payload (bytes/bytearray/memoryview) over
+        one RDMA WRITE. Uses double-buffered slots keyed on seq&1."""
+        if not self.connected:
+            raise RoceUnavailable("channel not connected")
+        mv = memoryview(data)
+        if mv.ndim != 1 or mv.format != "B":
+            mv = mv.cast("B")
+        n = len(mv)
+        if n > self.max_bytes:
+            raise ValueError("tensor size %d exceeds max_bytes %d"
+                             % (n, self.max_bytes))
+        seq = self._next_seq()
+        slot = seq & 1
+        self.shim.send_tensor(
+            self.tx_slots[slot], self.rx_slots[slot],
+            self.ack_off if wait_ack else None, self.flag_rel,
+            n, seq, int(timeout_s * 1_000_000), src=mv)
+        return n
+
+    def recv_tensor(self, nbytes, timeout_s=10.0, send_ack=True, copy=True):
+        """Receive one in-memory tensor payload of nbytes. Returns bytes when
+        copy=True or a zero-copy memoryview into the registered MR otherwise."""
+        if not self.connected:
+            raise RoceUnavailable("channel not connected")
+        if nbytes < 0 or nbytes > self.max_bytes:
+            raise ValueError("tensor size %d exceeds max_bytes %d"
+                             % (nbytes, self.max_bytes))
+        seq = self._next_seq()
+        slot = seq & 1
+        self.shim.recv_tensor(
+            self.rx_slots[slot],
+            self.ack_off if send_ack else None, self.flag_rel,
+            nbytes, seq, int(timeout_s * 1_000_000))
+        view = self.rx_view(nbytes, slot)
+        return view.tobytes() if copy else view
+
+    def exchange_tensor(self, data, timeout_s=10.0, copy=True):
+        """Simultaneous bidirectional RDMA tensor swap in one C call (the core
+        primitive for distributed LLM activation/KV handoff and ring steps)."""
+        if not self.connected:
+            raise RoceUnavailable("channel not connected")
+        mv = memoryview(data)
+        if mv.ndim != 1 or mv.format != "B":
+            mv = mv.cast("B")
+        n = len(mv)
+        if n > self.max_bytes:
+            raise ValueError("tensor size %d exceeds max_bytes %d"
+                             % (n, self.max_bytes))
+        seq = self._next_seq()
+        slot = seq & 1
+        self.shim.exchange_buf(
+            self.tx_slots[slot], self.rx_slots[slot], self.flag_rel,
+            n, seq, int(timeout_s * 1_000_000), src=mv)
+        view = self.rx_view(n, slot)
+        return view.tobytes() if copy else view
+
+    def ring_allreduce_f32(self, buf, rank, timeout_s=10.0):
+        """Exact 2-rank float32 ring-allreduce (sum) in-place on `buf`.
+        Step 1 (scatter-reduce): rank 0 sends half[1] & reduces half[0],
+        rank 1 sends half[0] & reduces half[1] via simultaneous RDMA exchange
+        plus in-MR float32 vector add.
+        Step 2 (allgather): each rank exchanges its reduced half so both ranks
+        finish with bit-identical float32 sums across all elements."""
+        if not self.connected:
+            raise RoceUnavailable("channel not connected")
+        if rank not in (0, 1):
+            raise ValueError("2-node ring_allreduce_f32 expects rank 0 or 1")
+        mv = memoryview(buf)
+        if mv.readonly:
+            raise TypeError("ring_allreduce_f32 requires a writable buffer")
+        if not mv.c_contiguous:
+            raise ValueError("ring_allreduce_f32 requires a C-contiguous buffer")
+        if mv.ndim != 1 or mv.format != "B":
+            mv = mv.cast("B")
+        total_bytes = len(mv)
+        if total_bytes == 0:
+            return
+        if total_bytes % 8 != 0:
+            raise ValueError("ring_allreduce_f32 requires a multiple of 8 bytes "
+                             "(even count of float32 elements), got %d"
+                             % total_bytes)
+        half = total_bytes // 2
+        if half > self.max_bytes:
+            raise ValueError("half-tensor %d exceeds max_bytes %d"
+                             % (half, self.max_bytes))
+        timeout_us = int(timeout_s * 1_000_000)
+        send_slice = (half, total_bytes) if rank == 0 else (0, half)
+        keep_slice = (0, half) if rank == 0 else (half, total_bytes)
+
+        # Step 1: scatter-reduce — pipelined copy+RDMA swap of peer's half
+        seq1 = self._next_seq()
+        slot1 = seq1 & 1
+        self.shim.exchange_buf(
+            self.tx_slots[slot1], self.rx_slots[slot1], self.flag_rel,
+            half, seq1, timeout_us, src=mv[send_slice[0]:send_slice[1]])
+
+        # Fused single-pass float32 add: keep += rx[slot1] and write tx[slot2]
+        seq2 = self._next_seq()
+        slot2 = seq2 & 1
+        keep_mv = mv[keep_slice[0]:keep_slice[1]]
+        self.shim.reduce_copy_add_f32(
+            self.tx_slots[slot2], self.rx_slots[slot1], keep_mv, half // 4)
+
+        # Step 2: allgather — zero-copy RDMA swap (tx[slot2] already in MR)
+        self.shim.exchange_buf(
+            self.tx_slots[slot2], self.rx_slots[slot2], self.flag_rel,
+            half, seq2, timeout_us)
+
+        # Write peer's reduced half into caller's send_slice (keep_slice done!)
+        mv[send_slice[0]:send_slice[1]] = self.rx_view(half, slot2)
+
+    def close(self):
+        self.connected = False
+        self.shim.close()
 
 
 def roce_kv_transport(route, src, dst, loader=None):
