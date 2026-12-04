@@ -77,26 +77,51 @@ def _recv_json_line(sock):
     return json.loads(b"".join(chunks).decode("utf-8"))
 
 
-def _add_f32_inplace(dst_ba, src_ba, shim=None):
-    """Add float32 arrays dst_ba += src_ba using the same C kernel as RoCE when
-    available so TCP vs RoCE ring-allreduce A/B isolates transport only."""
-    count = len(dst_ba) // 4
-    if shim is not None and hasattr(shim, "lib") and hasattr(
-            shim.lib, "roce_shim_add_f32_buf"):
-        fn = shim.lib.roce_shim_add_f32_buf
+_C_ADD_SYMS = {
+    roce_transport.DTYPE_F32: ("roce_shim_add_f32_buf", 4),
+    roce_transport.DTYPE_BF16: ("roce_shim_add_bf16_buf", 2),
+    roce_transport.DTYPE_F16: ("roce_shim_add_f16_buf", 2),
+}
+
+
+def _add_typed_inplace(dst_buf, src_ba, dtype_code, shim_or_lib=None):
+    """Add dst_buf += src_ba in-place using the exact same C fp32-accumulate
+    RNE kernel as RoCE when libroce_shim is available so TCP vs RoCE allreduce
+    A/B isolates transport only and produces bit-identical results."""
+    sym, elem = _C_ADD_SYMS[dtype_code]
+    nbytes = len(dst_buf)
+    count = nbytes // elem
+    lib = getattr(shim_or_lib, "lib", shim_or_lib)
+    if lib is not None and hasattr(lib, sym):
+        fn = getattr(lib, sym)
         fn.restype = None
         fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
-        d_arr = (ctypes.c_ubyte * len(dst_ba)).from_buffer(dst_ba)
+        d_arr = (ctypes.c_ubyte * nbytes).from_buffer(dst_buf)
         s_arr = (ctypes.c_ubyte * len(src_ba)).from_buffer(src_ba)
         fn(ctypes.addressof(d_arr), ctypes.addressof(s_arr), count)
         return
-    a = array.array("f")
-    b = array.array("f")
-    a.frombytes(dst_ba)
-    b.frombytes(src_ba)
-    for i in range(count):
-        a[i] += b[i]
-    dst_ba[:] = a.tobytes()
+    if dtype_code == roce_transport.DTYPE_F32:
+        a = array.array("f")
+        b = array.array("f")
+        a.frombytes(dst_buf)
+        b.frombytes(src_ba)
+        for i in range(count):
+            a[i] += b[i]
+        dst_buf[:] = a.tobytes()
+    elif dtype_code == roce_transport.DTYPE_BF16:
+        dst_buf[:] = roce_transport._add_bf16_bytes_py(
+            bytes(dst_buf), bytes(src_ba))
+    elif dtype_code == roce_transport.DTYPE_F16:
+        dst_buf[:] = roce_transport._add_f16_bytes_py(
+            bytes(dst_buf), bytes(src_ba))
+    else:
+        raise ValueError("unsupported dtype_code %r" % (dtype_code,))
+
+
+def _add_f32_inplace(dst_ba, src_ba, shim=None):
+    """Add float32 arrays dst_ba += src_ba using the same C kernel as RoCE when
+    available so TCP vs RoCE ring-allreduce A/B isolates transport only."""
+    _add_typed_inplace(dst_ba, src_ba, roce_transport.DTYPE_F32, shim)
 
 
 class TcpTensorChannel:
@@ -112,6 +137,9 @@ class TcpTensorChannel:
         except OSError:
             pass
         self._shim = shim_for_reduce
+        self._lib = (getattr(shim_for_reduce, "lib", shim_for_reduce)
+                     if shim_for_reduce is not None
+                     else roce_transport.load_shim_lib())
         self._ack = bytearray(8)
 
     def send_tensor(self, data, wait_ack=True):
@@ -147,20 +175,33 @@ class TcpTensorChannel:
         if err:
             raise err[0]
 
-    def ring_allreduce_f32(self, buf, rank):
-        """Exact 2-rank float32 ring-allreduce over persistent TCP."""
+    def _allreduce_typed(self, buf, rank, dtype_code, elem_bytes, name,
+                         direct_threshold=roce_transport.ALLREDUCE_DIRECT_THRESHOLD):
+        if rank not in (0, 1):
+            raise ValueError("2-node %s expects rank 0 or 1" % name)
         mv = memoryview(buf)
         if mv.readonly:
-            raise TypeError("ring_allreduce_f32 requires a writable buffer")
+            raise TypeError("%s requires a writable buffer" % name)
         if not mv.c_contiguous:
-            raise ValueError("ring_allreduce_f32 requires a C-contiguous buffer")
+            raise ValueError("%s requires a C-contiguous buffer" % name)
         if mv.ndim != 1 or mv.format != "B":
             mv = mv.cast("B")
         total_bytes = len(mv)
         if total_bytes == 0:
             return
-        if total_bytes % 8 != 0:
-            raise ValueError("ring_allreduce_f32 requires multiple of 8 bytes")
+        min_step = 2 * elem_bytes
+        if total_bytes % min_step != 0:
+            raise ValueError("%s requires a multiple of %d bytes "
+                             "(even count of elements), got %d"
+                             % (name, min_step, total_bytes))
+
+        # Match RoCE's 1-RTT direct exchange fast-path for small TP tensors
+        if total_bytes <= direct_threshold:
+            rx = bytearray(total_bytes)
+            self.exchange_tensor_into(mv, rx)
+            _add_typed_inplace(mv, rx, dtype_code, self._lib)
+            return
+
         half = total_bytes // 2
         send_slice = (half, total_bytes) if rank == 0 else (0, half)
         keep_slice = (0, half) if rank == 0 else (half, total_bytes)
@@ -169,13 +210,34 @@ class TcpTensorChannel:
         self.exchange_tensor_into(mv[send_slice[0]:send_slice[1]], rx1)
 
         keep_ba = bytearray(mv[keep_slice[0]:keep_slice[1]])
-        _add_f32_inplace(keep_ba, rx1, self._shim)
+        _add_typed_inplace(keep_ba, rx1, dtype_code, self._lib)
 
         rx2 = bytearray(half)
         self.exchange_tensor_into(keep_ba, rx2)
 
         mv[keep_slice[0]:keep_slice[1]] = keep_ba
         mv[send_slice[0]:send_slice[1]] = rx2
+
+    def ring_allreduce_f32(self, buf, rank,
+                           direct_threshold=roce_transport.ALLREDUCE_DIRECT_THRESHOLD):
+        """Exact 2-rank float32 allreduce over persistent TCP."""
+        self._allreduce_typed(buf, rank, roce_transport.DTYPE_F32, 4,
+                              "ring_allreduce_f32",
+                              direct_threshold=direct_threshold)
+
+    def ring_allreduce_bf16(self, buf, rank,
+                            direct_threshold=roce_transport.ALLREDUCE_DIRECT_THRESHOLD):
+        """Exact 2-rank bfloat16 allreduce (fp32-accumulate RNE) over TCP."""
+        self._allreduce_typed(buf, rank, roce_transport.DTYPE_BF16, 2,
+                              "ring_allreduce_bf16",
+                              direct_threshold=direct_threshold)
+
+    def ring_allreduce_f16(self, buf, rank,
+                           direct_threshold=roce_transport.ALLREDUCE_DIRECT_THRESHOLD):
+        """Exact 2-rank float16 allreduce (fp32-accumulate RNE) over TCP."""
+        self._allreduce_typed(buf, rank, roce_transport.DTYPE_F16, 2,
+                              "ring_allreduce_f16",
+                              direct_threshold=direct_threshold)
 
 
 def _make_f32_pattern(nbytes, val):

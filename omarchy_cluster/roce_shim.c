@@ -850,6 +850,252 @@ void roce_shim_add_f32_buf(float *dst, const float *src, size_t count)
         dst[i] += src[i];
 }
 
+/* Portable IEEE-754 round-to-nearest-even bfloat16 <-> float32 helpers. */
+static inline float bf16_to_f32(uint16_t b)
+{
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+static inline uint16_t f32_to_bf16(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u)
+        return (uint16_t)((u >> 16) | 0x0040u);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+/* Portable IEEE-754 binary16 round-to-nearest-even float16 <-> float32 helpers. */
+static inline float f16_to_f32(uint16_t h)
+{
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t u;
+    if (exp == 0) {
+        if (mant == 0) {
+            u = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x03FFu;
+            u = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7F800000u | (mant ? ((mant << 13) | 0x00400000u) : 0u);
+    } else {
+        u = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+static inline uint16_t f32_to_f16(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    uint32_t exp = (u >> 23) & 0xFFu;
+    uint32_t mant = u & 0x007FFFFFu;
+    if (exp == 255u) {
+        if (mant == 0)
+            return (uint16_t)(sign | 0x7C00u);
+        return (uint16_t)(sign | 0x7E00u | (mant >> 13));
+    }
+    int32_t new_exp = (int32_t)exp - 127 + 15;
+    if (new_exp >= 31)
+        return (uint16_t)(sign | 0x7C00u);
+    if (new_exp <= 0) {
+        if (new_exp < -10)
+            return (uint16_t)sign;
+        mant |= 0x00800000u;
+        uint32_t shift = (uint32_t)(14 - new_exp);
+        uint32_t round_bit = 1u << (shift - 1u);
+        uint32_t sticky = mant & (round_bit - 1u);
+        uint32_t res = mant >> shift;
+        if ((mant & round_bit) && (sticky || (res & 1u)))
+            res++;
+        return (uint16_t)(sign | res);
+    }
+    uint32_t res = ((uint32_t)new_exp << 10) | (mant >> 13);
+    uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u)))
+        res++;
+    return (uint16_t)(sign | res);
+}
+
+void roce_shim_add_bf16_buf(uint16_t *dst, const uint16_t *src, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        dst[i] = f32_to_bf16(bf16_to_f32(dst[i]) + bf16_to_f32(src[i]));
+}
+
+void roce_shim_add_f16_buf(uint16_t *dst, const uint16_t *src, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        dst[i] = f32_to_f16(f16_to_f32(dst[i]) + f16_to_f32(src[i]));
+}
+
+/* Fused single-pass bfloat16 scatter-reduce kernel: fp32 accumulate in C,
+ * writing the rounded bf16 sum to BOTH keep_buf and MR dst_off. */
+int32_t roce_shim_reduce_copy_add_bf16(int32_t h, size_t dst_off,
+                                       size_t rx_off, uint16_t *keep_buf,
+                                       size_t count)
+{
+    struct shim_ctx *g = ctx_take(h);
+    if (!g)
+        return -4;
+    size_t bytes = count * sizeof(uint16_t);
+    if (!g->buf || (!keep_buf && count > 0) ||
+        (count > 0 && bytes / sizeof(uint16_t) != count) ||
+        !range_ok(g->len, dst_off, bytes) ||
+        !range_ok(g->len, rx_off, bytes)) {
+        ctx_put();
+        return -6;
+    }
+    uint16_t *dst = (uint16_t *)((char *)g->buf + dst_off);
+    const uint16_t *rx = (const uint16_t *)((char *)g->buf + rx_off);
+    for (size_t i = 0; i < count; i++) {
+        uint16_t s = f32_to_bf16(bf16_to_f32(keep_buf[i]) + bf16_to_f32(rx[i]));
+        keep_buf[i] = s;
+        dst[i] = s;
+    }
+    ctx_put();
+    return 0;
+}
+
+/* Fused single-pass float16 scatter-reduce kernel: fp32 accumulate in C,
+ * writing the rounded f16 sum to BOTH keep_buf and MR dst_off. */
+int32_t roce_shim_reduce_copy_add_f16(int32_t h, size_t dst_off,
+                                      size_t rx_off, uint16_t *keep_buf,
+                                      size_t count)
+{
+    struct shim_ctx *g = ctx_take(h);
+    if (!g)
+        return -4;
+    size_t bytes = count * sizeof(uint16_t);
+    if (!g->buf || (!keep_buf && count > 0) ||
+        (count > 0 && bytes / sizeof(uint16_t) != count) ||
+        !range_ok(g->len, dst_off, bytes) ||
+        !range_ok(g->len, rx_off, bytes)) {
+        ctx_put();
+        return -6;
+    }
+    uint16_t *dst = (uint16_t *)((char *)g->buf + dst_off);
+    const uint16_t *rx = (const uint16_t *)((char *)g->buf + rx_off);
+    for (size_t i = 0; i < count; i++) {
+        uint16_t s = f32_to_f16(f16_to_f32(keep_buf[i]) + f16_to_f32(rx[i]));
+        keep_buf[i] = s;
+        dst[i] = s;
+    }
+    ctx_put();
+    return 0;
+}
+
+/* Single-RTT fused RDMA exchange + in-place reduction for latency-bound
+ * tensor-parallel activations (<= 32 KiB, e.g. 5-16 KiB per decoder layer).
+ * dtype_code: 0 = float32, 1 = bfloat16 (fp32 accum), 2 = float16 (fp32 accum).
+ * Cuts per-layer TP collective latency in half (1 RDMA RTT instead of 2) with
+ * zero extra Python FFI calls or MR view allocations. */
+int32_t roce_shim_exchange_reduce(int32_t h, size_t tx_off, size_t rx_off,
+                                  size_t flag_rel, void *buf, size_t count,
+                                  int32_t dtype_code, uint64_t seq,
+                                  uint64_t timeout_us)
+{
+    size_t elem_size;
+    if (dtype_code == 0)
+        elem_size = sizeof(float);
+    else if (dtype_code == 1 || dtype_code == 2)
+        elem_size = sizeof(uint16_t);
+    else
+        return -6;
+    size_t payload_bytes = count * elem_size;
+    if (seq == 0 || (!buf && count > 0) ||
+        (count > 0 && payload_bytes / elem_size != count) ||
+        flag_rel < payload_bytes || (flag_rel & 7u) != 0)
+        return -6;
+
+    struct shim_ctx *g = ctx_take(h);
+    if (!g)
+        return -4;
+    if (!g->buf || !g->qp || !g->mr || !g->cq ||
+        !range_ok(g->len, tx_off, flag_rel + sizeof(uint64_t)) ||
+        !range_ok(g->len, rx_off, flag_rel + sizeof(uint64_t))) {
+        ctx_put();
+        return -6;
+    }
+    int32_t prc = post_write_pipelined_locked(g, rx_off, tx_off, buf,
+                                              payload_bytes, flag_rel, seq);
+    if (prc != 0) {
+        ctx_put();
+        return prc;
+    }
+    uint64_t t0 = monotonic_us();
+    int tx_done = 0, rx_done = 0;
+    for (;;) {
+        uint64_t *rx_flag = (uint64_t *)((char *)g->buf + rx_off + flag_rel);
+        for (int burst = 0; burst < 64; burst++) {
+            if (!tx_done) {
+                struct ibv_wc wc;
+                int c = ibv_poll_cq(g->cq, 1, &wc);
+                if (c < 0) {
+                    ctx_put();
+                    return -2;
+                }
+                if (c == 1) {
+                    if (wc.status != IBV_WC_SUCCESS) {
+                        ctx_put();
+                        return (int32_t)wc.status;
+                    }
+                    tx_done = 1;
+                }
+            }
+            if (!rx_done && __atomic_load_n(rx_flag, __ATOMIC_ACQUIRE) == seq)
+                rx_done = 1;
+            if (tx_done && rx_done) {
+                if (dtype_code == 0) {
+                    roce_shim_add_f32_buf(
+                        (float *)buf,
+                        (const float *)((char *)g->buf + rx_off), count);
+                } else if (dtype_code == 1) {
+                    roce_shim_add_bf16_buf(
+                        (uint16_t *)buf,
+                        (const uint16_t *)((char *)g->buf + rx_off), count);
+                } else {
+                    roce_shim_add_f16_buf(
+                        (uint16_t *)buf,
+                        (const uint16_t *)((char *)g->buf + rx_off), count);
+                }
+                ctx_put();
+                return 0;
+            }
+            cpu_relax();
+        }
+        ctx_put();
+        uint64_t elapsed = monotonic_us() - t0;
+        if (elapsed >= timeout_us)
+            return -5;
+        if (elapsed >= ROCE_SHIM_SPIN_US)
+            usleep(ROCE_SHIM_BACKOFF_US);
+        g = ctx_take(h);
+        if (!g)
+            return -4;
+        if (!g->buf || !g->cq) {
+            ctx_put();
+            return -4;
+        }
+    }
+}
+
 static int32_t close_internal(int32_t h, int detach_buf, void **out_buf)
 {
     struct shim_ctx *g;
