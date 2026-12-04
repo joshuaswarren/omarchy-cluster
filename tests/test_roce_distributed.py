@@ -455,11 +455,14 @@ def test_share_token_supports_explicit_tensor_parallel_rank_and_size(monkeypatch
             return _FakeArray(self.vals[sl])
 
     gathered = []
+    evaled = []
+    dep_args = []
     fake_mx = types.SimpleNamespace(
         float32="f32",
         int32="i32",
         zeros=lambda shape, _dt=None: _FakeArray([0.0] * shape[-1]),
-        depends=lambda a, _b: a,
+        depends=lambda a, b: (dep_args.append(b) or a),
+        eval=lambda x: evaled.append(x),
         distributed=types.SimpleNamespace(
             all_gather=lambda x: (gathered.append(x.vals) or _FakeArray([42.0, 0.0]))
         ),
@@ -482,10 +485,11 @@ def test_share_token_supports_explicit_tensor_parallel_rank_and_size(monkeypatch
     m1 = _TPModel()
     rank_mod._share_token(m1, eager=True, rank=1, size=2)
     assert m1.omarchy_follow is True and callable(m1.omarchy_follow_sampler)
-    tok1 = m1.omarchy_follow_sampler(None)
-    assert tok1.vals == [42.0]
-    dummy = m1.lm_head(_FakeArray([1.0, 2.0]))
-    assert dummy.shape == (1,)
+    h_in = _FakeArray([1.0, 2.0])
+    dummy = m1.lm_head(h_in)
+    assert dummy.shape == (1,) and dep_args[-1] is h_in
+    tok1 = m1.omarchy_follow_sampler(dummy)
+    assert tok1.vals == [42.0] and evaled == [dummy]
 
 
 def test_parallel_mode_validation(monkeypatch):
@@ -497,5 +501,214 @@ def test_parallel_mode_validation(monkeypatch):
         rank_mod._parallel_mode({"parallel": "invalid"})
 
 
+@pytest.mark.parametrize("mode", ["auto", "tcp"])
+def test_connect_rejects_parallel_mode_mismatch_fast(mode):
+    """Bootstrap handshake fails fast on pipeline vs tensor mismatch instead
+    of hanging until collective timeout."""
+    port = _free_port()
+    out0, out1 = {}, {}
+    s0, s1 = _paired_fakeshims()
+
+    def run0():
+        try:
+            out0["g"] = roce_distributed.connect_distributed_group(
+                rank=0, host="127.0.0.1", port=port, transport=mode,
+                parallel="tensor", connect_wait_s=5.0,
+                shim_loader=(lambda: s0) if mode == "auto" else None)
+        except BaseException as e:
+            out0["err"] = e
+
+    def run1():
+        try:
+            out1["g"] = roce_distributed.connect_distributed_group(
+                rank=1, host="127.0.0.1", port=port, transport=mode,
+                parallel="pipeline", connect_wait_s=5.0,
+                shim_loader=(lambda: s1) if mode == "auto" else None)
+        except BaseException as e:
+            out1["err"] = e
+
+    t0 = threading.Thread(target=run0)
+    t1 = threading.Thread(target=run1)
+    t0.start()
+    t1.start()
+    t0.join(timeout=5.0)
+    t1.join(timeout=5.0)
+    assert isinstance(out0.get("err"), ValueError)
+    assert isinstance(out1.get("err"), ValueError)
+    assert "parallel mode mismatch" in str(out0["err"])
+    assert "parallel mode mismatch" in str(out1["err"])
+    if mode == "auto":
+        assert s0.closed and s1.closed
+
+
+def test_native_backend_routing_stats_seq_sync_and_kill_switch(monkeypatch):
+    """TensorDistributedGroup delegates MLX GPU all_sum to _roce_mlx when
+    available, merges native stats, syncs seq around Python collectives, and
+    honors OMARCHY_ROCE_NATIVE=0."""
+    synced = []
+
+    class _FakeNative:
+        def __init__(self, start_seq=0):
+            self.seq = start_seq
+            self.closed = False
+            self.calls = 0
+
+        def all_sum(self, x):
+            self.calls += 1
+            self.seq += 1
+            return x
+
+        def get_seq(self):
+            return self.seq
+
+        def set_seq(self, s):
+            self.seq = s
+
+        def stats(self):
+            return {"all_sums": self.calls, "bytes_sent": self.calls * 16,
+                    "bytes_recv": self.calls * 16, "comm_us": 25.0 * self.calls}
+
+        def check_error(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    fake_native_box = []
+
+    fake_ext = types.SimpleNamespace(
+        BACKEND="mock-gpu",
+        make_tcp_backend=lambda _fd, _sp, _r, _mb, _dt: (
+            fake_native_box.append(_FakeNative()) or fake_native_box[-1]),
+    )
+    fake_mx = types.SimpleNamespace(
+        bfloat16="bf16", float16="f16", float32="f32", cpu="CPU",
+        synchronize=lambda: synced.append(True),
+    )
+
+    class _FakeMxArray:
+        dtype = "bf16"
+        nbytes = 16
+        shape = (8,)
+
+    monkeypatch.setattr(roce_distributed, "_load_native_mlx_ext", lambda: fake_ext)
+    monkeypatch.setattr(roce_distributed, "_is_mx_array", lambda x: isinstance(x, _FakeMxArray))
+    monkeypatch.setattr(roce_distributed, "_mx_module", lambda: fake_mx)
+
+    out0, out1 = _connect_pair("tcp", "tcp", max_bytes=256)
+    g0, g1 = out0["g"], out1["g"]
+    assert g0.native_backend == "mock-gpu" and g1.native_backend == "mock-gpu"
+
+    arr = _FakeMxArray()
+    assert g0.all_sum(arr) is arr
+    assert g0.all_sum(arr) is arr
+    snap = g0.stats.snapshot()
+    assert snap["all_sums"] == 2 and snap["bytes_sent"] == 32 and snap["comm_us"] == 50.0
+
+    # Synchronous Python collective triggers mx.synchronize() before wire I/O
+    ag0, ag1 = [], []
+    t0 = threading.Thread(target=lambda: ag0.append(g0.all_gather(b"AA")))
+    t1 = threading.Thread(target=lambda: ag1.append(g1.all_gather(b"BB")))
+    t0.start()
+    t1.start()
+    t0.join(timeout=5.0)
+    t1.join(timeout=5.0)
+    assert synced == [True]
+    assert bytes(ag0[0]) == b"AABB"
+
+    g0.close()
+    g1.close()
+    assert all(n.closed for n in fake_native_box)
+
+    # OMARCHY_ROCE_NATIVE=0 disables native ext cleanly
+    monkeypatch.undo()
+    monkeypatch.setenv("OMARCHY_ROCE_NATIVE", "0")
+    assert roce_distributed._load_native_mlx_ext() is None
+
+
+def test_native_sync_method_preferred_over_default_stream_sync(monkeypatch):
+    """When _roce_mlx exposes native.sync(), _sync_native_before_py_locked
+    calls it so thread-local streams (e.g. mlx_lm generation_stream) are
+    synchronized before Python collectives touch the shared RoCE/TCP wire."""
+    events = []
+
+    class _FakeNativeWithSync:
+        def __init__(self):
+            self.seq = 5
+
+        def all_sum(self, x):
+            self.seq += 1
+            return x
+
+        def sync(self):
+            events.append("native.sync")
+
+        def get_seq(self):
+            return self.seq
+
+        def set_seq(self, s):
+            self.seq = s
+
+        def stats(self):
+            return {"all_sums": 1, "bytes_sent": 16,
+                    "bytes_recv": 16, "comm_us": 10.0}
+
+        def check_error(self):
+            events.append("check_error")
+
+        def close(self):
+            pass
+
+    class _FakeMxArray:
+        dtype = "bf16"
+        nbytes = 16
+        shape = (8,)
+
+    fake_ext = types.SimpleNamespace(
+        BACKEND="mock-sync",
+        make_tcp_backend=lambda _fd, _sp, _r, _mb, _dt: _FakeNativeWithSync(),
+    )
+    fake_mx = types.SimpleNamespace(
+        bfloat16="bf16", float16="f16", float32="f32", cpu="CPU",
+        synchronize=lambda: events.append("mx.synchronize"),
+    )
+    monkeypatch.setattr(roce_distributed, "_load_native_mlx_ext", lambda: fake_ext)
+    monkeypatch.setattr(roce_distributed, "_is_mx_array", lambda x: isinstance(x, _FakeMxArray))
+    monkeypatch.setattr(roce_distributed, "_mx_module", lambda: fake_mx)
+
+    out0, out1 = _connect_pair("tcp", "tcp", max_bytes=256)
+    g0, g1 = out0["g"], out1["g"]
+    g0.all_sum(_FakeMxArray())
+    t0 = threading.Thread(target=lambda: g0.all_gather(b"AA"))
+    t1 = threading.Thread(target=lambda: g1.all_gather(b"BB"))
+    t0.start()
+    t1.start()
+    t0.join(timeout=5.0)
+    t1.join(timeout=5.0)
+    assert events == ["native.sync"]
+    g0.close()
+    g1.close()
+
+
+def test_configure_tp_gpu_env_defaults_on_linux_and_respects_overrides(monkeypatch):
+    monkeypatch.setattr(rank_mod.sys, "platform", "linux")
+    monkeypatch.delenv("MLX_MAX_OPS_PER_BUFFER", raising=False)
+    monkeypatch.delenv("MLX_MAX_MB_PER_BUFFER", raising=False)
+    monkeypatch.delenv("OMARCHY_ROCE_NATIVE", raising=False)
+
+    rank_mod._configure_tp_gpu_env({"parallel": "pipeline", "transport": "auto"})
+    assert "MLX_MAX_OPS_PER_BUFFER" not in rank_mod.os.environ
+
+    rank_mod._configure_tp_gpu_env({"parallel": "tensor", "transport": "mlx-ring"})
+    assert "MLX_MAX_OPS_PER_BUFFER" not in rank_mod.os.environ
+
+    rank_mod._configure_tp_gpu_env({"parallel": "tensor", "transport": "auto"})
+    assert rank_mod.os.environ["MLX_MAX_OPS_PER_BUFFER"] == "1000"
+    assert rank_mod.os.environ["MLX_MAX_MB_PER_BUFFER"] == "512"
+
+    # Explicit env override is preserved
+    monkeypatch.setenv("MLX_MAX_OPS_PER_BUFFER", "42")
+    rank_mod._configure_tp_gpu_env({"parallel": "tensor", "transport": "roce"})
+    assert rank_mod.os.environ["MLX_MAX_OPS_PER_BUFFER"] == "42"
 
 

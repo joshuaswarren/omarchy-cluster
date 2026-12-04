@@ -23,6 +23,7 @@ import os
 import queue
 import secrets
 import struct
+import sys
 import threading
 import time
 import urllib.request
@@ -185,6 +186,26 @@ def _parallel_mode(dist_cfg=None):
         raise ValueError("unknown parallel mode %r (expected pipeline|tensor)"
                          % (mode,))
     return mode
+
+
+def _configure_tp_gpu_env(dist_cfg=None):
+    """Avoid small per-graph op splits on Linux CUDA (e.g. cc 1210 default 20
+    ops/graph) during native tensor-parallel execution so all layers in a
+    decode step stay in one CUDA graph with minimal lockstep boundary stalls.
+    Explicit user env vars always take precedence."""
+    if sys.platform != "linux":
+        return
+    if _parallel_mode(dist_cfg) != "tensor":
+        return
+    transport = (dist_cfg or {}).get("transport") or os.environ.get(
+        "OMARCHY_RANK_TRANSPORT", "mlx-ring")
+    if transport == "mlx-ring":
+        return
+    if os.environ.get("OMARCHY_ROCE_NATIVE", "1").strip().lower() in (
+            "0", "false", "no", "off"):
+        return
+    os.environ.setdefault("MLX_MAX_OPS_PER_BUFFER", "1000")
+    os.environ.setdefault("MLX_MAX_MB_PER_BUFFER", "512")
 
 
 def _sharded_load(model_ref, group, counts=None):
@@ -577,9 +598,13 @@ def _share_token(model, eager=False, rank=None, size=None):
     model.omarchy_follow = True
     if eager:
         def dummy_head(h):
-            return mx.zeros(h.shape[:-1] + (1,), mx.float32)
+            # Tie dummy output to h so lazy GPU-stream all_sums in layers 0..N-1
+            # still evaluate on follower ranks before token all_gather.
+            return mx.depends(mx.zeros(h.shape[:-1] + (1,), mx.float32), h)
 
-        def follow_sampler(_logprobs):
+        def follow_sampler(logprobs):
+            if logprobs is not None:
+                mx.eval(logprobs)
             return gather(mx.zeros((1,), mx.float32))[:1].astype(mx.int32)
 
         model.omarchy_follow_sampler = follow_sampler
@@ -650,6 +675,7 @@ def _init_group(mx, dist_cfg=None, world=2):
         host=host,
         port=port,
         transport=transport,
+        parallel=_parallel_mode(cfg),
         max_bytes=int(cfg.get("max_bytes") or (16 << 20)),
         path_mtu=int(cfg.get("path_mtu") or 1024),
         gid_index=cfg.get("gid_index"),
@@ -667,14 +693,16 @@ def _init_group(mx, dist_cfg=None, world=2):
 def rank1_worker(model_ref, engine, counts=None, dist_cfg=None, world=2):
     """rank 1: poll rank0's engine for prompts and run the identical
     stream_generate so the distributed collectives stay in lockstep."""
+    _configure_tp_gpu_env(dist_cfg)
     import mlx.core as mx
 
     parallel = _parallel_mode(dist_cfg)
     group, cleanup = _init_group(mx, dist_cfg, world=world)
     try:
-        print("rank 1 ring: rank=%d size=%d device=%s transport=%s parallel=%s"
+        print("rank 1 ring: rank=%d size=%d device=%s transport=%s parallel=%s native=%s"
               % (group.rank(), group.size(), mx.default_device(),
-                 getattr(group, "transport_name", "mlx-ring"), parallel), flush=True)
+                 getattr(group, "transport_name", "mlx-ring"), parallel,
+                 getattr(group, "native_backend", None)), flush=True)
         if parallel == "tensor":
             model, tokenizer = _tensor_parallel_load(model_ref, group)
             print("rank %d tensor_parallel_load done: %s (%d layers sharded across %d ranks), active %.3f GB, peak %.3f GB" % (
@@ -847,6 +875,7 @@ class Engine:
 
     def _boot(self):
         try:
+            _configure_tp_gpu_env(self.dist_cfg)
             import mlx.core as mx
             # world 1: plain full-model load. mlx ring cannot self-connect and
             # sharded_load insists on a group; a replica needs neither. Lazy, so a
@@ -877,11 +906,14 @@ class Engine:
                 if group.size() != self.world:
                     raise RuntimeError("ring size %d != %d" % (group.size(), self.world))
                 tr_name = getattr(group, "transport_name", "mlx-ring")
+                nb_name = getattr(group, "native_backend", None)
                 with self._status_lock:
                     self._status["transport"] = tr_name
                     self._status["parallel"] = parallel
-                print("rank 0 ring: rank=%d size=%d device=%s transport=%s parallel=%s"
-                      % (group.rank(), group.size(), mx.default_device(), tr_name, parallel), flush=True)
+                    self._status["native_backend"] = nb_name
+                print("rank 0 ring: rank=%d size=%d device=%s transport=%s parallel=%s native=%s"
+                      % (group.rank(), group.size(), mx.default_device(),
+                         tr_name, parallel, nb_name), flush=True)
                 if parallel == "tensor":
                     self.model, self.tok = _tensor_parallel_load(self.model_ref, group)
                     print("rank 0 tensor_parallel_load done: %s (%d layers sharded across %d ranks), active %.3f GB, peak %.3f GB" % (
@@ -1232,6 +1264,7 @@ def main(argv=None):
             "max_bytes": args.roce_max_bytes,
             "device": None if args.device == "default" else args.device,
         }
+    _configure_tp_gpu_env(dist_cfg)
     if args.rank == 0:
         serve_engine(args.model, world, args.engine_port, counts, dist_cfg=dist_cfg)
     else:
