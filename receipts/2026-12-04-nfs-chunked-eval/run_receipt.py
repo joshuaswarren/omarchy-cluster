@@ -1,17 +1,24 @@
-"""Runtime receipt for PR #202 ask: _pipeline_load over NFS with per-chunk evals (w7K CHANGES 6be8a6f).
+"""Runtime receipt for PR #202: _pipeline_load over NFS with per-chunk evals.
 
-Runs ON the Mac Studio node, against a checkpoint on a read-only NFS mount (the QNAP Public
-share at /Volumes/QNAP-Public; spark's /mnt/offload export is the other staged option). Loads
-the checkpoint through the real rank._pipeline_load (the PR's chunked-eval path), wraps mx.eval
-to time every chunk, and reports per-chunk seconds and bytes.
-A whole-stage single mx.eval is what timed out over NFS (kIOGPUCommandBufferCallbackErrorTimeout);
-the receipt shows the fixed path completing with layer-sized buffers.
+Runs on an Apple Silicon Mac (Metal), against a checkpoint on a read-only NFS
+mount. Loads the checkpoint through the real rank._pipeline_load (the PR's
+chunked-eval path), wraps mx.eval to time every chunk, and reports per-chunk
+seconds and bytes. A whole-stage single mx.eval is what timed out over NFS
+(kIOGPUCommandBufferCallbackErrorTimeout); the receipt shows the fixed path
+completing with layer-sized buffers.
+
+Usage: run_receipt.py <model-dir-on-nfs-mount>
+Expects this script's parent directory to also hold the omarchy_cluster package.
 """
 import json
+import os
 import sys
 import time
 
-sys.path.insert(0, "/Users/joshuawarren/scratch/wFR-receipt")
+_root = os.path.dirname(os.path.abspath(__file__))
+while not os.path.isdir(os.path.join(_root, "omarchy_cluster")) and _root != os.path.dirname(_root):
+    _root = os.path.dirname(_root)
+sys.path.insert(0, _root)
 
 import mlx.core as mx
 
