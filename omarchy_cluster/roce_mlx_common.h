@@ -184,6 +184,9 @@ class RoceMlxChannel {
     }
     int one = 1;
     ::setsockopt(tcp_fd_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    ::setsockopt(tcp_fd_, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     if (!shim_path.empty()) {
       load_shim_syms(shim_path, /*required=*/false);
     }
@@ -198,6 +201,7 @@ class RoceMlxChannel {
     bool expected = false;
     if (!closed_.compare_exchange_strong(expected, true)) return;
     if (tcp_fd_ >= 0) {
+      ::shutdown(tcp_fd_, SHUT_RDWR);
       ::close(tcp_fd_);
       tcp_fd_ = -1;
     }
@@ -356,8 +360,13 @@ class RoceMlxChannel {
 
   void send_all_tcp(const char* ptr, size_t n) {
     size_t sent = 0;
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
     while (sent < n) {
-      ssize_t rc = ::send(tcp_fd_, ptr + sent, n - sent, 0);
+      ssize_t rc = ::send(tcp_fd_, ptr + sent, n - sent, flags);
       if (rc < 0) {
         if (errno == EINTR) continue;
         throw std::runtime_error("TCP send failed");
@@ -387,15 +396,23 @@ class RoceMlxChannel {
       return;
     }
     std::exception_ptr tx_err;
+    std::exception_ptr rx_err;
     std::thread tx([&]() {
       try {
         send_all_tcp(src, n);
       } catch (...) {
         tx_err = std::current_exception();
+        ::shutdown(tcp_fd_, SHUT_RDWR);
       }
     });
-    recv_exact_tcp(dst, n);
+    try {
+      recv_exact_tcp(dst, n);
+    } catch (...) {
+      rx_err = std::current_exception();
+      ::shutdown(tcp_fd_, SHUT_RDWR);
+    }
     tx.join();
+    if (rx_err) std::rethrow_exception(rx_err);
     if (tx_err) std::rethrow_exception(tx_err);
   }
 
