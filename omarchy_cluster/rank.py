@@ -164,6 +164,13 @@ def _tensor_parallel_load(model_ref, group):
             "model %s (%s) does not implement tensor-parallel .shard(group)"
             % (model_ref, type(model).__name__))
     model.shard(group)
+    if os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") == "1":
+        if hasattr(model, "mtp") and model.mtp is not None:
+            model.mtp = None
+        if (hasattr(model.model, "hyper_connection_mixer") and
+                getattr(model.model, "pipeline_rank", 0) <
+                getattr(model.model, "pipeline_size", 1) - 1):
+            model.model.embed_tokens = None
     for chunk in _parameter_eval_chunks(tree_flatten(model.parameters())):
         mx.eval(chunk)
     tokenizer = load_tokenizer(
@@ -321,6 +328,13 @@ def _pipeline_load(model_ref, group):
     enable_pipeline_layers(model)
     model.model.pipeline(group)
     _check_rank_files(path, len(model.model.layers), model.model.start_idx, model.model.end_idx)
+    if os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") == "1":
+        if hasattr(model, "mtp") and model.mtp is not None:
+            model.mtp = None
+        if (hasattr(model.model, "hyper_connection_mixer") and
+                getattr(model.model, "pipeline_rank", 0) <
+                getattr(model.model, "pipeline_size", 1) - 1):
+            model.model.embed_tokens = None
     for chunk in _parameter_eval_chunks(tree_flatten(model.parameters())):
         mx.eval(chunk)
     tokenizer = load_tokenizer(Path(path), {"trust_remote_code": True}, eos_token_ids=config.get("eos_token_id"))
@@ -578,25 +592,30 @@ def _share_token(model, eager=False, rank=None, size=None):
     evaluate it). For eager transports (``eager=True``, e.g. RoCEv2/TCP),
     follower ranks run ``all_gather`` inside ``omarchy_follow_sampler`` so
     prefill chunks never trigger an unmatched collective and followers also
-    skip the full-vocab projection."""
+    skip the full-vocab projection (except when ``lm_head`` itself is
+    tensor-sharded via ``sharding_group`` and runs ``gather_last_axis`` on
+    every rank)."""
     import mlx.core as mx
+    lm = getattr(model, "language_model", model)
+    inner = getattr(lm, "model", lm)
     if size is None:
-        size = getattr(model.model, "pipeline_size", 1)
+        size = getattr(inner, "pipeline_size", 1)
     if rank is None:
-        rank = getattr(model.model, "pipeline_rank", 0)
+        rank = getattr(inner, "pipeline_rank", 0)
     if size == 1:
         return
-    tied = "lm_head" not in model  # tied embeddings: logits come from embed_tokens.as_linear
+    tied = "lm_head" not in lm  # tied embeddings: logits come from embed_tokens.as_linear
+    sharded_head = getattr(lm, "sharding_group", None) is not None
     gather = mx.distributed.all_gather  # bound now: _stream's timing must not force it during prefill
     if rank == 0:
-        if eager:
+        if eager or sharded_head:
             model.omarchy_share = lambda y: mx.depends(
                 y, gather(y.reshape((1,)).astype(mx.float32)))
         else:
             model.omarchy_share = lambda y: mx.depends(y, gather(y.astype(mx.float32)))
         return
     model.omarchy_follow = True
-    if eager:
+    if eager or sharded_head:
         def dummy_head(h):
             # Tie dummy output to h so lazy GPU-stream all_sums in layers 0..N-1
             # still evaluate on follower ranks before token all_gather.
@@ -608,12 +627,13 @@ def _share_token(model, eager=False, rank=None, size=None):
             return gather(mx.zeros((1,), mx.float32))[:1].astype(mx.int32)
 
         model.omarchy_follow_sampler = follow_sampler
-        if tied:
-            model.model.embed_tokens.as_linear = dummy_head
-        else:
-            model.lm_head = dummy_head
+        if not sharded_head:
+            if tied:
+                inner.embed_tokens.as_linear = dummy_head
+            else:
+                lm.lm_head = dummy_head
         return
-    vocab = model.model.embed_tokens.weight.shape[0] if tied else model.lm_head.weight.shape[0]
+    vocab = inner.embed_tokens.weight.shape[0] if tied else lm.lm_head.weight.shape[0]
 
     def head(h):
         # depends: keep this collective after the forward's all_gather of h
@@ -621,9 +641,9 @@ def _share_token(model, eager=False, rank=None, size=None):
         hot = (mx.arange(vocab) == tok.astype(mx.int32)).astype(mx.float32)
         return mx.broadcast_to(hot, h.shape[:-1] + (vocab,))
     if tied:
-        model.model.embed_tokens.as_linear = head
+        inner.embed_tokens.as_linear = head
     else:
-        model.lm_head = head
+        lm.lm_head = head
 
 
 def _init_ring(mx, wait_s=1800, pause_s=2.0):

@@ -98,7 +98,7 @@ L_IN:
   add.s64 %rd12, %rd1, %rd11;
   ld.global.u32 %r3, [%rd12];
   add.s64 %rd12, %rd3, %rd11;
-  st.global.u32 [%rd12], %r3;
+  st.global.wt.u32 [%rd12], %r3;
   add.u64 %rd10, %rd10, %rd9;
   bra L_IN;
 
@@ -112,7 +112,7 @@ L_IN_B:
   add.s64 %rd12, %rd1, %rd10;
   ld.global.u8 %rs0, [%rd12];
   add.s64 %rd12, %rd3, %rd10;
-  st.global.u8 [%rd12], %rs0;
+  st.global.wt.u8 [%rd12], %rs0;
   add.u64 %rd10, %rd10, 1;
   bra L_IN_B;
 
@@ -144,7 +144,7 @@ L_OUT:
   @%p1 bra L_OUT_TAIL;
   shl.b64 %rd11, %rd10, 2;
   add.s64 %rd12, %rd3, %rd11;
-  ld.global.u32 %r3, [%rd12];
+  ld.global.cv.u32 %r3, [%rd12];
   add.s64 %rd12, %rd2, %rd11;
   st.global.u32 [%rd12], %r3;
   add.u64 %rd10, %rd10, %rd9;
@@ -157,7 +157,7 @@ L_OUT_B:
   setp.ge.u64 %p5, %rd10, %rd4;
   @%p5 bra L_OUT_DONE;
   add.s64 %rd12, %rd3, %rd10;
-  ld.global.u8 %rs1, [%rd12];
+  ld.global.cv.u8 %rs1, [%rd12];
   add.s64 %rd12, %rd2, %rd10;
   st.global.u8 [%rd12], %rs1;
   add.u64 %rd10, %rd10, 1;
