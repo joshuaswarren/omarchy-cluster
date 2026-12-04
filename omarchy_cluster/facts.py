@@ -157,6 +157,40 @@ def memory_free_bytes():
     return 0
 
 
+def gpu_client_budget_bytes(drm_root="/sys/class/drm"):
+    """Bytes this process may still commit on the GPU, or None where no per-client limit applies (macOS, NVIDIA,
+    a kernel without the gpu_memory file). The linux-aurora kernel refuses a Honeykrisp client's allocation once
+    it holds client_limit bytes even when MemAvailable is larger (VK_ERROR_OUT_OF_DEVICE_MEMORY), so a budget is
+    the limit less what the process already holds (user_committed). client_limit 0 means the kernel sets no limit;
+    a render node without the file belongs to another driver, so the scan goes on."""
+    try:
+        nodes = sorted(os.listdir(drm_root))
+    except OSError:
+        return None
+    for name in nodes:
+        if not name.startswith("renderD"):
+            continue
+        try:
+            with open(os.path.join(drm_root, name, "device", "gpu_memory")) as f:
+                values = {k: v.strip() for k, _, v in (line.partition(" ") for line in f)}
+        except OSError:
+            continue
+        limit = values.get("client_limit", "")
+        if not limit.isdigit() or int(limit) == 0:
+            continue
+        held = values.get("user_committed", "0")
+        return max(int(limit) - (int(held) if held.isdigit() else 0), 0)
+    return None
+
+
+def memory_budget_bytes():
+    """Free memory a GPU allocation may actually use: MemAvailable, or less where the kernel caps one client's
+    GPU memory below it (gpu_client_budget_bytes). The rank budgets layers and streamed experts against this."""
+    free = memory_free_bytes()
+    client = gpu_client_budget_bytes()
+    return min(free, client) if client is not None else free
+
+
 def gpu_backend():
     """metal on macOS; on Linux: cuda (NVIDIA), vulkan (any ICD), else none."""
     if platform.system() == "Darwin":

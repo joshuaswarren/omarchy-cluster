@@ -172,7 +172,7 @@ def _stream_short_layers(inner, model_ref):
     from . import experts, facts, planner
     info = _split_info(model_ref)
     held = [layer for layer in inner.layers if layer is not None]
-    free = facts.memory_free_bytes()
+    free = facts.memory_budget_bytes()
     if not info.get("stream") or not info.get("weight_map") or len(held) <= planner.max_layers(free, info):
         return 0
     # The tables this rank holds come out of the budget (ErgoModel.pipeline prunes the others with
@@ -221,6 +221,19 @@ def _check_rank_files(path, n_layers, start, end):
         raise FileNotFoundError("this rank's shard files are not on disk: %s" % absent)
 
 
+def _parameter_eval_chunks(params):
+    """A parameter tree as per-layer eval chunks, non-layer parameters (embedding, head, norms) first. One
+    mx.eval over a whole 600 GiB pipeline stage issues one Metal command buffer that reads every shard file;
+    over NFS that buffer outlives the GPU's command timeout (kIOGPUCommandBufferCallbackErrorTimeout), while a
+    layer-sized buffer finishes fast."""
+    import re
+    groups = {}
+    for key, weight in params:
+        m = re.search(r"layers\.(\d+)\.", key)
+        groups.setdefault(int(m.group(1)) if m else -1, []).append(weight)
+    return [groups[i] for i in sorted(groups)]
+
+
 def _pipeline_load(model_ref, group):
     """mlx-lm's sharded_load for a model on local disk, without its shard-file choice. Before mlx-lm 0.32 that choice
     looks the model's parameter names up in the index, so a checkpoint in its own tensor names (Ergo's released
@@ -230,6 +243,7 @@ def _pipeline_load(model_ref, group):
     from pathlib import Path
 
     import mlx.core as mx
+    from mlx.utils import tree_flatten
     from mlx_lm.utils import load_model, load_tokenizer, sharded_load
     from . import planner
     path = planner.find_model_path(model_ref)
@@ -238,7 +252,8 @@ def _pipeline_load(model_ref, group):
     model, config = load_model(Path(path), lazy=True, strict=False)
     model.model.pipeline(group)
     _check_rank_files(path, len(model.model.layers), model.model.start_idx, model.model.end_idx)
-    mx.eval(model.parameters())
+    for chunk in _parameter_eval_chunks(tree_flatten(model.parameters())):
+        mx.eval(chunk)
     tokenizer = load_tokenizer(Path(path), {"trust_remote_code": True}, eos_token_ids=config.get("eos_token_id"))
     mx.eval(mx.distributed.all_sum(mx.array(1.0), stream=mx.cpu))  # the same barrier sharded_load ends with
     return model, tokenizer
@@ -353,7 +368,7 @@ def _measured_split(model_ref, group):
     import mlx.core as mx
     from . import facts, planner
     info = _split_info(model_ref)
-    cap = planner.max_layers(facts.memory_free_bytes(), info)
+    cap = planner.max_layers(facts.memory_budget_bytes(), info)
     # time the layers from the config alone (shapes and quantisation, no weight files): a rank holds only its own shards
     cfg_dir = _config_only_dir(info["path"])
     try:
