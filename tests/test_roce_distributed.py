@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import array
 import socket
+import sys
 import threading
 import types
 
@@ -710,5 +711,142 @@ def test_configure_tp_gpu_env_defaults_on_linux_and_respects_overrides(monkeypat
     monkeypatch.setenv("MLX_MAX_OPS_PER_BUFFER", "42")
     rank_mod._configure_tp_gpu_env({"parallel": "tensor", "transport": "roce"})
     assert rank_mod.os.environ["MLX_MAX_OPS_PER_BUFFER"] == "42"
+
+
+def test_share_token_preserves_sharded_vlm_lm_head(monkeypatch):
+    """VLM-wrapped models (e.g. qwen3_5) with language_model.sharding_group
+    run gather_last_axis on lm_head across every rank, so follower ranks must
+    keep lm_head intact while still syncing rank-0's sampled token."""
+    evaled = []
+
+    class _FakeArr:
+        def __init__(self, vals, shape=(1,)):
+            self.vals = list(vals)
+            self.shape = shape
+
+        def reshape(self, shape):
+            return _FakeArr(self.vals, shape)
+
+        def astype(self, _dt):
+            return self
+
+        def __getitem__(self, sl):
+            return _FakeArr(self.vals[sl])
+
+    fake_mx = types.SimpleNamespace(
+        float32="f32", int32="i32",
+        zeros=lambda shape, _dt: _FakeArr([0.0], shape),
+        eval=lambda x: evaled.append(x),
+        depends=lambda a, _b: a,
+        distributed=types.SimpleNamespace(
+            all_gather=lambda x: _FakeArr([77.0, 0.0], (2,)),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+
+    orig_head = object()
+
+    class _FakeLM(dict):
+        def __init__(self):
+            super().__init__(lm_head=orig_head)
+            self.lm_head = orig_head
+            self.sharding_group = object()
+            self.model = types.SimpleNamespace(pipeline_rank=1, pipeline_size=2)
+
+    m1 = types.SimpleNamespace(language_model=_FakeLM())
+    rank_mod._share_token(m1, eager=True, rank=1, size=2)
+    assert m1.omarchy_follow is True
+    assert m1.language_model.lm_head is orig_head
+    lp = _FakeArr([1.0], (1, 10))
+    tok = m1.omarchy_follow_sampler(lp)
+    assert evaled == [lp] and tok.vals == [77.0]
+
+
+def test_enable_pipeline_layers_supports_hc_qwen4_model(monkeypatch):
+    """enable_pipeline_layers wraps hyper-connection multi-stream models
+    (layers + embed_tokens + hyper_connection_mixer + hc) with PipelineMixin
+    and routes asymmetric first/last stages across recv_like/send/all_gather."""
+    calls = []
+
+    class _FakeArr:
+        def __init__(self, shape, dtype="bf16", tag=""):
+            self.shape = shape
+            self.dtype = dtype
+            self.tag = tag
+
+        def __getitem__(self, sl):
+            return _FakeArr(self.shape, self.dtype, self.tag + "[sl]")
+
+    class _FakePipelineMixin:
+        def pipeline(self, g):
+            self.pipeline_rank = g.rank()
+            self.pipeline_size = g.size()
+            self.start_idx = 0
+            self.end_idx = len(self.layers)
+
+        @property
+        def pipeline_layers(self):
+            return [l for l in self.layers if l is not None]
+
+    fake_mx = types.SimpleNamespace(
+        zeros=lambda shape, dtype=None: _FakeArr(shape, dtype, "zeros"),
+        tile=lambda x, reps: _FakeArr((x.shape[0], x.shape[1], x.shape[2] * reps[2]), x.dtype, "tiled"),
+        depends=lambda a, _b: a,
+        distributed=types.SimpleNamespace(
+            recv_like=lambda tpl, src: (calls.append(("recv_like", src, tpl.shape)) or _FakeArr(tpl.shape, tpl.dtype, "recvd")),
+            send=lambda h, dst: (calls.append(("send", dst, h.shape)) or h),
+            all_gather=lambda h: (calls.append(("all_gather", h.shape)) or h),
+        ),
+    )
+    fake_base = types.SimpleNamespace(
+        create_attention_mask=lambda h, cache=None: "fa_mask",
+        create_ssm_mask=lambda h, cache=None: "ssm_mask",
+    )
+    fake_pipe = types.SimpleNamespace(PipelineMixin=_FakePipelineMixin)
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setitem(sys.modules, "mlx_lm", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mlx_lm.models", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.base", fake_base)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.pipeline", fake_pipe)
+
+    class _Layer:
+        def __init__(self, idx, ltype):
+            self.idx = idx
+            self.layer_type = ltype
+
+        def __call__(self, h, mask=None, conv_mask=None, cache=None, ids=None):
+            calls.append(("layer", self.idx, mask, conv_mask))
+            return h
+
+    class _HCInner:
+        def __init__(self):
+            self.hc = 4
+            self.embed_tokens = types.SimpleNamespace(
+                weight=_FakeArr((100, 16), "bf16"),
+                __call__=lambda ids: _FakeArr((ids.shape[0], ids.shape[1], 16), "bf16", "emb"),
+            )
+            self.layers = [_Layer(0, "linear_attention"), _Layer(1, "full_attention")]
+            self.hyper_connection_mixer = lambda h: _FakeArr((h.shape[0], h.shape[1], 16), h.dtype, "mixed")
+
+    class _HCOuter:
+        def __init__(self):
+            self.args = types.SimpleNamespace(text=types.SimpleNamespace(hidden_size=16))
+            self.model = _HCInner()
+
+    # Last stage (rank 0, layers [1] only, embed_tokens pruned to None!)
+    m0 = roce_distributed.enable_pipeline_layers(_HCOuter())
+    m0.model.pipeline_rank = 0
+    m0.model.pipeline_size = 2
+    m0.model.layers = [None, m0.model.layers[1]]
+    m0.model.embed_tokens = None
+    assert len(m0.layers) == 1
+    out0 = m0.model(_FakeArr((1, 3), "i32"), cache=[None])
+    assert out0.tag == "mixed"
+    assert ("recv_like", 1, (1, 3, 64)) in calls
+    assert ("layer", 1, "fa_mask", None) in calls
+    assert ("all_gather", (1, 3, 64)) in calls
+
 
 

@@ -728,15 +728,21 @@ def enable_pipeline_layers(model):
     Models that already inherit ``PipelineMixin`` (e.g. DeepSeek-V3, GLM-4 MoE,
     Ministral-3, Ergo, Muse Spark) are returned untouched. Standard transformer
     models with ``model.model.{layers, embed_tokens, norm}`` (e.g. Qwen3,
-    Qwen2, Llama) get dynamically mixed with ``PipelineMixin`` forward
+    Qwen2, Llama) and multi-stream hyper-connection models with
+    ``model.model.{layers, embed_tokens, hyper_connection_mixer, hc}`` (e.g.
+    Qwen4Exp / Qwen4-MoE) get dynamically mixed with ``PipelineMixin`` forward
     semantics so they can run pipeline-parallel across hosts without modifying
     upstream ``mlx-lm``.
     """
     inner = getattr(model, "model", None)
     if inner is None or hasattr(inner, "pipeline"):
         return model
-    if not (hasattr(inner, "layers") and hasattr(inner, "embed_tokens")
-            and hasattr(inner, "norm")):
+    is_standard = (hasattr(inner, "layers") and hasattr(inner, "embed_tokens")
+                   and hasattr(inner, "norm"))
+    is_hc = (hasattr(inner, "layers") and hasattr(inner, "embed_tokens")
+             and hasattr(inner, "hyper_connection_mixer")
+             and hasattr(inner, "hc"))
+    if not (is_standard or is_hc):
         return model
 
     import mlx.core as mx
@@ -744,7 +750,109 @@ def enable_pipeline_layers(model):
     from mlx_lm.models.pipeline import PipelineMixin
 
     inner_cls = type(inner)
-    if inner_cls not in _PIPELINED_INNER_CACHE:
+    if is_hc:
+        from mlx_lm.models.base import create_ssm_mask
+        if inner_cls not in _PIPELINED_INNER_CACHE:
+            class _PipelinedHCInner(PipelineMixin, inner_cls):
+                def __call__(self, ids, cache=None, input_embeddings=None):
+                    pipeline_rank = self.pipeline_rank
+                    pipeline_size = self.pipeline_size
+                    held = self.pipeline_layers
+                    if cache is None:
+                        cache = [None] * len(held)
+                    else:
+                        cache = cache[: len(held)]
+
+                    if pipeline_rank == pipeline_size - 1:
+                        h = (self.embed_tokens(ids)
+                             if input_embeddings is None
+                             else input_embeddings)
+                        h = mx.tile(h, (1, 1, self.hc))
+                    else:
+                        h_shape = (
+                            (input_embeddings.shape[0],
+                             input_embeddings.shape[1],
+                             self.hc * self._pipeline_hidden_size)
+                            if input_embeddings is not None else
+                            (ids.shape[0], ids.shape[1],
+                             self.hc * self._pipeline_hidden_size)
+                        )
+                        h = mx.distributed.recv_like(
+                            mx.zeros(h_shape, dtype=self._pipeline_act_dtype),
+                            pipeline_rank + 1,
+                        )
+
+                    fa_idx = next(
+                        (i for i, l in enumerate(held)
+                         if getattr(l, "layer_type", None) == "full_attention"),
+                        None,
+                    )
+                    la_idx = next(
+                        (i for i, l in enumerate(held)
+                         if getattr(l, "layer_type", None) == "linear_attention"),
+                        None,
+                    )
+                    mask = (
+                        create_attention_mask(
+                            h,
+                            cache=(cache[fa_idx][0]
+                                   if cache[fa_idx] is not None else None),
+                        )
+                        if fa_idx is not None else None
+                    )
+                    conv_mask = (
+                        create_ssm_mask(h, cache=cache[la_idx])
+                        if la_idx is not None else None
+                    )
+
+                    for layer, c in zip(held, cache):
+                        h = layer(h, mask=mask, conv_mask=conv_mask,
+                                  cache=c, ids=ids)
+
+                    if pipeline_rank != 0:
+                        h = mx.distributed.send(
+                            h, (pipeline_rank - 1) % pipeline_size)
+                        if cache and cache[-1] is not None:
+                            last = cache[-1]
+                            if (hasattr(last, "keys") and
+                                    last.keys is not None):
+                                last.keys = mx.depends(last.keys, h)
+                            elif hasattr(last, "caches") and last.caches:
+                                c0 = last.caches[0]
+                                if (hasattr(c0, "keys") and
+                                        c0.keys is not None):
+                                    c0.keys = mx.depends(c0.keys, h)
+                            elif (hasattr(last, "__getitem__") and
+                                    hasattr(last, "__setitem__")):
+                                try:
+                                    c0 = last[0]
+                                except (IndexError, KeyError, TypeError):
+                                    c0 = None
+                                if c0 is not None:
+                                    if (hasattr(c0, "keys") and
+                                            c0.keys is not None):
+                                        c0.keys = mx.depends(c0.keys, h)
+                                    else:
+                                        last[0] = mx.depends(c0, h)
+                    if pipeline_size > 1:
+                        h = mx.distributed.all_gather(h)[: h.shape[0]]
+                    return self.hyper_connection_mixer(h)
+
+            _PipelinedHCInner.__name__ = "Pipelined" + inner_cls.__name__
+            _PIPELINED_INNER_CACHE[inner_cls] = _PipelinedHCInner
+
+        emb = inner.embed_tokens
+        text_args = getattr(getattr(model, "args", None), "text", None)
+        if text_args is not None and hasattr(text_args, "hidden_size"):
+            inner._pipeline_hidden_size = int(text_args.hidden_size)
+        elif hasattr(emb, "scales"):
+            inner._pipeline_hidden_size = (
+                int(emb.weight.shape[-1]) * 32 // int(getattr(emb, "bits", 4)))
+        else:
+            inner._pipeline_hidden_size = int(emb.weight.shape[-1])
+        inner._pipeline_act_dtype = (
+            emb.scales.dtype if hasattr(emb, "scales") else emb.weight.dtype)
+    elif inner_cls not in _PIPELINED_INNER_CACHE:
         class _PipelinedInner(PipelineMixin, inner_cls):
             def __call__(self, inputs, cache=None, input_embeddings=None):
                 h = (input_embeddings if input_embeddings is not None
