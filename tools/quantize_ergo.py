@@ -34,6 +34,7 @@ BITS_ROUTED = 3
 EXPERT_SLICE = 16  # experts per dequantize chunk; bounds peak RSS to ~2 GB
 
 ROUTED = {"mlp.switch_mlp.fc1", "mlp.switch_mlp.fc2"}
+# indexed by the sanitized suffix below; kept alongside AFFINE_4BIT for the config map
 AFFINE_4BIT = ("self_attn.qkv_proj", "self_attn.o_proj", "mlp.shared_experts.up_proj",
                "mlp.shared_experts.down_proj", "mlp.up_proj", "mlp.down_proj",
                "embed_tokens", "lm_head")
@@ -111,7 +112,7 @@ def classify(sanitized_key):
     """Sanitized model.* weight key -> ('routed'|'affine'|None, module path)."""
     m = re.match(r"^(model\.layers\.\d+)\.(.+)\.weight$", sanitized_key)
     if m and m.group(2) in ROUTED:
-        return "routed", "%s.%s" % (m.group(1), ROUTED[m.group(2)])
+        return "routed", "%s.%s" % (m.group(1), m.group(2))
     stem = sanitized_key[: -len(".weight")] if sanitized_key.endswith(".weight") else None
     if stem:
         rest = re.sub(r"^model\.layers\.\d+\.", "", stem)
