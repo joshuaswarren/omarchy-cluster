@@ -12,6 +12,7 @@ from __future__ import annotations
 import array
 import errno
 import json
+import os
 import socket
 import threading
 import time
@@ -22,8 +23,9 @@ from . import roce_bench, roce_transport
 class DistributedStats:
     """Per-rank wire telemetry counters for distributed collectives."""
 
-    def __init__(self, transport):
+    def __init__(self, transport, native_stats_fn=None):
         self.transport = transport
+        self._native_stats_fn = native_stats_fn
         self.sends = 0
         self.recvs = 0
         self.all_gathers = 0
@@ -33,22 +35,24 @@ class DistributedStats:
         self.comm_us = 0.0
 
     def snapshot(self):
+        ns = self._native_stats_fn() if self._native_stats_fn is not None else {}
         return {
             "transport": self.transport,
             "sends": self.sends,
             "recvs": self.recvs,
             "all_gathers": self.all_gathers,
-            "all_sums": self.all_sums,
-            "bytes_sent": self.bytes_sent,
-            "bytes_recv": self.bytes_recv,
-            "comm_us": self.comm_us,
+            "all_sums": self.all_sums + int(ns.get("all_sums", 0)),
+            "bytes_sent": self.bytes_sent + int(ns.get("bytes_sent", 0)),
+            "bytes_recv": self.bytes_recv + int(ns.get("bytes_recv", 0)),
+            "comm_us": self.comm_us + float(ns.get("comm_us", 0.0)),
         }
 
     def delta(self, prev):
-        sends = self.sends - prev["sends"]
-        recvs = self.recvs - prev["recvs"]
-        gathers = self.all_gathers - prev["all_gathers"]
-        sums = self.all_sums - prev["all_sums"]
+        cur = self.snapshot()
+        sends = cur["sends"] - prev["sends"]
+        recvs = cur["recvs"] - prev["recvs"]
+        gathers = cur["all_gathers"] - prev["all_gathers"]
+        sums = cur["all_sums"] - prev["all_sums"]
         return {
             "transport": self.transport,
             "ops": sends + recvs + gathers + sums,
@@ -56,9 +60,9 @@ class DistributedStats:
             "recvs": recvs,
             "all_gathers": gathers,
             "all_sums": sums,
-            "bytes_sent": self.bytes_sent - prev["bytes_sent"],
-            "bytes_recv": self.bytes_recv - prev["bytes_recv"],
-            "comm_ms": round((self.comm_us - prev["comm_us"]) / 1e3, 3),
+            "bytes_sent": cur["bytes_sent"] - prev["bytes_sent"],
+            "bytes_recv": cur["bytes_recv"] - prev["bytes_recv"],
+            "comm_ms": round((cur["comm_us"] - prev["comm_us"]) / 1e3, 3),
         }
 
 
@@ -147,9 +151,24 @@ def _is_float32_array(x):
     return _allreduce_dtype(x)[0] == "f32"
 
 
+def _load_native_mlx_ext():
+    """Load the optional native GPU-stream C++ MLX extension (_roce_mlx)
+    unless disabled via OMARCHY_ROCE_NATIVE=0."""
+    if os.environ.get("OMARCHY_ROCE_NATIVE", "1").strip().lower() in (
+            "0", "false", "no", "off"):
+        return None
+    try:
+        from . import _roce_mlx
+        return _roce_mlx
+    except Exception:  # noqa: BLE001
+        return None
+
+
 class TensorDistributedGroup:
     """2-rank distributed collective group backed by ``RoceTensorChannel`` or
-    ``TcpTensorChannel``.
+    ``TcpTensorChannel``, with optional native C++ GPU-stream ``all_sum``
+    acceleration via ``_roce_mlx`` (CUDA cuGraphAddHostNode / Metal
+    MTLSharedEvent).
 
     Implements the ``mx.distributed`` group & collective contract (``rank()``,
     ``size()``, ``send``, ``recv_like``, ``all_gather``, ``all_sum``) over one
@@ -158,7 +177,7 @@ class TensorDistributedGroup:
     """
 
     def __init__(self, channel, rank, transport_name="rocev2",
-                 max_bytes=None, timeout_s=30.0):
+                 max_bytes=None, timeout_s=30.0, native=True):
         if rank not in (0, 1):
             raise ValueError("2-node TensorDistributedGroup expects rank 0 or 1")
         self._channel = channel
@@ -170,7 +189,80 @@ class TensorDistributedGroup:
         self._timeout_s = float(timeout_s)
         self._lock = threading.Lock()
         self._closed = False
-        self.stats = DistributedStats(self.transport_name)
+        self._native = None
+        self._native_dirty = False
+        self.native_backend = None
+        if native:
+            self._attach_native()
+        self.stats = DistributedStats(
+            self.transport_name,
+            native_stats_fn=(self._native.stats
+                             if self._native is not None else None),
+        )
+
+    def _attach_native(self):
+        ext = _load_native_mlx_ext()
+        if ext is None:
+            return
+        shim_path = (os.environ.get("OMARCHY_ROCE_SHIM") or
+                     os.path.join(os.path.dirname(roce_transport.__file__),
+                                  "libroce_shim.so"))
+        direct_thr = min(roce_transport.ALLREDUCE_DIRECT_THRESHOLD,
+                         self._max_bytes)
+        try:
+            if self._is_roce:
+                shim = getattr(self._channel, "shim", None)
+                if (not isinstance(shim, roce_transport.Shim) or
+                        getattr(shim, "h", -1) < 0 or
+                        not os.path.exists(shim_path)):
+                    return
+                self._native = ext.make_roce_backend(
+                    shim_path,
+                    int(shim.h),
+                    self._rank,
+                    int(self._channel.tx_slots[0]),
+                    int(self._channel.tx_slots[1]),
+                    int(self._channel.rx_slots[0]),
+                    int(self._channel.rx_slots[1]),
+                    int(self._channel.flag_rel),
+                    int(self._max_bytes),
+                    int(direct_thr),
+                    int(self._timeout_s * 1_000_000),
+                    int(self._channel._seq),
+                )
+            else:
+                sock = getattr(self._channel, "sock", None)
+                if sock is None:
+                    return
+                self._native = ext.make_tcp_backend(
+                    int(sock.fileno()),
+                    shim_path if os.path.exists(shim_path) else "",
+                    self._rank,
+                    int(self._max_bytes),
+                    int(direct_thr),
+                )
+            self.native_backend = str(getattr(ext, "BACKEND", "native"))
+        except Exception as e:  # noqa: BLE001 - clean fallback to Python path
+            import sys
+            print("warning: _roce_mlx native attach failed (%s); falling back to Python"
+                  % (e,), file=sys.stderr, flush=True)
+            self._native = None
+            self.native_backend = None
+
+    def _sync_native_before_py_locked(self):
+        if self._native is not None and self._native_dirty:
+            if hasattr(self._native, "sync"):
+                self._native.sync()
+            else:
+                _mx_module().synchronize()
+                self._native.check_error()
+            if self._is_roce:
+                self._channel._seq = int(self._native.get_seq())
+            self._native_dirty = False
+
+    def _sync_native_after_py_locked(self):
+        if self._native is not None and self._is_roce:
+            self._native.set_seq(int(self._channel._seq))
 
     def rank(self):
         return self._rank
@@ -271,8 +363,10 @@ class TensorDistributedGroup:
         mv, nbytes, _shape, _dtype, _keep = _to_raw_mv(x)
         with self._lock:
             self._ensure_open()
+            self._sync_native_before_py_locked()
             t0 = time.perf_counter()
             self._send_bytes(mv)
+            self._sync_native_after_py_locked()
             self.stats.comm_us += (time.perf_counter() - t0) * 1e6
             self.stats.sends += 1
             self.stats.bytes_sent += nbytes
@@ -293,8 +387,10 @@ class TensorDistributedGroup:
             dtype = getattr(x, "dtype", None)
         with self._lock:
             self._ensure_open()
+            self._sync_native_before_py_locked()
             t0 = time.perf_counter()
             rx_mv = self._recv_bytes(nbytes)
+            self._sync_native_after_py_locked()
             out = _from_raw_mv(rx_mv, shape, dtype, x)
             self.stats.comm_us += (time.perf_counter() - t0) * 1e6
             self.stats.recvs += 1
@@ -305,8 +401,10 @@ class TensorDistributedGroup:
         mv, nbytes, shape, dtype, _keep = _to_raw_mv(x)
         with self._lock:
             self._ensure_open()
+            self._sync_native_before_py_locked()
             t0 = time.perf_counter()
             rx_mv = self._exchange_bytes(mv)
+            self._sync_native_after_py_locked()
             peer = _from_raw_mv(rx_mv, shape, dtype, x)
             self.stats.comm_us += (time.perf_counter() - t0) * 1e6
             self.stats.all_gathers += 1
@@ -315,12 +413,27 @@ class TensorDistributedGroup:
         return _concat_rank_order(x, peer, self._rank)
 
     def all_sum(self, x, group=None, stream=None):
+        if self._native is not None and _is_mx_array(x):
+            mx = _mx_module()
+            if stream is None or stream != mx.cpu:
+                dt_name, elem_bytes = _allreduce_dtype(x)
+                nbytes = int(x.nbytes)
+                direct_thr = min(roce_transport.ALLREDUCE_DIRECT_THRESHOLD,
+                                 self._max_bytes)
+                if (dt_name is not None and nbytes >= elem_bytes and
+                        (nbytes <= direct_thr or
+                         nbytes % (2 * elem_bytes) == 0)):
+                    with self._lock:
+                        self._ensure_open()
+                        self._native_dirty = True
+                        return self._native.all_sum(x)
         mv, nbytes, shape, dtype, _keep = _to_raw_mv(x)
         dt_name, elem_bytes = _allreduce_dtype(x)
         min_step = 2 * elem_bytes
         max_chunk = ((2 * self._max_bytes) // min_step) * min_step if min_step else 0
         with self._lock:
             self._ensure_open()
+            self._sync_native_before_py_locked()
             t0 = time.perf_counter()
             if (dt_name is not None and nbytes >= min_step and
                     nbytes % min_step == 0 and max_chunk >= min_step):
@@ -341,6 +454,7 @@ class TensorDistributedGroup:
                 rx_mv = self._exchange_bytes(mv)
                 peer = _from_raw_mv(rx_mv, shape, dtype, x)
                 out = _elementwise_add(x, peer)
+            self._sync_native_after_py_locked()
             self.stats.comm_us += (time.perf_counter() - t0) * 1e6
             self.stats.all_sums += 1
             self.stats.bytes_sent += nbytes
@@ -352,6 +466,12 @@ class TensorDistributedGroup:
             if self._closed:
                 return
             self._closed = True
+            if self._native is not None:
+                try:
+                    self._native.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._native = None
             if self._is_roce:
                 self._channel.close()
             else:
@@ -400,12 +520,22 @@ def _open_bootstrap_socket(rank, host, port, wait_s=60.0):
             time.sleep(0.25)
 
 
+def _check_parallel_match(local_parallel, peer):
+    peer_parallel = peer.get("parallel")
+    if (local_parallel is not None and peer_parallel is not None and
+            local_parallel != peer_parallel):
+        raise ValueError(
+            "parallel mode mismatch: local=%s, peer=%s"
+            % (local_parallel, peer_parallel))
+
+
 def connect_distributed_group(
     rank,
     host,
     port=19490,
     *,
     transport="auto",
+    parallel=None,
     max_bytes=16 << 20,
     path_mtu=1024,
     gid_index=None,
@@ -440,8 +570,10 @@ def connect_distributed_group(
         try:
             _send_json_line(sock, {"mode": "tcp", "rank": rank, "roce_ok": False,
                                    "info": None, "max_bytes": max_bytes,
+                                   "parallel": parallel,
                                    "reason": "tcp requested"})
             peer = _recv_json_line(sock)
+            _check_parallel_match(parallel, peer)
             if peer.get("mode") == "roce":
                 raise roce_transport.RoceUnavailable(
                     "peer required roce while local forced tcp")
@@ -485,9 +617,11 @@ def connect_distributed_group(
             "roce_ok": roce_ch is not None,
             "info": roce_ch.info if roce_ch is not None else None,
             "max_bytes": max_bytes,
+            "parallel": parallel,
             "reason": reason,
         })
         peer = _recv_json_line(sock)
+        _check_parallel_match(parallel, peer)
         peer_max = int(peer.get("max_bytes") or max_bytes)
         if peer_max <= 0:
             raise ValueError("peer max_bytes must be positive")
