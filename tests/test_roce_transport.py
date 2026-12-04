@@ -970,3 +970,175 @@ def test_failed_hop_evicts_cached_state(monkeypatch, tmp_path, kv_agent):
         tr("slot.bin", src_kv, dst_kv, timeout=2.0)
     assert roce_transport._HOP_STATE.get(
         (route["a_ip"], route["b_ip"])) in (None, {})
+
+
+def _pair_tensor_channels(max_bytes=65536):
+    s0 = roce_transport.FakeShim(qp=11, local_ip="169.254.162.106")
+    s1 = roce_transport.FakeShim(qp=12, local_ip="169.254.162.115")
+    s0.open()
+    s1.open()
+    s0.peer = s1
+    s1.peer = s0
+    c0 = roce_transport.RoceTensorChannel(s0, max_bytes=max_bytes)
+    c1 = roce_transport.RoceTensorChannel(s1, max_bytes=max_bytes)
+    c0.connect(c1.info)
+    c1.connect(c0.info)
+    return c0, c1
+
+
+def test_tensor_channel_send_recv_unaligned_and_back_to_back():
+    c0, c1 = _pair_tensor_channels(max_bytes=4096)
+    payloads = [b"hello-odd-13!", bytes(range(256)) * 4, b"x" * 4096]
+    got = []
+
+    def rx_worker():
+        for p in payloads:
+            got.append(c1.recv_tensor(len(p), timeout_s=5.0))
+
+    t = threading.Thread(target=rx_worker)
+    t.start()
+    for p in payloads:
+        assert c0.send_tensor(p, timeout_s=5.0) == len(p)
+    t.join(timeout=5.0)
+    assert got == payloads
+    c0.close()
+    c1.close()
+
+
+def test_tensor_channel_bidir_exchange_double_buffered():
+    c0, c1 = _pair_tensor_channels(max_bytes=8192)
+    out0, out1 = [], []
+
+    def run_side(ch, prefix, sink):
+        for i in range(6):
+            msg = (prefix + b"-%02d-" % i) * 64
+            sink.append(ch.exchange_tensor(msg, timeout_s=5.0))
+
+    t0 = threading.Thread(target=run_side, args=(c0, b"RANK0", out0))
+    t1 = threading.Thread(target=run_side, args=(c1, b"RANK1", out1))
+    t0.start()
+    t1.start()
+    t0.join(timeout=5.0)
+    t1.join(timeout=5.0)
+    assert len(out0) == 6 and len(out1) == 6
+    for i in range(6):
+        assert out0[i] == (b"RANK1-%02d-" % i) * 64
+        assert out1[i] == (b"RANK0-%02d-" % i) * 64
+    c0.close()
+    c1.close()
+
+
+def test_tensor_channel_ring_allreduce_f32_exact():
+    import array as _array
+    c0, c1 = _pair_tensor_channels(max_bytes=4096)
+    n_elems = 1024  # 4096 bytes -> 2048B half <= max_bytes
+    a0 = _array.array("f", [float(i) * 0.5 for i in range(n_elems)])
+    a1 = _array.array("f", [float(n_elems - i) * 1.25 for i in range(n_elems)])
+    expected = [a0[i] + a1[i] for i in range(n_elems)]
+    b0 = bytearray(a0.tobytes())
+    b1 = bytearray(a1.tobytes())
+
+    t0 = threading.Thread(target=c0.ring_allreduce_f32, args=(b0, 0, 5.0))
+    t1 = threading.Thread(target=c1.ring_allreduce_f32, args=(b1, 1, 5.0))
+    t0.start()
+    t1.start()
+    t0.join(timeout=5.0)
+    t1.join(timeout=5.0)
+    assert b0 == b1
+    res = _array.array("f")
+    res.frombytes(b0)
+    assert all(abs(res[i] - expected[i]) < 1e-4 for i in range(n_elems))
+    c0.close()
+    c1.close()
+
+
+def test_tensor_channel_guards():
+    s = roce_transport.FakeShim(qp=1)
+    s.open()
+    ch = roce_transport.RoceTensorChannel(s, max_bytes=64)
+    with pytest.raises(roce_transport.RoceUnavailable):
+        ch.send_tensor(b"abcd")
+    ch.connect(ch.info)
+    with pytest.raises(ValueError):
+        ch.send_tensor(b"x" * 65)
+    with pytest.raises(ValueError):
+        ch.ring_allreduce_f32(bytearray(12), rank=0)  # not multiple of 8
+    with pytest.raises(ValueError):
+        ch.ring_allreduce_f32(bytearray(16), rank=2)
+    ch.close()
+
+
+def test_roce_bench_ab_loopback_fakeshim_and_tcp():
+    import socket as _socket
+    import time as _time
+    from omarchy_cluster import roce_bench
+
+    # Pick two adjacent free loopback ports
+    s_probe = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    s_probe.bind(("127.0.0.1", 0))
+    base_port = s_probe.getsockname()[1]
+    s_probe.close()
+
+    s_srv = roce_transport.FakeShim(qp=21, local_ip="169.254.162.115")
+    s_cli = roce_transport.FakeShim(qp=22, local_ip="169.254.162.106")
+    s_srv.open()
+    s_cli.open()
+    s_srv.peer = s_cli
+    s_cli.peer = s_srv
+
+    srv_err = []
+
+    def run_srv():
+        try:
+            roce_bench.run_ab(
+                "server", host="127.0.0.1", port=base_port,
+                sizes=(256, 1024), shim_loader=lambda: s_srv)
+        except BaseException as e:
+            srv_err.append(e)
+
+    t = threading.Thread(target=run_srv, daemon=True)
+    t.start()
+    _time.sleep(0.05)
+    rep = roce_bench.run_ab(
+        "client", host="127.0.0.1", port=base_port,
+        sizes=(256, 1024), shim_loader=lambda: s_cli)
+    t.join(timeout=10.0)
+    assert not srv_err, srv_err
+    for sz in ("256", "1024"):
+        for tr in ("roce", "tcp"):
+            for m in ("uni_c2s", "uni_s2c", "bidir", "ring_allreduce_f32"):
+                assert rep[tr][sz][m]["ok"] is True
+    table = roce_bench.format_ab_table(rep)
+    assert "ring_allreduce_f32" in table and "PASS" in table
+
+
+def test_buf_ptr_keepalive_and_shim_buffer_view_format():
+    import ctypes as _ctypes
+    from omarchy_cluster.roce_transport import _buf_ptr_keepalive
+
+    assert _buf_ptr_keepalive(None) == (0, None)
+    assert _buf_ptr_keepalive(memoryview(b"")) == (0, None)
+
+    raw = b"\x00\x01\x02\x00\xff\x7f"
+    p_b, keep_b = _buf_ptr_keepalive(memoryview(raw))
+    assert _ctypes.string_at(p_b, len(raw)) == raw
+    del keep_b
+
+    p_slice, keep_s = _buf_ptr_keepalive(memoryview(raw)[1:5])
+    assert _ctypes.string_at(p_slice, 4) == raw[1:5]
+    del keep_s
+
+    ba = bytearray(raw)
+    p_ba, keep_ba = _buf_ptr_keepalive(memoryview(ba)[1:5])
+    assert _ctypes.string_at(p_ba, 4) == raw[1:5]
+    del keep_ba
+
+    # Verify ctypes c_ubyte array cast("B") accepts standard byte memoryview
+    backing = (_ctypes.c_ubyte * 16)()
+    addr = _ctypes.addressof(backing)
+    mv = memoryview((_ctypes.c_ubyte * 8).from_address(addr)).cast("B")
+    assert mv.format == "B"
+    mv[:] = memoryview(b"12345678")
+    assert mv.tobytes() == b"12345678"
+
+

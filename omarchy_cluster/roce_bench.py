@@ -1,0 +1,439 @@
+"""Matched A/B benchmark: RoCEv2 RoceTensorChannel vs persistent TCP_NODELAY.
+
+Measures 16 KiB, 64 KiB, 1 MiB, and 16 MiB tensor transfers (unidirectional
+both directions, simultaneous bidirectional exchange, and 2-node float32
+ring-allreduce) across Linux libibverbs (e.g. DGX Spark CX7) and macOS
+MelonDMA (e.g. Mac Studio CX5).
+
+Usage:
+  Server (e.g. Mac Studio):
+    python3 -m omarchy_cluster.roce_bench --role server --port 19485 \
+        --local-ip 169.254.162.115
+  Client (e.g. DGX Spark):
+    python3 -m omarchy_cluster.roce_bench --role client --host 100.83.54.18 \
+        --port 19485 --local-ip 169.254.162.106 --tcp-host 100.83.54.18
+"""
+from __future__ import annotations
+
+import argparse
+import array
+import ctypes
+import json
+import socket
+import struct
+import threading
+import time
+
+from . import roce_transport
+
+DEFAULT_SIZES = (16 * 1024, 64 * 1024, 1024 * 1024, 16 * 1024 * 1024)
+_U64 = struct.Struct("<Q")
+
+
+def _default_iters(nbytes):
+    if nbytes <= 64 * 1024:
+        return (10, 100)
+    if nbytes <= 1024 * 1024:
+        return (4, 32)
+    return (2, 12)
+
+
+def _pct(samples_s, p):
+    if not samples_s:
+        return 0.0
+    s = sorted(samples_s)
+    idx = int(round(p * (len(s) - 1)))
+    return s[max(0, min(idx, len(s) - 1))]
+
+
+def _recv_exact(sock, buf):
+    view = memoryview(buf)
+    got = 0
+    total = len(view)
+    while got < total:
+        n = sock.recv_into(view[got:])
+        if n == 0:
+            raise ConnectionError("peer closed TCP socket")
+        got += n
+
+
+def _send_all(sock, data):
+    sock.sendall(data)
+
+
+def _send_json_line(sock, obj):
+    _send_all(sock, (json.dumps(obj) + "\n").encode("utf-8"))
+
+
+def _recv_json_line(sock):
+    chunks = []
+    while True:
+        b = sock.recv(1)
+        if not b:
+            raise ConnectionError("EOF reading control line")
+        if b == b"\n":
+            break
+        chunks.append(b)
+    return json.loads(b"".join(chunks).decode("utf-8"))
+
+
+def _add_f32_inplace(dst_ba, src_ba, shim=None):
+    """Add float32 arrays dst_ba += src_ba using the same C kernel as RoCE when
+    available so TCP vs RoCE ring-allreduce A/B isolates transport only."""
+    count = len(dst_ba) // 4
+    if shim is not None and hasattr(shim, "lib") and hasattr(
+            shim.lib, "roce_shim_add_f32_buf"):
+        fn = shim.lib.roce_shim_add_f32_buf
+        fn.restype = None
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        d_arr = (ctypes.c_ubyte * len(dst_ba)).from_buffer(dst_ba)
+        s_arr = (ctypes.c_ubyte * len(src_ba)).from_buffer(src_ba)
+        fn(ctypes.addressof(d_arr), ctypes.addressof(s_arr), count)
+        return
+    a = array.array("f")
+    b = array.array("f")
+    a.frombytes(dst_ba)
+    b.frombytes(src_ba)
+    for i in range(count):
+        a[i] += b[i]
+    dst_ba[:] = a.tobytes()
+
+
+class TcpTensorChannel:
+    """Persistent TCP_NODELAY baseline with the exact same tensor/allreduce
+    semantics as RoceTensorChannel for matched A/B benchmarking."""
+
+    def __init__(self, sock, shim_for_reduce=None):
+        self.sock = sock
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+        except OSError:
+            pass
+        self._shim = shim_for_reduce
+        self._ack = bytearray(8)
+
+    def send_tensor(self, data, wait_ack=True):
+        _send_all(self.sock, data)
+        if wait_ack:
+            _recv_exact(self.sock, self._ack)
+        return len(data)
+
+    def recv_tensor_into(self, dst, send_ack=True):
+        _recv_exact(self.sock, dst)
+        if send_ack:
+            _send_all(self.sock, b"\x01" * 8)
+        return len(dst)
+
+    def exchange_tensor_into(self, src, dst):
+        """Full-duplex concurrent send + recv over one TCP socket."""
+        err = []
+
+        def _tx():
+            try:
+                _send_all(self.sock, src)
+            except BaseException as e:
+                err.append(e)
+
+        t = threading.Thread(target=_tx, daemon=True)
+        t.start()
+        _recv_exact(self.sock, dst)
+        t.join()
+        if err:
+            raise err[0]
+
+    def ring_allreduce_f32(self, buf, rank):
+        """Exact 2-rank float32 ring-allreduce over persistent TCP."""
+        mv = memoryview(buf)
+        total_bytes = len(mv)
+        if total_bytes == 0:
+            return
+        if total_bytes % 8 != 0:
+            raise ValueError("ring_allreduce_f32 requires multiple of 8 bytes")
+        half = total_bytes // 2
+        send_slice = (half, total_bytes) if rank == 0 else (0, half)
+        keep_slice = (0, half) if rank == 0 else (half, total_bytes)
+
+        rx1 = bytearray(half)
+        self.exchange_tensor_into(mv[send_slice[0]:send_slice[1]], rx1)
+
+        keep_ba = bytearray(mv[keep_slice[0]:keep_slice[1]])
+        _add_f32_inplace(keep_ba, rx1, self._shim)
+
+        rx2 = bytearray(half)
+        self.exchange_tensor_into(keep_ba, rx2)
+
+        mv[keep_slice[0]:keep_slice[1]] = keep_ba
+        mv[send_slice[0]:send_slice[1]] = rx2
+
+
+def _make_f32_pattern(nbytes, val):
+    arr = array.array("f", [float(val)]) * (nbytes // 4)
+    return bytearray(arr.tobytes())
+
+
+def _verify_f32_sum(buf, expected):
+    count = len(buf) // 4
+    head = struct.unpack_from("<f", buf, 0)[0]
+    mid = struct.unpack_from("<f", buf, (count // 2) * 4)[0]
+    tail = struct.unpack_from("<f", buf, (count - 1) * 4)[0]
+    return (abs(head - expected) < 1e-4 and
+            abs(mid - expected) < 1e-4 and
+            abs(tail - expected) < 1e-4)
+
+
+def _measure_transport(name, role, ctrl_sock, ch, sizes, is_roce):
+    """Run matched uni_c2s, uni_s2c, bidir_exchange, and ring_allreduce_f32
+    on `ch` (either RoceTensorChannel or TcpTensorChannel). Returns a dict of
+    results on client (and server-side uni_s2c stats)."""
+    rank = 0 if role == "client" else 1
+    results = {}
+
+    def barrier(tag):
+        _send_json_line(ctrl_sock, {"b": tag})
+        got = _recv_json_line(ctrl_sock)
+        if got.get("b") != tag:
+            raise RuntimeError("barrier mismatch %s vs %s" % (tag, got))
+
+    for sz in sizes:
+        warm, iters = _default_iters(sz)
+        tx = bytearray(sz)
+        rx = bytearray(sz)
+        # Stamp deterministic canary at head/mid/tail
+        _U64.pack_into(tx, 0, 0xC11E000000000001 if rank == 0 else 0x5E20000000000001)
+        _U64.pack_into(tx, sz - 8, sz)
+        key = str(sz)
+        row = {"bytes": sz, "iters": iters}
+
+        # 1. Unidirectional client -> server (e.g. Spark -> Studio)
+        barrier("uni_c2s_%d" % sz)
+        samples = []
+        for i in range(warm + iters):
+            t0 = time.perf_counter()
+            if role == "client":
+                ch.send_tensor(tx, wait_ack=True)
+            else:
+                if is_roce:
+                    v = ch.recv_tensor(sz, send_ack=True, copy=False)
+                    if i == warm + iters - 1:
+                        rx[:] = v
+                else:
+                    ch.recv_tensor_into(rx, send_ack=True)
+            dt = time.perf_counter() - t0
+            if i >= warm:
+                samples.append(dt)
+        if role == "server":
+            ok = (_U64.unpack_from(rx, 0)[0] == 0xC11E000000000001 and
+                  _U64.unpack_from(rx, sz - 8)[0] == sz)
+            _send_json_line(ctrl_sock, {"ok": ok})
+        else:
+            ok = _recv_json_line(ctrl_sock)["ok"]
+            p50 = _pct(samples, 0.50)
+            row["uni_c2s"] = {
+                "p50_us": round(p50 * 1e6, 2),
+                "p99_us": round(_pct(samples, 0.99) * 1e6, 2),
+                "gbps": round((sz * 8.0 * iters) / (sum(samples) * 1e9), 2),
+                "ok": ok,
+            }
+
+        # 2. Unidirectional server -> client (e.g. Studio -> Spark)
+        barrier("uni_s2c_%d" % sz)
+        samples = []
+        for i in range(warm + iters):
+            t0 = time.perf_counter()
+            if role == "server":
+                ch.send_tensor(tx, wait_ack=True)
+            else:
+                if is_roce:
+                    v = ch.recv_tensor(sz, send_ack=True, copy=False)
+                    if i == warm + iters - 1:
+                        rx[:] = v
+                else:
+                    ch.recv_tensor_into(rx, send_ack=True)
+            dt = time.perf_counter() - t0
+            if i >= warm:
+                samples.append(dt)
+        if role == "client":
+            ok = (_U64.unpack_from(rx, 0)[0] == 0x5E20000000000001 and
+                  _U64.unpack_from(rx, sz - 8)[0] == sz)
+            p50 = _pct(samples, 0.50)
+            row["uni_s2c"] = {
+                "p50_us": round(p50 * 1e6, 2),
+                "p99_us": round(_pct(samples, 0.99) * 1e6, 2),
+                "gbps": round((sz * 8.0 * iters) / (sum(samples) * 1e9), 2),
+                "ok": ok,
+            }
+
+        # 3. Simultaneous bidirectional tensor exchange
+        barrier("bidir_%d" % sz)
+        samples = []
+        for i in range(warm + iters):
+            t0 = time.perf_counter()
+            if is_roce:
+                v = ch.exchange_tensor(tx, copy=False)
+                if i == warm + iters - 1:
+                    rx[:] = v
+            else:
+                ch.exchange_tensor_into(tx, rx)
+            dt = time.perf_counter() - t0
+            if i >= warm:
+                samples.append(dt)
+        exp_head = 0x5E20000000000001 if rank == 0 else 0xC11E000000000001
+        local_ok = (_U64.unpack_from(rx, 0)[0] == exp_head and
+                    _U64.unpack_from(rx, sz - 8)[0] == sz)
+        if role == "server":
+            _send_json_line(ctrl_sock, {"ok": local_ok})
+        else:
+            peer_ok = _recv_json_line(ctrl_sock)["ok"]
+            p50 = _pct(samples, 0.50)
+            # Aggregate bidirectional throughput = 2 * sz bytes per iteration
+            row["bidir"] = {
+                "p50_us": round(p50 * 1e6, 2),
+                "p99_us": round(_pct(samples, 0.99) * 1e6, 2),
+                "agg_gbps": round((2.0 * sz * 8.0 * iters) / (sum(samples) * 1e9), 2),
+                "ok": bool(local_ok and peer_ok),
+            }
+
+        # 4. 2-node Ring-AllReduce (float32 sum: rank 0 = 1.5, rank 1 = 2.25 -> 3.75)
+        barrier("allreduce_%d" % sz)
+        base = _make_f32_pattern(sz, 1.5 if rank == 0 else 2.25)
+        work = bytearray(sz)
+        samples = []
+        for i in range(warm + iters):
+            work[:] = base
+            t0 = time.perf_counter()
+            ch.ring_allreduce_f32(work, rank=rank)
+            dt = time.perf_counter() - t0
+            if i >= warm:
+                samples.append(dt)
+        ar_ok = _verify_f32_sum(work, 3.75)
+        if role == "server":
+            _send_json_line(ctrl_sock, {"ok": ar_ok})
+        else:
+            peer_ok = _recv_json_line(ctrl_sock)["ok"]
+            p50 = _pct(samples, 0.50)
+            # Standard NCCL busbw for 2-rank ring allreduce = 2*(N-1)/N * sz = sz
+            # (two half-chunk full-duplex exchanges = 1x sz sent + 1x sz recv)
+            row["ring_allreduce_f32"] = {
+                "p50_us": round(p50 * 1e6, 2),
+                "p99_us": round(_pct(samples, 0.99) * 1e6, 2),
+                "alg_gbps": round((sz * 8.0 * iters) / (sum(samples) * 1e9), 2),
+                "ok": bool(ar_ok and peer_ok),
+            }
+
+        results[key] = row
+    return results
+
+
+def run_ab(role, host="127.0.0.1", port=19485, local_ip=None, gid_index=None,
+           path_mtu=1024, sizes=DEFAULT_SIZES, tcp_host=None,
+           shim_loader=None):
+    """Run matched RoCEv2 vs TCP A/B benchmark between server and client."""
+    max_bytes = max(sizes)
+    shim = (shim_loader or roce_transport.load_shim)()
+    if shim is None:
+        raise roce_transport.RoceUnavailable("no RoCE shim available")
+    roce_ch = roce_transport.RoceTensorChannel(
+        shim, max_bytes=max_bytes, path_mtu=path_mtu,
+        gid_index=gid_index, local_ip=local_ip)
+
+    srv_ctrl = srv_data = ctrl = data = None
+    try:
+        if role == "server":
+            srv_ctrl = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_ctrl.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv_ctrl.bind((host, port))
+            srv_ctrl.listen(1)
+
+            srv_data = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_data.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv_data.bind((host, port + 1))
+            srv_data.listen(1)
+
+            ctrl, _ = srv_ctrl.accept()
+            data, _ = srv_data.accept()
+            ctrl.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+            peer_info = _recv_json_line(ctrl)
+            _send_json_line(ctrl, roce_ch.info)
+            roce_ch.connect(peer_info)
+        else:
+            ctrl = socket.create_connection((host, port), timeout=15.0)
+            ctrl.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            data = socket.create_connection((tcp_host or host, port + 1),
+                                            timeout=15.0)
+            _send_json_line(ctrl, roce_ch.info)
+            peer_info = _recv_json_line(ctrl)
+            roce_ch.connect(peer_info)
+
+        tcp_ch = TcpTensorChannel(data, shim_for_reduce=shim)
+        roce_res = _measure_transport("roce", role, ctrl, roce_ch, sizes, True)
+        tcp_res = _measure_transport("tcp", role, ctrl, tcp_ch, sizes, False)
+        return {"roce": roce_res, "tcp": tcp_res, "sizes": list(sizes),
+                "path_mtu": path_mtu}
+    finally:
+        for s in (ctrl, data, srv_ctrl, srv_data):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        roce_ch.close()
+
+
+def format_ab_table(report):
+    lines = [
+        "| Size | Metric | RoCEv2 p50 (us) | TCP p50 (us) | Speedup (lat) | RoCEv2 Gbps | TCP Gbps | Speedup (bw) | OK |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for sz in report["sizes"]:
+        k = str(sz)
+        label = ("%d KiB" % (sz // 1024)) if sz < (1 << 20) else ("%d MiB" % (sz >> 20))
+        r_row = report["roce"][k]
+        t_row = report["tcp"][k]
+        for metric, bw_key in (
+            ("uni_c2s", "gbps"),
+            ("uni_s2c", "gbps"),
+            ("bidir", "agg_gbps"),
+            ("ring_allreduce_f32", "alg_gbps"),
+        ):
+            r = r_row[metric]
+            t = t_row[metric]
+            lat_x = (t["p50_us"] / r["p50_us"]) if r["p50_us"] > 0 else 0.0
+            bw_x = (r[bw_key] / t[bw_key]) if t[bw_key] > 0 else 0.0
+            ok = "PASS" if (r["ok"] and t["ok"]) else "FAIL"
+            lines.append(
+                "| %s | %s | %.1f | %.1f | **%.2fx** | %.2f | %.2f | **%.2fx** | %s |"
+                % (label, metric, r["p50_us"], t["p50_us"], lat_x,
+                   r[bw_key], t[bw_key], bw_x, ok)
+            )
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Matched RoCEv2 vs TCP tensor A/B bench")
+    p.add_argument("--role", choices=("server", "client"), required=True)
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--tcp-host", default=None,
+                   help="Optional separate IP for TCP data socket (defaults to --host)")
+    p.add_argument("--port", type=int, default=19485)
+    p.add_argument("--local-ip", default=None)
+    p.add_argument("--gid-index", type=int, default=None)
+    p.add_argument("--path-mtu", type=int, default=1024)
+    p.add_argument("--sizes", default="16384,65536,1048576,16777216")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+    sizes = tuple(int(x) for x in args.sizes.split(",") if x.strip())
+    rep = run_ab(args.role, host=args.host, port=args.port,
+                 local_ip=args.local_ip, gid_index=args.gid_index,
+                 path_mtu=args.path_mtu, sizes=sizes, tcp_host=args.tcp_host)
+    if args.role == "client":
+        if args.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            print(format_ab_table(rep))
+
+
+if __name__ == "__main__":
+    main()
