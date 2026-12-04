@@ -52,6 +52,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 import zlib
 
 COMMIT_STEP = 1  # the tail flag carries (seq + COMMIT_STEP); 0 means idle
@@ -113,6 +114,23 @@ def exchange_info(send, recv, my):
     return peer
 
 
+def _track_view(views, mv):
+    key = id(mv)
+    views[key] = weakref.ref(
+        mv, lambda r, d=views, k=key: d.pop(k, None) if d.get(k) is r else None)
+
+
+def _release_views(views):
+    for ref in list(views.values()):
+        v = ref()
+        if v is not None:
+            try:
+                v.release()
+            except (ValueError, BufferError):
+                pass
+    views.clear()
+
+
 class Shim:
     """ctypes wrapper over the flat C shim ABI (roce_shim.c). open() returns
     a per-handle context (two Shims never share device state); every method
@@ -121,6 +139,7 @@ class Shim:
     def __init__(self, lib):
         self.lib = lib
         self.h = -1
+        self._views = {}
 
     def _i(self, name, *argtypes):
         fn = getattr(self.lib, name)
@@ -190,7 +209,10 @@ class Shim:
         return fn(self.h) or 0
 
     def buffer_view(self, off, n):
-        """Zero-copy writable memoryview into the registered RDMA MR."""
+        """Zero-copy writable memoryview into the registered RDMA MR.
+        Valid only while this shim remains open; released on close()."""
+        if self.h < 0:
+            raise RoceUnavailable("shim is closed")
         total = self.buf_len()
         if off < 0 or n < 0 or off + n > total:
             raise ValueError("buffer_view [%d:%d] out of bounds (%d)"
@@ -198,8 +220,10 @@ class Shim:
         addr = self.buf_addr()
         if not addr:
             raise RoceUnavailable("shim buffer not registered")
-        return memoryview(
+        mv = memoryview(
             (ctypes.c_ubyte * n).from_address(addr + off)).cast("B")
+        _track_view(self._views, mv)
+        return mv
 
     def read(self, off, n):
         out = ctypes.create_string_buffer(n)
@@ -295,6 +319,7 @@ class Shim:
             raise RoceUnavailable("shim connect failed: %d" % rc)
 
     def close(self):
+        _release_views(self._views)
         if self.h >= 0:
             fn = getattr(self.lib, "roce_shim_close")
             fn.restype = ctypes.c_int32
@@ -381,6 +406,7 @@ class FakeShim:
         self.peer = None
         self.write_status = write_status
         self.calls = []
+        self._views = {}
 
     def open(self, index=0):
         self.calls.append("open")
@@ -419,10 +445,14 @@ class FakeShim:
         return bytes(self.wire[off:off + n])
 
     def buffer_view(self, off, n):
+        if self.closed:
+            raise RoceUnavailable("shim is closed")
         if off < 0 or n < 0 or off + n > len(self.wire):
             raise ValueError("buffer_view [%d:%d] out of bounds (%d)"
                              % (off, off + n, len(self.wire)))
-        return memoryview(self.wire)[off:off + n]
+        mv = memoryview(self.wire)[off:off + n]
+        _track_view(self._views, mv)
+        return mv
 
     def clear_tail(self, tail_len):
         self.wire[len(self.wire) - tail_len:] = b"\x00" * tail_len
@@ -522,6 +552,7 @@ class FakeShim:
         self.qp_state = "RTS"
 
     def close(self):
+        _release_views(self._views)
         self.closed = True
 
 
@@ -550,8 +581,8 @@ class RoceLink:
                      "path_mtu": path_mtu, "gid_index": self.gid_index}
 
     def connect(self, peer):
-        if int(peer.get("buf_len") or 0) < self.buf_len:
-            raise RoceUnavailable("peer buffer %s too small for %d bytes"
+        if int(peer.get("buf_len") or 0) != self.buf_len:
+            raise RoceUnavailable("peer buffer %s mismatches local %d bytes"
                                   % (peer.get("buf_len"), self.buf_len))
         mtu_enum = MTU_ENUM.get(int(peer.get("path_mtu") or 1024), 3)
         self.shim.connect(peer["gid"], int(peer["qp_num"]),
@@ -717,7 +748,12 @@ class RoceTensorChannel:
       rx_slots[0]: [2 * slot_stride, 3 * slot_stride)
       rx_slots[1]: [3 * slot_stride, 4 * slot_stride)
       ack_off:     [4 * slot_stride, 4 * slot_stride + 8)
-    Each slot holds up to max_bytes payload + trailing 8-byte monotonic seq.
+    Each slot reserves [0, max_bytes) for payload and a disjoint 8-byte
+    completion flag at fixed offset flag_rel = _align64(max_bytes).
+    Per-side monotonic sequence counters advance on every op, so both peers
+    must issue ops in paired lockstep order. Zero-copy views returned by
+    tx_view()/rx_view() or copy=False are valid only while open and are
+    released on close().
     """
 
     def __init__(self, shim, max_bytes=16 << 20, path_mtu=1024,
@@ -758,8 +794,8 @@ class RoceTensorChannel:
         }
 
     def connect(self, peer):
-        if int(peer.get("buf_len") or 0) < self.buf_len:
-            raise RoceUnavailable("peer buffer %s too small for %d bytes"
+        if int(peer.get("buf_len") or 0) != self.buf_len:
+            raise RoceUnavailable("peer buffer %s mismatches local %d bytes"
                                   % (peer.get("buf_len"), self.buf_len))
         if peer.get("flag_rel") is not None and int(peer["flag_rel"]) != self.flag_rel:
             raise RoceUnavailable("peer flag_rel %s mismatches local %d"

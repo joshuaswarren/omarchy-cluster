@@ -1190,4 +1190,49 @@ def test_ring_allreduce_rejects_readonly_and_non_contiguous_buffers():
     c1.close()
 
 
+def test_connect_rejects_larger_and_smaller_peer_buf_len():
+    """wAY review: both RoceLink.connect and RoceTensorChannel.connect must
+    require exact buf_len equality (not just >=) so tail/slot offsets match."""
+    tx, rx = _pair_links()
+    small_link = roce_transport.RoceLink(rx, "receiver", buf_len=1 << 20,
+                                         local_ip="169.254.162.106")
+    big_link = roce_transport.RoceLink(tx, "sender", buf_len=1 << 21,
+                                       local_ip="169.254.162.106")
+    with pytest.raises(roce_transport.RoceUnavailable):
+        small_link.connect(big_link.info)
+    with pytest.raises(roce_transport.RoceUnavailable):
+        big_link.connect(small_link.info)
+
+    s0 = roce_transport.FakeShim(qp=31)
+    s1 = roce_transport.FakeShim(qp=32)
+    s0.open()
+    s1.open()
+    c_small = roce_transport.RoceTensorChannel(s0, max_bytes=1024)
+    c_big = roce_transport.RoceTensorChannel(s1, max_bytes=8192)
+    with pytest.raises(roce_transport.RoceUnavailable):
+        c_small.connect(c_big.info)
+    with pytest.raises(roce_transport.RoceUnavailable):
+        c_big.connect(c_small.info)
+    c_small.close()
+    c_big.close()
+
+
+def test_buffer_view_released_on_close():
+    """wAY review: zero-copy views into the MR are invalidated on close() so
+    retaining a view past close() raises ValueError instead of UAF."""
+    c0, c1 = _pair_tensor_channels(max_bytes=64)
+    tx_v = c0.tx_view(16, slot=0)
+    rx_v = c0.rx_view(16, slot=0)
+    tx_v[:4] = b"test"
+    c0.close()
+    with pytest.raises(ValueError):
+        _ = tx_v[0]
+    with pytest.raises(ValueError):
+        rx_v[0] = 1
+    with pytest.raises(roce_transport.RoceUnavailable):
+        c0.tx_view(16, slot=0)
+    c1.close()
+
+
+
 
