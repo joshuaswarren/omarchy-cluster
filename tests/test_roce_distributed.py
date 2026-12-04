@@ -326,3 +326,29 @@ def test_tcp_fallback_negotiates_shared_chunk_size_without_deadlock():
     g1.close()
 
 
+def test_roce_negotiates_shared_chunk_size_for_same_aligned_slot():
+    """Regression: two RoCE peers with distinct max_bytes that align to the
+    same 64-byte slot stride (e.g. 240 vs 256) must share min(max_bytes) so
+    multi-chunk sends never misalign payload boundaries."""
+    s0, s1 = _paired_fakeshims()
+    out0, out1 = _connect_pair(
+        "roce", "roce", lambda: s0, lambda: s1,
+        max_bytes=240, max_bytes1=256)
+    assert "err" not in out0 and "err" not in out1
+    g0, g1 = out0["g"], out1["g"]
+    assert g0.transport_name == "rocev2" and g1.transport_name == "rocev2"
+    assert g0._max_bytes == 240 and g1._max_bytes == 240
+
+    payload = bytes((i * 19 + 3) & 0xFF for i in range(600))
+    rx_box = []
+    t = threading.Thread(
+        target=lambda: rx_box.append(g0.recv_like(bytearray(len(payload)), 1)))
+    t.start()
+    g1.send(payload, 0)
+    t.join(timeout=5.0)
+    assert bytes(rx_box[0]) == payload
+    g0.close()
+    g1.close()
+
+
+
