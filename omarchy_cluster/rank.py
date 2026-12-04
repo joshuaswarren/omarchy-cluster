@@ -308,6 +308,47 @@ def _parameter_eval_chunks(params):
     return [groups[i] for i in sorted(groups)]
 
 
+DEFAULT_MTP_DRAFT_TOKENS = 2
+
+
+def _mtp_draft_tokens(override=None):
+    """Number of native MTP draft tokens to speculate per verify step (0 disables).
+    Defaults to DEFAULT_MTP_DRAFT_TOKENS (2) for MTP-capable models; override via
+    per-request ``num_draft_tokens``, CLI ``--mtp-draft-tokens``, or
+    ``OMARCHY_MTP_DRAFT_TOKENS``."""
+    if override is not None:
+        return max(0, int(override))
+    raw = os.environ.get("OMARCHY_MTP_DRAFT_TOKENS")
+    if raw is not None and raw.strip() != "":
+        return max(0, int(raw.strip()))
+    return DEFAULT_MTP_DRAFT_TOKENS
+
+
+def _resolve_mtp_draft(model, num_draft_tokens=None):
+    """Return ``(draft_model, nd)`` when ``model`` exposes a compatible native
+    MTP draft head and ``nd > 0``; otherwise ``(None, 0)``.
+
+    For pipeline-parallel models (``pipeline_size > 1``), requires the draft
+    adapter to declare ``supports_pipeline = True`` (rank 0 runs the MTP head
+    locally with zero network hops and broadcasts draft/verified tokens once
+    per step). Tensor-parallel models stay on standard decode."""
+    nd = _mtp_draft_tokens(num_draft_tokens)
+    if nd <= 0:
+        return None, 0
+    draft = getattr(model, "mtp_draft", None)
+    if draft is None:
+        return None, 0
+    lm = getattr(model, "language_model", model)
+    inner = getattr(lm, "model", lm)
+    if (getattr(lm, "sharding_group", None) is not None or
+            getattr(inner, "sharding_group", None) is not None):
+        return None, 0
+    if getattr(inner, "pipeline_size", 1) > 1 and not getattr(
+            draft, "supports_pipeline", False):
+        return None, 0
+    return draft, nd
+
+
 def _pipeline_load(model_ref, group):
     """mlx-lm's sharded_load for a model on local disk, without its shard-file choice. Before mlx-lm 0.32 that choice
     looks the model's parameter names up in the index, so a checkpoint in its own tensor names (Ergo's released
@@ -329,11 +370,18 @@ def _pipeline_load(model_ref, group):
     model.model.pipeline(group)
     _check_rank_files(path, len(model.model.layers), model.model.start_idx, model.model.end_idx)
     if os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") == "1":
-        if hasattr(model, "mtp") and model.mtp is not None:
+        prank = getattr(model.model, "pipeline_rank", 0)
+        psize = getattr(model.model, "pipeline_size", 1)
+        keep_mtp = (
+            prank == 0
+            and _mtp_draft_tokens() > 0
+            and hasattr(model, "mtp") and model.mtp is not None
+            and getattr(getattr(model, "mtp_draft", None), "supports_pipeline", False)
+        )
+        if hasattr(model, "mtp") and model.mtp is not None and not keep_mtp:
             model.mtp = None
         if (hasattr(model.model, "hyper_connection_mixer") and
-                getattr(model.model, "pipeline_rank", 0) <
-                getattr(model.model, "pipeline_size", 1) - 1):
+                prank < psize - 1 and not keep_mtp):
             model.model.embed_tokens = None
     for chunk in _parameter_eval_chunks(tree_flatten(model.parameters())):
         mx.eval(chunk)
@@ -752,7 +800,9 @@ def rank1_worker(model_ref, engine, counts=None, dist_cfg=None, world=2):
                 print("rank 1 completed score job %s" % last_id, flush=True)
                 continue
             marks = [] if job.get("timing") else None
-            parts = [r.text for r in _stream(model, tokenizer, job["prompt"], job["max_tokens"], marks)]
+            parts = [r.text for r in _stream(
+                model, tokenizer, job["prompt"], job["max_tokens"], marks,
+                num_draft_tokens=job.get("num_draft_tokens"))]
             print("rank 1 completed job %s: text_sha256 %s" % (
                 last_id, hashlib.sha256("".join(parts).encode()).hexdigest()), flush=True)
             if marks is not None:
@@ -764,7 +814,7 @@ def rank1_worker(model_ref, engine, counts=None, dist_cfg=None, world=2):
 _RING_OPS = ("recv_like", "send", "all_gather")
 
 
-def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample=None, sampling=None):
+def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample=None, sampling=None, num_draft_tokens=None):
     """mlx-lm stream_generate. Given a `marks` list, the ring ops of every
     `every`-th decode forward are evaluated on entry and exit and timestamped,
     so that step splits into own compute vs ring wait (the forced evals
@@ -779,10 +829,22 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
     only moves the wait from the GPU to the host."""
     import mlx.core as mx
     from mlx_lm import stream_generate
-    kw = {"max_tokens": max_tokens,
-          "sampler": _sampler(sampling, getattr(model, "omarchy_share", None),
-                              getattr(model, "omarchy_follow", False),
-                              getattr(model, "omarchy_follow_sampler", None))}
+    draft_model, nd = _resolve_mtp_draft(model, num_draft_tokens)
+    if draft_model is not None:
+        inner = getattr(model, "model", model)
+        prank = getattr(inner, "pipeline_rank", 0)
+        # In pipeline-parallel MTP, speculative_generate_step broadcasts both
+        # draft_tokens and verified tokens from rank 0; rank 0 samples locally
+        # and follower ranks skip sampling altogether.
+        sampler = (_sampler(sampling, share=None, follow=False)
+                   if prank == 0 else None)
+        kw = {"max_tokens": max_tokens, "sampler": sampler,
+              "draft_model": draft_model, "num_draft_tokens": nd}
+    else:
+        kw = {"max_tokens": max_tokens,
+              "sampler": _sampler(sampling, getattr(model, "omarchy_share", None),
+                                  getattr(model, "omarchy_follow", False),
+                                  getattr(model, "omarchy_follow_sampler", None))}
     timed_steps = marks is not None  # without marks, only the recv_like host eval below runs
     if marks is None:
         marks = []
@@ -962,7 +1024,9 @@ class Engine:
         """Consume _jobs forever: one worker thread keeps runs serial (stream jobs put
         per-token chunk dicts into the same queue before the final result)."""
         while True:
-            messages, max_tokens, timing, sampling, result, stream = self._jobs.get()
+            item = self._jobs.get()
+            messages, max_tokens, timing, sampling, result, stream = item[:6]
+            num_draft_tokens = item[6] if len(item) > 6 else None
             with self._status_lock:
                 self._status["running"] = 1  # the single worker: at most one job runs
             try:
@@ -972,7 +1036,11 @@ class Engine:
                 else:
                     # on_text positionally: older _generate fakes take *args only
                     on_text = (lambda text: result.put({"chunk": text})) if stream else None
-                    res = self._generate(messages, max_tokens, timing, sampling, on_text)
+                    if num_draft_tokens is not None:
+                        res = self._generate(messages, max_tokens, timing, sampling,
+                                             on_text, num_draft_tokens=num_draft_tokens)
+                    else:
+                        res = self._generate(messages, max_tokens, timing, sampling, on_text)
             except Exception as e:  # noqa: BLE001
                 res = {"error": "%s: %s" % (type(e).__name__, e)}
             with self._status_lock:
@@ -1003,7 +1071,7 @@ class Engine:
         if self.model is None:
             raise RuntimeError("engine boot failed: %s" % self._error)
 
-    def _generate(self, messages, max_tokens=64, timing=False, sampling=None, on_text=None):
+    def _generate(self, messages, max_tokens=64, timing=False, sampling=None, on_text=None, num_draft_tokens=None):
         """Run one completion. With on_text, each token's text is reported as it decodes
         (the streaming path); the returned dict is unchanged either way."""
         if isinstance(messages, str):
@@ -1015,18 +1083,24 @@ class Engine:
         marks = [] if timing or self._watch else None
         comm_before = (self._group.stats.snapshot()
                        if getattr(self._group, "stats", None) is not None else None)
+        _, resolved_nd = _resolve_mtp_draft(self.model, num_draft_tokens)
         with self._cond:
             self._id += 1
             self._pending = {"id": self._id, "prompt": prompt,
-                             "max_tokens": max_tokens, "timing": timing}
+                             "max_tokens": max_tokens, "timing": timing,
+                             "num_draft_tokens": resolved_nd}
             self._published, self._fetched = time.perf_counter(), None
             self._cond.notify_all()
         response = None
         parts = []
+        draft_accepted = 0
         for response in _stream(self.model, self.tok, prompt, max_tokens, marks,
                                 every=1 if timing else self.WATCH_EVERY,
-                                on_sample=self._sample if self._watch else None, sampling=sampling):
+                                on_sample=self._sample if self._watch else None, sampling=sampling,
+                                num_draft_tokens=resolved_nd):
             parts.append(response.text)
+            if getattr(response, "from_draft", False):
+                draft_accepted += 1
             if on_text is not None and response.text:
                 on_text(response.text)
         wall_ms = 1000 * (time.perf_counter() - self._published)
@@ -1044,6 +1118,11 @@ class Engine:
                                     "local" if self.world == 1 else "mlx-ring"),
                "parallel": self._status.get("parallel",
                                             "local" if self.world == 1 else "pipeline")}
+        if resolved_nd > 0:
+            res["num_draft_tokens"] = resolved_nd
+            res["draft_accepted"] = draft_accepted
+            res["draft_token_fraction"] = round(
+                draft_accepted / max(response.generation_tokens, 1), 4)
         if comm_before is not None:
             res["comm"] = self._group.stats.delta(comm_before)
         if self._fetched is not None:
@@ -1100,10 +1179,10 @@ class Engine:
         with self._status_lock:
             return json.loads(json.dumps(self._status))
 
-    def generate(self, messages, max_tokens=64, timing=False, sampling=None, stream=False):
+    def generate(self, messages, max_tokens=64, timing=False, sampling=None, stream=False, num_draft_tokens=None):
         self.wait_ready()
         result = queue.SimpleQueue()
-        self._jobs.put((messages, max_tokens, timing, sampling, result, stream))
+        self._jobs.put((messages, max_tokens, timing, sampling, result, stream, num_draft_tokens))
         if not stream:
             return result.get()
 
@@ -1192,6 +1271,9 @@ class EngineHandler(BaseHTTPRequestHandler):
             self.engine.wait_ready()
             card = default_sampling(self.engine.model)
             sampling = {**card, **(sampling or {})} if card else None
+        gen_kw = {}
+        if "num_draft_tokens" in req and req["num_draft_tokens"] is not None:
+            gen_kw["num_draft_tokens"] = int(req["num_draft_tokens"])
         if req.get("stream"):
             # SSE: chunk events then the final event (issue 95). The client keeps reading
             # until the socket closes; each write flushes so tokens arrive as they decode.
@@ -1200,13 +1282,14 @@ class EngineHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             gen = self.engine.generate(messages, max_tokens=int(req.get("max_tokens", 64)),
-                                       timing=bool(req.get("timing")), sampling=sampling, stream=True)
+                                       timing=bool(req.get("timing")), sampling=sampling,
+                                       stream=True, **gen_kw)
             for item in gen:
                 self.wfile.write(("data: %s\n\n" % json.dumps(item)).encode())
                 self.wfile.flush()
             return
         res = self.engine.generate(messages, max_tokens=int(req.get("max_tokens", 64)),
-                                   timing=bool(req.get("timing")), sampling=sampling)
+                                   timing=bool(req.get("timing")), sampling=sampling, **gen_kw)
         return self._json(200, res)
 
 
@@ -1257,7 +1340,12 @@ def main(argv=None):
                          "across ranks; tensor shards every layer with model.shard(group)")
     ap.add_argument("--device", choices=("default", "cpu", "gpu"),
                     default=os.environ.get("OMARCHY_MLX_DEVICE", "default"))
+    ap.add_argument("--mtp-draft-tokens", type=int, default=None,
+                    help="native MTP speculative draft tokens per step (default 2 "
+                         "for MTP-capable models; 0 disables)")
     args = ap.parse_args(argv)
+    if args.mtp_draft_tokens is not None:
+        os.environ["OMARCHY_MTP_DRAFT_TOKENS"] = str(max(0, args.mtp_draft_tokens))
     if args.rank < 0:
         ap.error("need --rank (or MLX_RANK)")
     if args.hostfile:
