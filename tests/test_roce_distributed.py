@@ -30,24 +30,14 @@ def _paired_fakeshims():
     return s0, s1
 
 
-class _F32Buf:
-    """Minimal float32 buffer wrapper for testing all_sum without MLX."""
-
-    dtype = "float32"
-
-    def __init__(self, values):
-        self._arr = array.array("f", values)
-        self.shape = (len(values),)
-
-    def __buffer__(self, flags):
-        return memoryview(self._arr).cast("B")
-
-    def tolist(self):
-        return list(self._arr)
+def _f32(values):
+    """Standard Python float32 buffer (works on Python 3.9+ without PEP 688)."""
+    return array.array("f", values)
 
 
 def _connect_pair(transport0="auto", transport1="auto",
-                  loader0=None, loader1=None, max_bytes=4096):
+                  loader0=None, loader1=None, max_bytes=4096,
+                  max_bytes1=None):
     port = _free_port()
     out0, out1 = {}, {}
 
@@ -63,7 +53,8 @@ def _connect_pair(transport0="auto", transport1="auto",
         try:
             out1["g"] = roce_distributed.connect_distributed_group(
                 rank=1, host="127.0.0.1", port=port, transport=transport1,
-                max_bytes=max_bytes, connect_wait_s=5.0, shim_loader=loader1)
+                max_bytes=max_bytes if max_bytes1 is None else max_bytes1,
+                connect_wait_s=5.0, shim_loader=loader1)
         except BaseException as e:
             out1["err"] = e
 
@@ -109,8 +100,8 @@ def test_connect_auto_uses_rocev2_and_runs_collectives_including_chunking():
     assert bytes(ag1[0]) == a0 + a1
 
     # 3. all_sum float32 ring-allreduce exact sum
-    f0 = _F32Buf([1.5, 2.0, -3.5, 4.25])
-    f1 = _F32Buf([0.5, -1.0, 7.5, 1.75])
+    f0 = _f32([1.5, 2.0, -3.5, 4.25])
+    f1 = _f32([0.5, -1.0, 7.5, 1.75])
     sr0, sr1 = [], []
     t0 = threading.Thread(target=lambda: sr0.append(g0.all_sum(f0)))
     t1 = threading.Thread(target=lambda: sr1.append(g1.all_sum(f1)))
@@ -156,8 +147,8 @@ def test_connect_auto_falls_back_cleanly_to_tcp_when_peer_lacks_shim():
     t.join(timeout=5.0)
     assert bytes(rx_box[0]) == msg
 
-    f0 = _F32Buf([10.0, 20.0, 30.0, 40.0])
-    f1 = _F32Buf([1.0, 2.0, 3.0, 4.0])
+    f0 = _f32([10.0, 20.0, 30.0, 40.0])
+    f1 = _f32([1.0, 2.0, 3.0, 4.0])
     sr0, sr1 = [], []
     t0 = threading.Thread(target=lambda: sr0.append(g0.all_sum(f0)))
     t1 = threading.Thread(target=lambda: sr1.append(g1.all_sum(f1)))
@@ -298,7 +289,7 @@ def test_closed_group_refuses_collectives_and_world3_auto_falls_back():
     with pytest.raises(roce_transport.RoceUnavailable):
         g0.all_gather(b"abcd")
     with pytest.raises(roce_transport.RoceUnavailable):
-        g0.all_sum(_F32Buf([1.0, 2.0]))
+        g0.all_sum(_f32([1.0, 2.0]))
 
     ring_called = []
     fake_mx = types.SimpleNamespace(
@@ -310,4 +301,28 @@ def test_closed_group_refuses_collectives_and_world3_auto_falls_back():
     cleanup()
     with pytest.raises(ValueError):
         rank_mod._init_group(fake_mx, {"transport": "roce"}, world=3)
+
+
+def test_tcp_fallback_negotiates_shared_chunk_size_without_deadlock():
+    """Regression: asymmetric max_bytes across peers must agree on min() for
+    TCP chunking so send/recv ACK boundaries never deadlock."""
+    out0, out1 = _connect_pair(
+        "auto", "auto", lambda: None, lambda: None,
+        max_bytes=256, max_bytes1=512)
+    assert "err" not in out0 and "err" not in out1
+    g0, g1 = out0["g"], out1["g"]
+    assert g0.transport_name == "tcp" and g1.transport_name == "tcp"
+    assert g0._max_bytes == 256 and g1._max_bytes == 256
+
+    payload = bytes((i * 7) & 0xFF for i in range(600))
+    rx_box = []
+    t = threading.Thread(
+        target=lambda: rx_box.append(g0.recv_like(bytearray(len(payload)), 1)))
+    t.start()
+    g1.send(payload, 0)
+    t.join(timeout=5.0)
+    assert bytes(rx_box[0]) == payload
+    g0.close()
+    g1.close()
+
 

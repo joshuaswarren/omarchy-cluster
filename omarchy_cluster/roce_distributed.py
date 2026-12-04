@@ -9,6 +9,7 @@ over RDMA when available, with automatic zero-crash fallback to persistent
 """
 from __future__ import annotations
 
+import array
 import errno
 import json
 import socket
@@ -121,6 +122,8 @@ def _is_float32_array(x):
     if _is_mx_array(x):
         mx = _mx_module()
         return x.dtype == mx.float32
+    if isinstance(x, array.array) and x.typecode == "f":
+        return True
     return getattr(x, "dtype", None) == "float32"
 
 
@@ -407,7 +410,8 @@ def connect_distributed_group(
     if transport == "tcp":
         try:
             _send_json_line(sock, {"mode": "tcp", "rank": rank, "roce_ok": False,
-                                   "info": None, "reason": "tcp requested"})
+                                   "info": None, "max_bytes": max_bytes,
+                                   "reason": "tcp requested"})
             peer = _recv_json_line(sock)
             if peer.get("mode") == "roce":
                 raise roce_transport.RoceUnavailable(
@@ -415,11 +419,16 @@ def connect_distributed_group(
         except BaseException:
             sock.close()
             raise
+        peer_max = int(peer.get("max_bytes") or max_bytes)
+        if peer_max <= 0:
+            sock.close()
+            raise ValueError("peer max_bytes must be positive")
+        shared_max = min(max_bytes, peer_max)
         sock.settimeout(None)
         tcp_ch = roce_bench.TcpTensorChannel(sock)
         return TensorDistributedGroup(
             tcp_ch, rank=rank, transport_name="tcp",
-            max_bytes=max_bytes, timeout_s=timeout_s)
+            max_bytes=shared_max, timeout_s=timeout_s)
 
     # Attempt RoCEv2 channel setup on this rank
     roce_ch = None
@@ -446,6 +455,7 @@ def connect_distributed_group(
             "rank": rank,
             "roce_ok": roce_ch is not None,
             "info": roce_ch.info if roce_ch is not None else None,
+            "max_bytes": max_bytes,
             "reason": reason,
         })
         peer = _recv_json_line(sock)
@@ -475,11 +485,16 @@ def connect_distributed_group(
             raise roce_transport.RoceUnavailable(
                 "RoCEv2 setup failed (local=%s, peer=%s)"
                 % (reason, peer.get("reason")))
+        peer_max = int(peer.get("max_bytes") or max_bytes)
+        if peer_max <= 0:
+            sock.close()
+            raise ValueError("peer max_bytes must be positive")
+        shared_max = min(max_bytes, peer_max)
         sock.settimeout(None)
         tcp_ch = roce_bench.TcpTensorChannel(sock)
         return TensorDistributedGroup(
             tcp_ch, rank=rank, transport_name="tcp",
-            max_bytes=max_bytes, timeout_s=timeout_s)
+            max_bytes=shared_max, timeout_s=timeout_s)
     except BaseException:
         if roce_ch is not None:
             roce_ch.close()
