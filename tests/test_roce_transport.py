@@ -1234,5 +1234,42 @@ def test_buffer_view_released_on_close():
     c1.close()
 
 
+def test_shim_defers_buffer_free_until_derived_views_released():
+    """Derived slices/casts keep the underlying ctypes exporter alive after
+    Shim.close(), deferring roce_shim_free_buf until the last derived view
+    drops (no UAF, no leak)."""
+    import ctypes as _ctypes
+    import gc as _gc
+    import types as _types
+
+    backing = (_ctypes.c_ubyte * 64)()
+    addr = _ctypes.addressof(backing)
+    freed = []
+
+    lib = _types.SimpleNamespace(
+        roce_shim_open=lambda _idx: 0,
+        roce_shim_buf_len=lambda _h: 64,
+        roce_shim_buf=lambda _h: addr,
+        roce_shim_close_detach_buf=lambda _h: addr,
+        roce_shim_free_buf=lambda ptr: freed.append(ptr),
+    )
+
+    shim = roce_transport.Shim(lib)
+    shim.open()
+    parent = shim.buffer_view(0, 16)
+    parent[:8] = b"ABCDEFGH"
+    child = parent[2:6]
+    del parent
+    shim.close()
+    _gc.collect()
+    assert freed == [], "backing buffer freed while derived view still alive"
+    assert child.tobytes() == b"CDEF"
+    child.release()
+    del child
+    _gc.collect()
+    assert freed == [addr], "backing buffer not freed after last derived view dropped"
+
+
+
 
 
