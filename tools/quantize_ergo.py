@@ -26,6 +26,7 @@ import sys
 import time
 
 import mlx.core as mx
+import numpy
 
 GROUP = 64
 BITS_ATTN = 4
@@ -60,13 +61,18 @@ def read_shard(path):
         base = 8 + n
         dtypes = {"BF16": mx.bfloat16, "F32": mx.float32, "F16": mx.float16,
                   "U8": mx.uint8, "U32": mx.uint32, "MXFP4": mx.uint8}
+        numpy_dtypes = {"BF16": numpy.uint16, "F32": numpy.float32, "F16": numpy.float16,
+                        "U8": numpy.uint8, "U32": numpy.uint32, "MXFP4": numpy.uint8}
         out = {}
         for name, meta in header.items():
             if name == "__metadata__":
                 continue
-            f.seek(base + meta["offsets"][0])
-            raw = f.read(meta["offsets"][1] - meta["offsets"][0])
-            out[name] = mx.frombuffer(raw, dtype=dtypes[meta["dtype"]]).reshape(meta["shape"])
+            f.seek(base + meta["data_offsets"][0])
+            raw = f.read(meta["data_offsets"][1] - meta["data_offsets"][0])
+            np_raw = numpy.frombuffer(raw, dtype=numpy_dtypes[meta["dtype"]]).reshape(meta["shape"])
+            loaded = mx.array(np_raw)
+            # BF16 has no numpy dtype: the uint16 bit pattern is reinterpreted in place.
+            out[name] = loaded.view(mx.bfloat16) if meta["dtype"] == "BF16" else loaded.astype(dtypes[meta["dtype"]])
         return out
 
 
