@@ -233,6 +233,14 @@ def _sharded_load(model_ref, group, counts=None):
     # reads. It reads this at split time; the Muse adapter reads it at register time, above, so Muse keeps everything.
     os.environ.setdefault("MLX_OMARCHY_PIPELINE_PRUNE", "1")
     model, tokenizer = _pipeline_load(model_ref, group)
+    import mlx.core as mx
+    local_streamed = int(getattr(getattr(model, "model", model), "omarchy_streamed_layers", 0))
+    total_streamed = int(round(mx.distributed.all_sum(
+        mx.array(float(local_streamed), mx.float32), stream=mx.cpu).item()))
+    model.omarchy_streamed_layers = total_streamed
+    if total_streamed > 0 and group.rank() == 0:
+        print("rank 0: disk expert-streaming active (%d layers across cluster); "
+              "auto-disabling default MTP" % total_streamed, flush=True)
     _share_token(model, eager=hasattr(group, "transport_name"))
     return model, tokenizer, counts, layer_ms
 
@@ -262,6 +270,7 @@ def _stream_short_layers(inner, model_ref):
     if cap_env is not None and cap_env.strip().isdigit():
         per_layer = min(per_layer, int(cap_env.strip()))
     n = experts.stream_experts(inner.layers, info["path"], info["weight_map"], per_layer, info["top_k"])
+    object.__setattr__(inner, "omarchy_streamed_layers", int(n))
     if n:
         # Cap MLX's allocator cache when streaming experts so transient buffers do not push the rank into swap.
         import mlx.core as mx
@@ -345,6 +354,13 @@ def _resolve_mtp_draft(model, num_draft_tokens=None):
         return None, 0
     if getattr(inner, "pipeline_size", 1) > 1 and not getattr(
             draft, "supports_pipeline", False):
+        return None, 0
+    # Disk-streamed MoE experts pay ~2x+ synchronous disk misses per K+1 verify
+    # step, regressing tok/s despite fewer pipeline hops; auto-disable default
+    # MTP whenever any rank streams experts (explicit per-request override kept).
+    streamed = int(getattr(model, "omarchy_streamed_layers", 0) or
+                   getattr(inner, "omarchy_streamed_layers", 0))
+    if streamed > 0 and num_draft_tokens is None:
         return None, 0
     return draft, nd
 
@@ -976,7 +992,7 @@ class Engine:
                 inner = getattr(model, "model", None)
                 if isinstance(getattr(inner, "pipeline_rank", None), int) and any(
                         hasattr(getattr(layer, "mlp", None), "switch_mlp") for layer in model.layers):
-                    _stream_short_layers(inner, self.model_ref)
+                    model.omarchy_streamed_layers = int(_stream_short_layers(inner, self.model_ref))
                 mx.eval(model.parameters())
                 self.model, self.tok = model, tok
                 print("rank 0 replica load done: %s" % self.model_ref, flush=True)

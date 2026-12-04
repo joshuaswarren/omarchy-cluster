@@ -68,6 +68,18 @@ def test_resolve_mtp_draft_gates_pipeline_and_tp(monkeypatch):
     tp_model = _fake_pp_mtp_model(supports_pipeline=True, sharded=True)
     assert rank._resolve_mtp_draft(tp_model) == (None, 0)
 
+    # Disk-streamed MoE experts auto-disable default MTP on both model and inner,
+    # while explicit per-request num_draft_tokens still overrides when requested.
+    streamed_model = _fake_pp_mtp_model(supports_pipeline=True)
+    streamed_model.omarchy_streamed_layers = 34
+    assert rank._resolve_mtp_draft(streamed_model) == (None, 0)
+    assert rank._resolve_mtp_draft(streamed_model, 2) == (streamed_model.mtp_draft, 2)
+
+    streamed_inner = _fake_pp_mtp_model(supports_pipeline=True)
+    streamed_inner.model.omarchy_streamed_layers = 8
+    assert rank._resolve_mtp_draft(streamed_inner) == (None, 0)
+    assert rank._resolve_mtp_draft(streamed_inner, 3) == (streamed_inner.mtp_draft, 3)
+
 
 def test_stream_routes_pp_mtp_draft_and_local_sampler(monkeypatch):
     seen = {}
@@ -147,6 +159,13 @@ def test_engine_publishes_num_draft_tokens_and_reports_acceptance(monkeypatch):
     assert seen["nd"] == 0
     assert engine._pending["num_draft_tokens"] == 0
     assert "draft_accepted" not in res0
+
+    # Disk-streamed experts auto-disable default MTP and propagate 0 to rank 1.
+    engine.model.omarchy_streamed_layers = 34
+    res_streamed = engine._generate("hi", 4)
+    assert seen["nd"] == 0
+    assert engine._pending["num_draft_tokens"] == 0
+    assert "draft_accepted" not in res_streamed
 
 
 def test_http_generate_forwards_num_draft_tokens_only_when_specified():
