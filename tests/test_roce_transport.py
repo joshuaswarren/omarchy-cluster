@@ -1191,7 +1191,7 @@ def test_ring_allreduce_rejects_readonly_and_non_contiguous_buffers():
 
 
 def test_connect_rejects_larger_and_smaller_peer_buf_len():
-    """wAY review: both RoceLink.connect and RoceTensorChannel.connect must
+    """Both RoceLink.connect and RoceTensorChannel.connect must
     require exact buf_len equality (not just >=) so tail/slot offsets match."""
     tx, rx = _pair_links()
     small_link = roce_transport.RoceLink(rx, "receiver", buf_len=1 << 20,
@@ -1218,7 +1218,7 @@ def test_connect_rejects_larger_and_smaller_peer_buf_len():
 
 
 def test_buffer_view_released_on_close():
-    """wAY review: zero-copy views into the MR are invalidated on close() so
+    """Zero-copy views into the MR are invalidated on close() so
     retaining a view past close() raises ValueError instead of UAF."""
     c0, c1 = _pair_tensor_channels(max_bytes=64)
     tx_v = c0.tx_view(16, slot=0)

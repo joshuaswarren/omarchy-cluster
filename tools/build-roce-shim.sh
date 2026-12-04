@@ -11,7 +11,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
     if [ -z "$md" ]; then
         for cand in \
             "$HOME/src/MelonDMA/src/dext" \
-            "$HOME/scratch/w7k-cx5-driverkit-20261125/MelonDMA/src/dext"; do
+            "/usr/local/share/MelonDMA/src/dext"; do
             if [ -f "$cand/build/libibverbs.dylib" ]; then
                 md="$cand"
                 break

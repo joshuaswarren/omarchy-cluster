@@ -10,8 +10,8 @@ Usage:
     python3 -m omarchy_cluster.roce_bench --role server --port 19485 \
         --local-ip 169.254.162.115
   Client (e.g. DGX Spark):
-    python3 -m omarchy_cluster.roce_bench --role client --host 100.83.54.18 \
-        --port 19485 --local-ip 169.254.162.106 --tcp-host 100.83.54.18
+    python3 -m omarchy_cluster.roce_bench --role client --host <peer-ip> \
+        --port 19485 --local-ip 169.254.162.106 --tcp-host <peer-ip>
 """
 from __future__ import annotations
 
