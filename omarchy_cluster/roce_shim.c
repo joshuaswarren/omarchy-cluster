@@ -850,9 +850,11 @@ void roce_shim_add_f32_buf(float *dst, const float *src, size_t count)
         dst[i] += src[i];
 }
 
-int32_t roce_shim_close(int32_t h)
+static int32_t close_internal(int32_t h, int detach_buf, void **out_buf)
 {
     struct shim_ctx *g;
+    if (out_buf)
+        *out_buf = NULL;
     pthread_mutex_lock(&ctx_lock);
     g = ctx_of(h);
     if (!g) {
@@ -870,8 +872,31 @@ int32_t roce_shim_close(int32_t h)
         rc = -1;
     if (g->ctx && ibv_close_device(g->ctx))
         rc = -1;
-    free(g->buf);
+    if (detach_buf && out_buf)
+        *out_buf = g->buf;
+    else
+        free(g->buf);
     memset(g, 0, sizeof *g);
     pthread_mutex_unlock(&ctx_lock);
     return rc;
+}
+
+int32_t roce_shim_close(int32_t h)
+{
+    return close_internal(h, 0, NULL);
+}
+
+/* Tear down RDMA resources immediately while detaching the backing heap
+ * allocation so Python can defer free() until the last derived memoryview
+ * over the buffer exporter is released. */
+void *roce_shim_close_detach_buf(int32_t h)
+{
+    void *buf = NULL;
+    close_internal(h, 1, &buf);
+    return buf;
+}
+
+void roce_shim_free_buf(void *buf)
+{
+    free(buf);
 }

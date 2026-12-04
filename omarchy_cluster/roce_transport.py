@@ -140,6 +140,7 @@ class Shim:
         self.lib = lib
         self.h = -1
         self._views = {}
+        self._buf_array = None
 
     def _i(self, name, *argtypes):
         fn = getattr(self.lib, name)
@@ -210,7 +211,9 @@ class Shim:
 
     def buffer_view(self, off, n):
         """Zero-copy writable memoryview into the registered RDMA MR.
-        Valid only while this shim remains open; released on close()."""
+        Directly returned views are released on close(); backing storage is
+        owned by a shared ctypes exporter and freed only after all derived
+        views (slices/casts) are gone."""
         if self.h < 0:
             raise RoceUnavailable("shim is closed")
         total = self.buf_len()
@@ -220,8 +223,11 @@ class Shim:
         addr = self.buf_addr()
         if not addr:
             raise RoceUnavailable("shim buffer not registered")
-        mv = memoryview(
-            (ctypes.c_ubyte * n).from_address(addr + off)).cast("B")
+        if (self._buf_array is None or
+                ctypes.addressof(self._buf_array) != addr or
+                len(self._buf_array) != total):
+            self._buf_array = (ctypes.c_ubyte * total).from_address(addr)
+        mv = memoryview(self._buf_array).cast("B")[off:off + n]
         _track_view(self._views, mv)
         return mv
 
@@ -320,12 +326,32 @@ class Shim:
 
     def close(self):
         _release_views(self._views)
+        arr = self._buf_array
+        self._buf_array = None
         if self.h >= 0:
-            fn = getattr(self.lib, "roce_shim_close")
-            fn.restype = ctypes.c_int32
-            fn.argtypes = [ctypes.c_int32]
-            fn(self.h)
-            self.h = -1
+            if (arr is not None and
+                    hasattr(self.lib, "roce_shim_close_detach_buf") and
+                    hasattr(self.lib, "roce_shim_free_buf")):
+                detach_fn = getattr(self.lib, "roce_shim_close_detach_buf")
+                detach_fn.restype = ctypes.c_void_p
+                detach_fn.argtypes = [ctypes.c_int32]
+                free_fn = getattr(self.lib, "roce_shim_free_buf")
+                free_fn.restype = None
+                free_fn.argtypes = [ctypes.c_void_p]
+                detached = detach_fn(self.h)
+                self.h = -1
+                if detached:
+                    lib_ref = self.lib
+                    weakref.finalize(
+                        arr, lambda ptr, _l=lib_ref, _f=free_fn: _f(ptr),
+                        detached)
+                del arr
+            else:
+                fn = getattr(self.lib, "roce_shim_close")
+                fn.restype = ctypes.c_int32
+                fn.argtypes = [ctypes.c_int32]
+                fn(self.h)
+                self.h = -1
 
 
 def load_shim():
