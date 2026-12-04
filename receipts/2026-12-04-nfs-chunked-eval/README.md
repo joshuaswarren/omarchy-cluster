@@ -7,25 +7,27 @@ buffers cost?
 ## Setup
 
 - Node: the M1 Ultra Mac Studio, macOS, Metal.
-- Checkpoint: 15.3 GiB sharded (model-0000{1,2,3}-of-00003.safetensors + index,
-  arch `qwen3_5`), read through a read-only NFS mount.
+- Checkpoint: 16.1 GB sharded (model-0000{1,2,3}-of-00003.safetensors + index,
+  arch `qwen3_5`), read through a read-only NFS mount (QNAP Public share at
+  /Volumes/QNAP-Public).
 - mlx-lm 0.32.2, single-rank distributed group (world size 1).
 - `run_receipt.py` wraps `mx.eval` to time every chunk, then calls the real
   `rank._pipeline_load`, which takes this PR's chunked path (non-layer parameters
   first, then one eval per layer).
 
-## Result (`receipt.log`, two runs)
+## Result (`receipt.log`, the committed run)
 
-| Metric | Run 1 | Run 2 |
-|---|---|---|
-| Chunked evals | 66 | 66 |
-| Largest chunk | 1.96 s | 1.94 s |
-| Chunks over 1 s | 1 | 1 |
-| Whole load (wall) | 22.9 s | 21.4 s |
-| Effective read rate | ~790 MB/s | ~800 MB/s |
+| Metric | Value |
+|---|---|
+| Chunked evals | 66 |
+| Largest chunk | 1.94 s (embedding + head, 1.43 GB) |
+| Chunks over 1 s | 1 |
+| Whole load (wall) | 19.9 s |
+| Effective read rate | ~872 MB/s |
 
-The one >1 s chunk is the first: embedding plus head, 1.43 GiB. Every
-layer-sized chunk lands at 0.26-0.27 s.
+Every layer-sized chunk lands at 0.26-0.27 s. An earlier unlogged invocation of
+the same script on the same path showed the same shape (66 chunks, largest
+1.96 s, 22.9 s wall, ~790 MB/s).
 
 ## Interpretation
 

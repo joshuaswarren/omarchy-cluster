@@ -1,8 +1,9 @@
 """Runtime receipt for PR #202 ask: _pipeline_load over NFS with per-chunk evals (w7K CHANGES 6be8a6f).
 
-Runs ON the Mac Studio node, against spark's read-only /mnt/offload NFS export, mounted at
-/tmp/offload-nfs. Loads the small MLX checkpoint through the real rank._pipeline_load (the PR's
-chunked-eval path), wraps mx.eval to time every chunk, and reports per-chunk seconds and bytes.
+Runs ON the Mac Studio node, against a checkpoint on a read-only NFS mount (the QNAP Public
+share at /Volumes/QNAP-Public; spark's /mnt/offload export is the other staged option). Loads
+the checkpoint through the real rank._pipeline_load (the PR's chunked-eval path), wraps mx.eval
+to time every chunk, and reports per-chunk seconds and bytes.
 A whole-stage single mx.eval is what timed out over NFS (kIOGPUCommandBufferCallbackErrorTimeout);
 the receipt shows the fixed path completing with layer-sized buffers.
 """
