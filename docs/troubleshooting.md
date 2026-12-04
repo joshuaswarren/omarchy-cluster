@@ -37,6 +37,15 @@ Give a bigger laptop two rank processes (`--nodes` with the node twice) or, on t
 llama.cpp engine, two rpc-servers on two ports with `=GB` budgets each
 ([placement](placement.md#multi-rank-on-one-node)).
 
+On Linux the kernel can also cap one process's GPU memory below free RAM: the
+driver's `gpu_memory` sysfs file (`/sys/class/drm/renderD128/device/gpu_memory`)
+reports `client_limit` (the kernel's `client_mem_limit_pct`, 50% of RAM by default)
+and refuses an allocation once the client holds that much, with the same
+out-of-device-memory error. The rank and the measured split now budget against
+`client_limit` less what the process already holds, so a node is placed layers that
+fit the real ceiling; before that cap, a Linux node with plenty of free RAM could
+still be placed more layers than the driver would ever admit.
+
 ## Quantization limits on the Vulkan backend
 
 Receipts on these nodes cover 2-bit (Muse Spark Open 2-bit mixed: 2-bit experts,
@@ -62,6 +71,16 @@ delete `~/.local/state/omarchy-cluster/layer-ms.json` and restart `serve`.
   is not the reachable one (Wi-Fi laptop, multiple NICs), set `--ring-ip NAME=IP`.
 - A node may run several ranks (own ring port each: 52100, 52101, ...), but all
   its layers must fit its free memory together.
+
+## macOS Local Network permission (Sequoia and Tahoe)
+
+A `cluster-agent` launched over SSH runs in the launchd context, which has no
+Local Network permission, and a daemon cannot answer the privacy prompt. Its ring
+connects to LAN peers then fail with errno 65 ("No route to host") while the peer
+itself is fine. Workaround: approve the agent binary once under System Settings >
+Privacy & Security > Local Network (or launch it once from a GUI session and answer
+the prompt there); the grant then covers the SSH-spawned launches. Linux peers that
+serve ranks also need the ring ports open: `ufw allow 52100:52110/tcp`.
 
 ## Prompts and templates
 
