@@ -22,6 +22,13 @@ def test_gpu_client_budget_skips_zero_limit_and_missing_files(tmp_path):
     assert facts.gpu_client_budget_bytes(str(tmp_path / "absent")) is None
 
 
+def test_gpu_client_budget_requires_a_limit_line(tmp_path):
+    _write_gpu_memory(tmp_path, "user_committed 1024\n")
+    assert facts.gpu_client_budget_bytes(str(tmp_path)) is None
+    _write_gpu_memory(tmp_path, "client_limit not-a-number\n", node="renderD129")
+    assert facts.gpu_client_budget_bytes(str(tmp_path)) is None
+
+
 def test_memory_budget_caps_free_at_client_limit(monkeypatch):
     monkeypatch.setattr(facts, "memory_free_bytes", lambda: 64 * 1024**3)
     monkeypatch.setattr(facts, "gpu_client_budget_bytes", lambda: 10 * 1024**3)
