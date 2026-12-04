@@ -159,7 +159,7 @@ def _sharded_load(model_ref, group, counts=None):
     # reads. It reads this at split time; the Muse adapter reads it at register time, above, so Muse keeps everything.
     os.environ.setdefault("MLX_OMARCHY_PIPELINE_PRUNE", "1")
     model, tokenizer = _pipeline_load(model_ref, group)
-    _share_token(model)
+    _share_token(model, eager=hasattr(group, "transport_name"))
     return model, tokenizer, counts, layer_ms
 
 
@@ -250,6 +250,8 @@ def _pipeline_load(model_ref, group):
     if not path or not os.path.isfile(os.path.join(path, "model.safetensors.index.json")):
         return sharded_load(model_ref, group, None)
     model, config = load_model(Path(path), lazy=True, strict=False)
+    from .roce_distributed import enable_pipeline_layers
+    enable_pipeline_layers(model)
     model.model.pipeline(group)
     _check_rank_files(path, len(model.model.layers), model.model.start_idx, model.model.end_idx)
     for chunk in _parameter_eval_chunks(tree_flatten(model.parameters())):
@@ -456,16 +458,17 @@ def _choose(rows, info, group, now, ms):
 TOP_P_CANDIDATES = 4096
 
 
-def _sampler(sampling, share=None, follow=False):
+def _sampler(sampling, share=None, follow=False, follow_sampler=None):
     """The token picker for stream_generate, or None for plain greedy decode.
     `sampling` is the gateway's {temperature, top_p, seed}; `share` is rank 0's
     all_gather of its pick in a split. Rank 0 alone samples, from one seeded key
     that advances once per token, so a seed fixes the text for a given split.
-    A `follow` rank (every rank but 0 in a split) sees one-hot logits that carry
-    rank 0's token; it takes the argmax, never a sample, or its layers drift."""
+    A `follow` rank (every rank but 0 in a split) takes rank 0's token instead
+    of sampling locally (via `follow_sampler` for eager transports or argmax of
+    the one-hot head for lazy mlx-ring)."""
     import mlx.core as mx
     if follow:
-        return None
+        return follow_sampler
     if not sampling:
         if share is None:
             return None
@@ -499,20 +502,42 @@ def _sampler(sampling, share=None, follow=False):
     return pick
 
 
-def _share_token(model):
+def _share_token(model, eager=False):
     """Only rank 0 samples. It all_gathers its token and every other rank
-    swaps lm_head for that all_gather: ranks on different backends can argmax
-    a near-tie differently (ClusterRun5: 26,1 split, rank texts diverged), and
-    a rank that feeds its own token to its layers corrupts rank 0's output."""
+    receives that exact token so backends never drift on argmax near-ties.
+
+    For lazy ``mlx-ring`` (``eager=False``), follower ranks swap ``lm_head``
+    for an ``all_gather`` one-hot projection (discarded prefill chunks never
+    evaluate it). For eager transports (``eager=True``, e.g. RoCEv2/TCP),
+    follower ranks run ``all_gather`` inside ``omarchy_follow_sampler`` so
+    prefill chunks never trigger an unmatched collective and followers also
+    skip the full-vocab projection."""
     import mlx.core as mx
     if model.model.pipeline_size == 1:
         return
     tied = "lm_head" not in model  # tied embeddings: logits come from embed_tokens.as_linear
     gather = mx.distributed.all_gather  # bound now: _stream's timing must not force it during prefill
     if model.model.pipeline_rank == 0:
-        model.omarchy_share = lambda y: mx.depends(y, gather(y.astype(mx.float32)))
+        if eager:
+            model.omarchy_share = lambda y: mx.depends(
+                y, gather(y.reshape((1,)).astype(mx.float32)))
+        else:
+            model.omarchy_share = lambda y: mx.depends(y, gather(y.astype(mx.float32)))
         return
     model.omarchy_follow = True
+    if eager:
+        def dummy_head(h):
+            return mx.zeros(h.shape[:-1] + (1,), mx.float32)
+
+        def follow_sampler(_logprobs):
+            return gather(mx.zeros((1,), mx.float32))[:1].astype(mx.int32)
+
+        model.omarchy_follow_sampler = follow_sampler
+        if tied:
+            model.model.embed_tokens.as_linear = dummy_head
+        else:
+            model.lm_head = dummy_head
+        return
     vocab = model.model.embed_tokens.weight.shape[0] if tied else model.lm_head.weight.shape[0]
 
     def head(h):
@@ -539,42 +564,96 @@ def _init_ring(mx, wait_s=1800, pause_s=2.0):
             time.sleep(pause_s)
 
 
-def rank1_worker(model_ref, engine, counts=None):
+def _init_group(mx, dist_cfg=None, world=2):
+    """Initialize the distributed collective group.
+
+    When ``dist_cfg`` requests ``transport`` in ``('auto', 'roce', 'tcp')``,
+    bootstraps a 2-rank ``TensorDistributedGroup`` over ``RoceTensorChannel``
+    with automatic fallback to persistent ``TCP_NODELAY`` and installs it onto
+    ``mx.distributed``. Otherwise falls back to upstream ``mx.distributed``
+    ring init unchanged. Returns ``(group, cleanup_fn)``.
+    """
+    dev = (dist_cfg or {}).get("device") or os.environ.get("OMARCHY_MLX_DEVICE")
+    if dev == "cpu":
+        mx.set_default_device(mx.cpu)
+    elif dev == "gpu":
+        mx.set_default_device(mx.gpu)
+
+    transport = (dist_cfg or {}).get("transport") or os.environ.get(
+        "OMARCHY_RANK_TRANSPORT", "mlx-ring")
+    if transport == "mlx-ring":
+        return _init_ring(mx), lambda: None
+    if world != 2:
+        if transport == "auto":
+            return _init_ring(mx), lambda: None
+        raise ValueError("transport=%s requires world=2, got %d"
+                         % (transport, world))
+
+    from .roce_distributed import connect_distributed_group, install_mx_distributed
+    cfg = dist_cfg or {}
+    rank = int(cfg.get("rank", os.environ.get("MLX_RANK", 0)))
+    host = cfg.get("host") or os.environ.get("OMARCHY_DIST_HOST") or (
+        "0.0.0.0" if rank == 0 else "127.0.0.1")
+    port = int(cfg.get("port") or os.environ.get("OMARCHY_DIST_PORT", 19490))
+    group = connect_distributed_group(
+        rank=rank,
+        host=host,
+        port=port,
+        transport=transport,
+        max_bytes=int(cfg.get("max_bytes") or (16 << 20)),
+        path_mtu=int(cfg.get("path_mtu") or 1024),
+        gid_index=cfg.get("gid_index"),
+        local_ip=cfg.get("local_ip"),
+    )
+    patch = install_mx_distributed(group, mx_mod=mx)
+
+    def _cleanup():
+        patch.restore()
+        group.close()
+
+    return group, _cleanup
+
+
+def rank1_worker(model_ref, engine, counts=None, dist_cfg=None, world=2):
     """rank 1: poll rank0's engine for prompts and run the identical
     stream_generate so the pipeline collectives stay in lockstep."""
     import mlx.core as mx
 
-    group = _init_ring(mx)
-    print("rank 1 ring: rank=%d size=%d device=%s"
-          % (group.rank(), group.size(), mx.default_device()), flush=True)
-    model, tokenizer, _, _ = _sharded_load(model_ref, group, counts)
-    print("rank %d sharded_load done: %s layers %d-%d, active %.3f GB, peak %.3f GB" % (
-        group.rank(), model_ref, model.model.start_idx, model.model.end_idx - 1,
-        mx.get_active_memory() / 1e9, mx.get_peak_memory() / 1e9), flush=True)
-    print("rank 1 polling %s/prompt/wait" % engine, flush=True)
-    last_id = None
-    while True:
-        try:
-            job = _poll_job(engine, last_id)
-        except Exception as e:  # noqa: BLE001 - keep polling through errors
-            print("rank 1 poll error: %s" % e, flush=True)
-            time.sleep(2)
-            continue
-        if job is None:
-            continue
-        last_id = job["id"]
-        print("rank 1 job %s: %d prompt tokens" % (last_id, len(job["prompt"])), flush=True)
-        _apply_live_env()
-        if job.get("score"):
-            _score_forward(model, job["prompt"], False)
-            print("rank 1 completed score job %s" % last_id, flush=True)
-            continue
-        marks = [] if job.get("timing") else None
-        parts = [r.text for r in _stream(model, tokenizer, job["prompt"], job["max_tokens"], marks)]
-        print("rank 1 completed job %s: text_sha256 %s" % (
-            last_id, hashlib.sha256("".join(parts).encode()).hexdigest()), flush=True)
-        if marks is not None:
-            print("rank 1 job %s step_ms %s" % (last_id, json.dumps(_step_ms(marks))), flush=True)
+    group, cleanup = _init_group(mx, dist_cfg, world=world)
+    try:
+        print("rank 1 ring: rank=%d size=%d device=%s transport=%s"
+              % (group.rank(), group.size(), mx.default_device(),
+                 getattr(group, "transport_name", "mlx-ring")), flush=True)
+        model, tokenizer, _, _ = _sharded_load(model_ref, group, counts)
+        print("rank %d sharded_load done: %s layers %d-%d, active %.3f GB, peak %.3f GB" % (
+            group.rank(), model_ref, model.model.start_idx, model.model.end_idx - 1,
+            mx.get_active_memory() / 1e9, mx.get_peak_memory() / 1e9), flush=True)
+        print("rank 1 polling %s/prompt/wait" % engine, flush=True)
+        last_id = None
+        while True:
+            try:
+                job = _poll_job(engine, last_id)
+            except Exception as e:  # noqa: BLE001 - keep polling through errors
+                print("rank 1 poll error: %s" % e, flush=True)
+                time.sleep(2)
+                continue
+            if job is None:
+                continue
+            last_id = job["id"]
+            print("rank 1 job %s: %d prompt tokens" % (last_id, len(job["prompt"])), flush=True)
+            _apply_live_env()
+            if job.get("score"):
+                _score_forward(model, job["prompt"], False)
+                print("rank 1 completed score job %s" % last_id, flush=True)
+                continue
+            marks = [] if job.get("timing") else None
+            parts = [r.text for r in _stream(model, tokenizer, job["prompt"], job["max_tokens"], marks)]
+            print("rank 1 completed job %s: text_sha256 %s" % (
+                last_id, hashlib.sha256("".join(parts).encode()).hexdigest()), flush=True)
+            if marks is not None:
+                print("rank 1 job %s step_ms %s" % (last_id, json.dumps(_step_ms(marks))), flush=True)
+    finally:
+        cleanup()
 
 
 _RING_OPS = ("recv_like", "send", "all_gather")
@@ -595,8 +674,10 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
     only moves the wait from the GPU to the host."""
     import mlx.core as mx
     from mlx_lm import stream_generate
-    kw = {"max_tokens": max_tokens, "sampler": _sampler(sampling, getattr(model, "omarchy_share", None),
-                                          getattr(model, "omarchy_follow", False))}
+    kw = {"max_tokens": max_tokens,
+          "sampler": _sampler(sampling, getattr(model, "omarchy_share", None),
+                              getattr(model, "omarchy_follow", False),
+                              getattr(model, "omarchy_follow_sampler", None))}
     timed_steps = marks is not None  # without marks, only the recv_like host eval below runs
     if marks is None:
         marks = []
@@ -679,10 +760,13 @@ class _Watch:
 class Engine:
     """rank 0: run mlx-lm stream_generate per request on one worker thread."""
 
-    def __init__(self, model_ref, world, counts=None):
+    def __init__(self, model_ref, world, counts=None, dist_cfg=None):
         self.model_ref = model_ref
         self.counts = counts
         self.world = world
+        self.dist_cfg = dist_cfg
+        self._group = None
+        self._dist_cleanup = lambda: None
         self.ready = threading.Event()
         self.tok = None
         self.model = None
@@ -696,6 +780,7 @@ class Engine:
         self._watch = {}
         self._status = {"split": None, "layer_ms": None, "every": self.WATCH_EVERY,
                         "parts": {}, "events": [], "running": 0,
+                        "transport": "local" if world == 1 else "mlx-ring",
                         "model": self.model_ref}  # what a request's "model" must match (issue 71)
         self._status_lock = threading.Lock()
         threading.Thread(target=self._boot, daemon=True).start()
@@ -722,11 +807,16 @@ class Engine:
                 self.model, self.tok = model, tok
                 print("rank 0 replica load done: %s" % self.model_ref, flush=True)
             else:
-                group = _init_ring(mx)
+                group, cleanup = _init_group(mx, self.dist_cfg, world=self.world)
+                self._group = group
+                self._dist_cleanup = cleanup
                 if group.size() != self.world:
                     raise RuntimeError("ring size %d != %d" % (group.size(), self.world))
-                print("rank 0 ring: rank=%d size=%d device=%s"
-                      % (group.rank(), group.size(), mx.default_device()), flush=True)
+                tr_name = getattr(group, "transport_name", "mlx-ring")
+                with self._status_lock:
+                    self._status["transport"] = tr_name
+                print("rank 0 ring: rank=%d size=%d device=%s transport=%s"
+                      % (group.rank(), group.size(), mx.default_device(), tr_name), flush=True)
                 self.model, self.tok, split, layer_ms = _sharded_load(self.model_ref, group, self.counts)
                 print("rank 0 sharded_load done: %s layers %d-%d, active %.3f GB, peak %.3f GB" % (
                     self.model_ref, self.model.model.start_idx, self.model.model.end_idx - 1,
@@ -734,6 +824,10 @@ class Engine:
                     flush=True)
                 self._start_watch(split, layer_ms)
         except Exception as e:  # noqa: BLE001 - surfaced via wait_ready
+            try:
+                self._dist_cleanup()
+            except Exception:  # noqa: BLE001
+                pass
             self._error = "%s: %s" % (type(e).__name__, e)
             self.ready.set()
             return
@@ -795,6 +889,8 @@ class Engine:
             prompt = self.tok.apply_chat_template(messages, add_generation_prompt=True,
                                                   **chat_template_kwargs(self.model))
         marks = [] if timing or self._watch else None
+        comm_before = (self._group.stats.snapshot()
+                       if getattr(self._group, "stats", None) is not None else None)
         with self._cond:
             self._id += 1
             self._pending = {"id": self._id, "prompt": prompt,
@@ -819,7 +915,11 @@ class Engine:
                "prefill_ms": round(prefill_ms, 1),
                "decode_ms": round(wall_ms - prefill_ms, 1),
                "tokps": round(response.generation_tps, 2),
-               "peak_memory_gb": round(response.peak_memory, 2)}
+               "peak_memory_gb": round(response.peak_memory, 2),
+               "transport": getattr(self._group, "transport_name",
+                                    "local" if self.world == 1 else "mlx-ring")}
+        if comm_before is not None:
+            res["comm"] = self._group.stats.delta(comm_before)
         if self._fetched is not None:
             res["poll_ms"] = round(1000 * (self._fetched - self._published), 1)
         if timing:
@@ -984,15 +1084,19 @@ class EngineHandler(BaseHTTPRequestHandler):
         return self._json(200, res)
 
 
-def serve_engine(model_ref, world, port, counts=None):
-    engine = Engine(model_ref, world, counts)
+def serve_engine(model_ref, world, port, counts=None, dist_cfg=None):
+    engine = Engine(model_ref, world, counts, dist_cfg=dist_cfg)
     engine.wait_ready()
     EngineHandler.engine = engine
     srv = ThreadingHTTPServer(("0.0.0.0", port), EngineHandler)
     srv.daemon_threads = True
-    print("rank 0 engine on :%d world %d (mlx-lm pipeline path)" % (port, world),
+    print("rank 0 engine on :%d world %d (mlx-lm pipeline path, transport=%s)"
+          % (port, world, engine.status().get("transport")),
           flush=True)
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        engine._dist_cleanup()
 
 
 def main(argv=None):
@@ -1007,19 +1111,53 @@ def main(argv=None):
     ap.add_argument("--engine-port", type=int, default=8031)
     ap.add_argument("--engine", default=None,
                     help="rank 1 only: rank 0 engine base URL")
+    ap.add_argument("--transport", choices=("mlx-ring", "auto", "roce", "tcp"),
+                    default=os.environ.get("OMARCHY_RANK_TRANSPORT", "mlx-ring"),
+                    help="distributed collective transport: auto tries 100GbE RoCEv2 "
+                         "with clean fallback to TCP; roce/tcp force one; mlx-ring uses "
+                         "upstream mx.distributed ring")
+    ap.add_argument("--dist-host", default=os.environ.get("OMARCHY_DIST_HOST"),
+                    help="rank 0 bind / rank 1 connect host for RoCE/TCP bootstrap")
+    ap.add_argument("--dist-port", type=int,
+                    default=int(os.environ.get("OMARCHY_DIST_PORT", "19490")))
+    ap.add_argument("--roce-local-ip", default=os.environ.get("OMARCHY_ROCE_LOCAL_IP"))
+    ap.add_argument("--roce-gid-index", type=int, default=None)
+    ap.add_argument("--roce-mtu", type=int, default=1024)
+    ap.add_argument("--roce-max-bytes", type=int, default=16 << 20)
+    ap.add_argument("--device", choices=("default", "cpu", "gpu"),
+                    default=os.environ.get("OMARCHY_MLX_DEVICE", "default"))
     args = ap.parse_args(argv)
-    if args.rank < 0 or not args.hostfile:
-        ap.error("need --rank/--hostfile (or MLX_RANK/MLX_HOSTFILE)")
-    with open(args.hostfile) as f:
-        world = len(json.load(f))
+    if args.rank < 0:
+        ap.error("need --rank (or MLX_RANK)")
+    if args.hostfile:
+        with open(args.hostfile) as f:
+            hosts = json.load(f)
+        world = len(hosts)
+    elif args.transport != "mlx-ring":
+        world = 2
+    else:
+        ap.error("need --hostfile (or MLX_HOSTFILE)")
     counts = [int(n) for n in args.layers.split(",")] if args.layers else None
+    dist_cfg = None
+    if args.transport != "mlx-ring" or args.device != "default":
+        dist_cfg = {
+            "transport": args.transport,
+            "rank": args.rank,
+            "host": args.dist_host,
+            "port": args.dist_port,
+            "local_ip": args.roce_local_ip,
+            "gid_index": args.roce_gid_index,
+            "path_mtu": args.roce_mtu,
+            "max_bytes": args.roce_max_bytes,
+            "device": None if args.device == "default" else args.device,
+        }
     if args.rank == 0:
-        serve_engine(args.model, world, args.engine_port, counts)
+        serve_engine(args.model, world, args.engine_port, counts, dist_cfg=dist_cfg)
     else:
         if not args.engine:
             ap.error("rank 1 needs --engine (rank 0 base URL)")
-        print("rank 1 starting (mlx-lm pipeline path)", flush=True)
-        rank1_worker(args.model, args.engine, counts)
+        print("rank 1 starting (mlx-lm pipeline path, transport=%s)" % args.transport, flush=True)
+        rank1_worker(args.model, args.engine, counts, dist_cfg=dist_cfg, world=world)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,313 @@
+"""Unit & loopback integration tests for omarchy_cluster.roce_distributed."""
+from __future__ import annotations
+
+import array
+import socket
+import threading
+import types
+
+import pytest
+
+from omarchy_cluster import rank as rank_mod
+from omarchy_cluster import roce_distributed, roce_transport
+
+
+def _free_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def _paired_fakeshims():
+    s0 = roce_transport.FakeShim(qp=101, local_ip="169.254.162.106")
+    s1 = roce_transport.FakeShim(qp=102, local_ip="169.254.162.115")
+    s0.open()
+    s1.open()
+    s0.peer = s1
+    s1.peer = s0
+    return s0, s1
+
+
+class _F32Buf:
+    """Minimal float32 buffer wrapper for testing all_sum without MLX."""
+
+    dtype = "float32"
+
+    def __init__(self, values):
+        self._arr = array.array("f", values)
+        self.shape = (len(values),)
+
+    def __buffer__(self, flags):
+        return memoryview(self._arr).cast("B")
+
+    def tolist(self):
+        return list(self._arr)
+
+
+def _connect_pair(transport0="auto", transport1="auto",
+                  loader0=None, loader1=None, max_bytes=4096):
+    port = _free_port()
+    out0, out1 = {}, {}
+
+    def run0():
+        try:
+            out0["g"] = roce_distributed.connect_distributed_group(
+                rank=0, host="127.0.0.1", port=port, transport=transport0,
+                max_bytes=max_bytes, connect_wait_s=5.0, shim_loader=loader0)
+        except BaseException as e:
+            out0["err"] = e
+
+    def run1():
+        try:
+            out1["g"] = roce_distributed.connect_distributed_group(
+                rank=1, host="127.0.0.1", port=port, transport=transport1,
+                max_bytes=max_bytes, connect_wait_s=5.0, shim_loader=loader1)
+        except BaseException as e:
+            out1["err"] = e
+
+    t0 = threading.Thread(target=run0)
+    t1 = threading.Thread(target=run1)
+    t0.start()
+    t1.start()
+    t0.join(timeout=10.0)
+    t1.join(timeout=10.0)
+    return out0, out1
+
+
+def test_connect_auto_uses_rocev2_and_runs_collectives_including_chunking():
+    s0, s1 = _paired_fakeshims()
+    out0, out1 = _connect_pair("auto", "auto", lambda: s0, lambda: s1,
+                               max_bytes=256)
+    assert "err" not in out0 and "err" not in out1
+    g0, g1 = out0["g"], out1["g"]
+    assert g0.transport_name == "rocev2" and g1.transport_name == "rocev2"
+    assert g0.rank() == 0 and g1.rank() == 1
+    assert g0.size() == 2 and g1.size() == 2
+
+    # 1. send / recv_like with payload > max_bytes (tests automatic chunking)
+    payload = bytes((i * 13) & 0xFF for i in range(600))
+    rx_box = []
+    t_rx = threading.Thread(
+        target=lambda: rx_box.append(g0.recv_like(bytearray(len(payload)), 1)))
+    t_rx.start()
+    g1.send(payload, 0)
+    t_rx.join(timeout=5.0)
+    assert bytes(rx_box[0]) == payload
+
+    # 2. all_gather rank-ordered ([rank0, rank1] on both ranks)
+    a0, a1 = b"RANK0-DATA-00001", b"RANK1-DATA-00002"
+    ag0, ag1 = [], []
+    t0 = threading.Thread(target=lambda: ag0.append(g0.all_gather(a0)))
+    t1 = threading.Thread(target=lambda: ag1.append(g1.all_gather(a1)))
+    t0.start()
+    t1.start()
+    t0.join(timeout=5.0)
+    t1.join(timeout=5.0)
+    assert bytes(ag0[0]) == a0 + a1
+    assert bytes(ag1[0]) == a0 + a1
+
+    # 3. all_sum float32 ring-allreduce exact sum
+    f0 = _F32Buf([1.5, 2.0, -3.5, 4.25])
+    f1 = _F32Buf([0.5, -1.0, 7.5, 1.75])
+    sr0, sr1 = [], []
+    t0 = threading.Thread(target=lambda: sr0.append(g0.all_sum(f0)))
+    t1 = threading.Thread(target=lambda: sr1.append(g1.all_sum(f1)))
+    t0.start()
+    t1.start()
+    t0.join(timeout=5.0)
+    t1.join(timeout=5.0)
+    assert bytes(sr0[0]) == bytes(sr1[0])
+    got = array.array("f")
+    got.frombytes(sr0[0])
+    assert list(got) == [2.0, 1.0, 4.0, 6.0]
+
+    # Telemetry populated
+    d0 = g0.stats.delta({
+        "sends": 0, "recvs": 0, "all_gathers": 0, "all_sums": 0,
+        "bytes_sent": 0, "bytes_recv": 0, "comm_us": 0.0,
+    })
+    assert d0["transport"] == "rocev2"
+    assert d0["recvs"] == 1 and d0["all_gathers"] == 1 and d0["all_sums"] == 1
+    assert d0["bytes_recv"] == len(payload) + len(a0) + 16
+
+    g0.close()
+    g1.close()
+    assert s0.closed and s1.closed
+
+
+def test_connect_auto_falls_back_cleanly_to_tcp_when_peer_lacks_shim():
+    s0, _ = _paired_fakeshims()
+    out0, out1 = _connect_pair("auto", "auto", lambda: s0, lambda: None,
+                               max_bytes=512)
+    assert "err" not in out0 and "err" not in out1
+    g0, g1 = out0["g"], out1["g"]
+    assert g0.transport_name == "tcp" and g1.transport_name == "tcp"
+    assert s0.closed  # partial local shim closed cleanly on fallback
+
+    # Verify collectives work identically over TCP fallback
+    msg = b"fallback-payload-" * 40  # > max_bytes to test TCP chunking too
+    rx_box = []
+    t = threading.Thread(
+        target=lambda: rx_box.append(g0.recv_like(bytearray(len(msg)), 1)))
+    t.start()
+    g1.send(msg, 0)
+    t.join(timeout=5.0)
+    assert bytes(rx_box[0]) == msg
+
+    f0 = _F32Buf([10.0, 20.0, 30.0, 40.0])
+    f1 = _F32Buf([1.0, 2.0, 3.0, 4.0])
+    sr0, sr1 = [], []
+    t0 = threading.Thread(target=lambda: sr0.append(g0.all_sum(f0)))
+    t1 = threading.Thread(target=lambda: sr1.append(g1.all_sum(f1)))
+    t0.start()
+    t1.start()
+    t0.join(timeout=5.0)
+    t1.join(timeout=5.0)
+    got = array.array("f")
+    got.frombytes(sr0[0])
+    assert list(got) == [11.0, 22.0, 33.0, 44.0]
+    assert bytes(sr0[0]) == bytes(sr1[0])
+
+    g0.close()
+    g1.close()
+
+
+def test_connect_auto_falls_back_to_tcp_on_roce_connect_error():
+    s0, s1 = _paired_fakeshims()
+
+    class BrokenConnectShim(roce_transport.FakeShim):
+        def connect(self, *a, **k):
+            raise roce_transport.RoceUnavailable("simulated RTR failure")
+
+    s1_bad = BrokenConnectShim(qp=102, local_ip="169.254.162.115")
+    s1_bad.open()
+    out0, out1 = _connect_pair("auto", "auto", lambda: s0, lambda: s1_bad)
+    assert "err" not in out0 and "err" not in out1
+    g0, g1 = out0["g"], out1["g"]
+    assert g0.transport_name == "tcp" and g1.transport_name == "tcp"
+    assert s0.closed and s1_bad.closed
+    g0.close()
+    g1.close()
+
+
+def test_connect_roce_strict_raises_when_shim_absent():
+    s0, _ = _paired_fakeshims()
+    out0, out1 = _connect_pair("roce", "roce", lambda: s0, lambda: None)
+    assert isinstance(out0.get("err"), roce_transport.RoceUnavailable)
+    assert isinstance(out1.get("err"), roce_transport.RoceUnavailable)
+    assert s0.closed
+
+
+def test_connect_auto_negotiates_tcp_with_forced_tcp_peer():
+    s0, _ = _paired_fakeshims()
+    out0, out1 = _connect_pair("auto", "tcp", lambda: s0, lambda: None)
+    assert "err" not in out0 and "err" not in out1
+    g0, g1 = out0["g"], out1["g"]
+    assert g0.transport_name == "tcp" and g1.transport_name == "tcp"
+    assert s0.closed
+    g0.close()
+    g1.close()
+
+
+def test_install_mx_distributed_patches_and_restores():
+    orig_send = object()
+    orig_recv = object()
+    orig_gather = object()
+    orig_sum = object()
+    fake_dist = types.SimpleNamespace(
+        send=orig_send, recv_like=orig_recv,
+        all_gather=orig_gather, all_sum=orig_sum)
+    fake_mx = types.SimpleNamespace(distributed=fake_dist)
+
+    s0, s1 = _paired_fakeshims()
+    out0, out1 = _connect_pair("auto", "auto", lambda: s0, lambda: s1)
+    g0, g1 = out0["g"], out1["g"]
+
+    patch = roce_distributed.install_mx_distributed(g0, mx_mod=fake_mx)
+    assert fake_dist.send == g0.send
+    assert fake_dist.recv_like == g0.recv_like
+    assert fake_dist.all_gather == g0.all_gather
+    assert fake_dist.all_sum == g0.all_sum
+
+    patch.restore()
+    assert fake_dist.send is orig_send
+    assert fake_dist.recv_like is orig_recv
+    assert fake_dist.all_gather is orig_gather
+    assert fake_dist.all_sum is orig_sum
+    g0.close()
+    g1.close()
+
+
+def test_rank_init_group_wires_roce_and_sets_device(monkeypatch):
+    s0, s1 = _paired_fakeshims()
+    port = _free_port()
+    chosen_dev = []
+
+    def make_fake_mx():
+        dist = types.SimpleNamespace(
+            send=None, recv_like=None, all_gather=None, all_sum=None,
+            init=lambda **_k: None)
+        return types.SimpleNamespace(
+            cpu="CPU_DEV", gpu="GPU_DEV",
+            set_default_device=lambda d: chosen_dev.append(d),
+            distributed=dist)
+
+    mx0, mx1 = make_fake_mx(), make_fake_mx()
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: s0)
+
+    r1_out = {}
+
+    def run1():
+        try:
+            g1 = roce_distributed.connect_distributed_group(
+                rank=1, host="127.0.0.1", port=port, transport="auto",
+                connect_wait_s=5.0, shim_loader=lambda: s1)
+            r1_out["g"] = g1
+        except BaseException as e:
+            r1_out["err"] = e
+
+    t1 = threading.Thread(target=run1)
+    t1.start()
+    g0, cleanup = rank_mod._init_group(mx0, {
+        "transport": "auto", "rank": 0, "host": "127.0.0.1",
+        "port": port, "device": "cpu",
+    }, world=2)
+    t1.join(timeout=5.0)
+    assert "err" not in r1_out
+    assert chosen_dev == ["CPU_DEV"]
+    assert g0.transport_name == "rocev2"
+    assert mx0.distributed.send == g0.send
+    cleanup()
+    r1_out["g"].close()
+    assert mx0.distributed.send is None
+    assert s0.closed and s1.closed
+
+
+def test_closed_group_refuses_collectives_and_world3_auto_falls_back():
+    s0, s1 = _paired_fakeshims()
+    out0, out1 = _connect_pair("auto", "auto", lambda: s0, lambda: s1)
+    g0, g1 = out0["g"], out1["g"]
+    g0.close()
+    g1.close()
+    with pytest.raises(roce_transport.RoceUnavailable):
+        g0.send(b"abcd", 1)
+    with pytest.raises(roce_transport.RoceUnavailable):
+        g0.recv_like(bytearray(4), 1)
+    with pytest.raises(roce_transport.RoceUnavailable):
+        g0.all_gather(b"abcd")
+    with pytest.raises(roce_transport.RoceUnavailable):
+        g0.all_sum(_F32Buf([1.0, 2.0]))
+
+    ring_called = []
+    fake_mx = types.SimpleNamespace(
+        cpu="CPU", gpu="GPU", set_default_device=lambda _d: None,
+        distributed=types.SimpleNamespace(
+            init=lambda backend="ring": (ring_called.append(backend) or "RING_G")))
+    g, cleanup = rank_mod._init_group(fake_mx, {"transport": "auto"}, world=3)
+    assert g == "RING_G" and ring_called == ["ring"]
+    cleanup()
+    with pytest.raises(ValueError):
+        rank_mod._init_group(fake_mx, {"transport": "roce"}, world=3)
+
