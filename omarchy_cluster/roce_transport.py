@@ -59,6 +59,53 @@ COMMIT_STEP = 1  # the tail flag carries (seq + COMMIT_STEP); 0 means idle
 FRAME_HEAD = struct.Struct("<QIII")  # payload len, crc32, chunk seq, total
 MTU_ENUM = {256: 1, 512: 2, 1024: 3, 2048: 4, 4096: 5}
 _PORT = 1
+DTYPE_F32 = 0
+DTYPE_BF16 = 1
+DTYPE_F16 = 2
+ALLREDUCE_DIRECT_THRESHOLD = 32768  # 1-RTT fused exchange+reduce <=32 KiB; 2-step ring above
+
+
+def _bf16_to_f32_py(b):
+    return struct.unpack("<f", struct.pack("<I", (b & 0xFFFF) << 16))[0]
+
+
+def _f32_to_bf16_py(f):
+    try:
+        u = struct.unpack("<I", struct.pack("<f", f))[0]
+    except OverflowError:
+        return 0xFF80 if f < 0 else 0x7F80
+    if (u & 0x7FFFFFFF) > 0x7F800000:
+        return ((u >> 16) | 0x0040) & 0xFFFF
+    lsb = (u >> 16) & 1
+    return ((u + 0x7FFF + lsb) >> 16) & 0xFFFF
+
+
+def _add_bf16_bytes_py(dst_bytes, src_bytes):
+    import array
+    a = array.array("H")
+    b = array.array("H")
+    a.frombytes(dst_bytes)
+    b.frombytes(src_bytes)
+    for i in range(len(a)):
+        a[i] = _f32_to_bf16_py(_bf16_to_f32_py(a[i]) + _bf16_to_f32_py(b[i]))
+    return a.tobytes()
+
+
+def _add_f16_bytes_py(dst_bytes, src_bytes):
+    n = len(dst_bytes) // 2
+    fmt = "<%de" % n
+    a = struct.unpack(fmt, dst_bytes)
+    b = struct.unpack(fmt, src_bytes)
+    # struct 'e' uses IEEE-754 binary16 round-to-nearest-even (clamping overflow to inf)
+    out = []
+    for x, y in zip(a, b):
+        s = float(x) + float(y)
+        if s >= 65520.0:
+            s = float("inf")
+        elif s <= -65520.0:
+            s = float("-inf")
+        out.append(s)
+    return struct.pack(fmt, *out)
 
 
 class RoceUnavailable(Exception):
@@ -313,6 +360,68 @@ class Shim:
         if rc != 0:
             raise RoceUnavailable("reduce_copy_add_f32 failed: %d" % rc)
 
+    def reduce_copy_add_bf16(self, dst_off, rx_off, keep_mv, count):
+        if hasattr(self.lib, "roce_shim_reduce_copy_add_bf16"):
+            ptr, _keep = _writable_buf_ptr_keepalive(keep_mv)
+            rc = self._i("roce_shim_reduce_copy_add_bf16", ctypes.c_size_t,
+                         ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t)(
+                self.h, dst_off, rx_off, ptr, count)
+            if rc != 0:
+                raise RoceUnavailable("reduce_copy_add_bf16 failed: %d" % rc)
+            return
+        nb = count * 2
+        out = _add_bf16_bytes_py(bytes(keep_mv), self.read(rx_off, nb))
+        keep_mv[:] = out
+        self.write_local(dst_off, out)
+
+    def reduce_copy_add_f16(self, dst_off, rx_off, keep_mv, count):
+        if hasattr(self.lib, "roce_shim_reduce_copy_add_f16"):
+            ptr, _keep = _writable_buf_ptr_keepalive(keep_mv)
+            rc = self._i("roce_shim_reduce_copy_add_f16", ctypes.c_size_t,
+                         ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t)(
+                self.h, dst_off, rx_off, ptr, count)
+            if rc != 0:
+                raise RoceUnavailable("reduce_copy_add_f16 failed: %d" % rc)
+            return
+        nb = count * 2
+        out = _add_f16_bytes_py(bytes(keep_mv), self.read(rx_off, nb))
+        keep_mv[:] = out
+        self.write_local(dst_off, out)
+
+    def exchange_reduce(self, tx_off, rx_off, flag_rel, buf_mv, count,
+                        dtype_code, seq, timeout_us=10_000_000):
+        if hasattr(self.lib, "roce_shim_exchange_reduce"):
+            ptr, _keep = _writable_buf_ptr_keepalive(buf_mv)
+            rc = self._i("roce_shim_exchange_reduce", ctypes.c_size_t,
+                         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p,
+                         ctypes.c_size_t, ctypes.c_int32, ctypes.c_uint64,
+                         ctypes.c_uint64)(
+                self.h, tx_off, rx_off, flag_rel, ptr, count, dtype_code,
+                seq, timeout_us)
+            if rc != 0:
+                raise RoceUnavailable("exchange_reduce failed: %d" % rc)
+            return
+        elem = 4 if dtype_code == DTYPE_F32 else 2
+        nb = count * elem
+        self.exchange_buf(tx_off, rx_off, flag_rel, nb, seq, timeout_us,
+                          src=buf_mv)
+        rx_bytes = self.read(rx_off, nb)
+        if dtype_code == DTYPE_F32:
+            import array
+            a = array.array("f")
+            b = array.array("f")
+            a.frombytes(buf_mv)
+            b.frombytes(rx_bytes)
+            for i in range(count):
+                a[i] += b[i]
+            buf_mv[:] = a.tobytes()
+        elif dtype_code == DTYPE_BF16:
+            buf_mv[:] = _add_bf16_bytes_py(bytes(buf_mv), rx_bytes)
+        elif dtype_code == DTYPE_F16:
+            buf_mv[:] = _add_f16_bytes_py(bytes(buf_mv), rx_bytes)
+        else:
+            raise RoceUnavailable("exchange_reduce failed: -6")
+
     def connect(self, peer_gid_hex, peer_qp, peer_psn, mtu_enum,
                 peer_rkey, peer_vaddr, self_psn=0, sgid_index=0):
         rc = self._i("roce_shim_connect",
@@ -354,16 +463,29 @@ class Shim:
                 self.h = -1
 
 
-def load_shim():
-    """A Shim with its device opened, or None. OMARCHY_ROCE_SHIM names an
-    explicit path; otherwise the package default libroce_shim.so is used
-    (build it with tools/build-roce-shim.sh)."""
+def load_shim_lib():
+    """Return the loaded ctypes CDLL for libroce_shim.so without opening an
+    RDMA device (useful for CPU-side C reduction kernels on TCP fallback), or
+    None when the library is absent."""
     path = os.environ.get("OMARCHY_ROCE_SHIM") \
         or os.path.join(os.path.dirname(__file__), "libroce_shim.so")
     if not os.path.exists(path):
         return None
     try:
-        shim = Shim(ctypes.CDLL(path))
+        return ctypes.CDLL(path)
+    except OSError:
+        return None
+
+
+def load_shim():
+    """A Shim with its device opened, or None. OMARCHY_ROCE_SHIM names an
+    explicit path; otherwise the package default libroce_shim.so is used
+    (build it with tools/build-roce-shim.sh)."""
+    lib = load_shim_lib()
+    if lib is None:
+        return None
+    try:
+        shim = Shim(lib)
         shim.open()
         return shim
     except (OSError, RoceUnavailable):
@@ -568,6 +690,42 @@ class FakeShim:
         out = a.tobytes()
         keep_mv[:] = out
         self.wire[dst_off:dst_off + nb] = out
+
+    def reduce_copy_add_bf16(self, dst_off, rx_off, keep_mv, count):
+        nb = count * 2
+        out = _add_bf16_bytes_py(bytes(keep_mv), self.wire[rx_off:rx_off + nb])
+        keep_mv[:] = out
+        self.wire[dst_off:dst_off + nb] = out
+
+    def reduce_copy_add_f16(self, dst_off, rx_off, keep_mv, count):
+        nb = count * 2
+        out = _add_f16_bytes_py(bytes(keep_mv), self.wire[rx_off:rx_off + nb])
+        keep_mv[:] = out
+        self.wire[dst_off:dst_off + nb] = out
+
+    def exchange_reduce(self, tx_off, rx_off, flag_rel, buf_mv, count,
+                        dtype_code, seq, timeout_us=10_000_000):
+        elem = 4 if dtype_code == DTYPE_F32 else 2
+        nb = count * elem
+        self.exchange_buf(tx_off, rx_off, flag_rel, nb, seq, timeout_us,
+                          src=buf_mv)
+        if dtype_code == DTYPE_F32:
+            import array
+            a = array.array("f")
+            b = array.array("f")
+            a.frombytes(buf_mv)
+            b.frombytes(self.wire[rx_off:rx_off + nb])
+            for i in range(count):
+                a[i] += b[i]
+            buf_mv[:] = a.tobytes()
+        elif dtype_code == DTYPE_BF16:
+            buf_mv[:] = _add_bf16_bytes_py(
+                bytes(buf_mv), self.wire[rx_off:rx_off + nb])
+        elif dtype_code == DTYPE_F16:
+            buf_mv[:] = _add_f16_bytes_py(
+                bytes(buf_mv), self.wire[rx_off:rx_off + nb])
+        else:
+            raise RoceUnavailable("exchange_reduce failed: -6")
 
     def connect(self, peer_gid_hex, peer_qp, peer_psn, mtu_enum,
                 peer_rkey, peer_vaddr, self_psn=0, sgid_index=0):
@@ -906,60 +1064,97 @@ class RoceTensorChannel:
         view = self.rx_view(n, slot)
         return view.tobytes() if copy else view
 
-    def ring_allreduce_f32(self, buf, rank, timeout_s=10.0):
-        """Exact 2-rank float32 ring-allreduce (sum) in-place on `buf`.
-        Step 1 (scatter-reduce): rank 0 sends half[1] & reduces half[0],
-        rank 1 sends half[0] & reduces half[1] via simultaneous RDMA exchange
-        plus in-MR float32 vector add.
-        Step 2 (allgather): each rank exchanges its reduced half so both ranks
-        finish with bit-identical float32 sums across all elements."""
+    def _allreduce_typed(self, buf, rank, dtype_code, elem_bytes, name,
+                         timeout_s=10.0,
+                         direct_threshold=ALLREDUCE_DIRECT_THRESHOLD):
         if not self.connected:
             raise RoceUnavailable("channel not connected")
         if rank not in (0, 1):
-            raise ValueError("2-node ring_allreduce_f32 expects rank 0 or 1")
+            raise ValueError("2-node %s expects rank 0 or 1" % name)
         mv = memoryview(buf)
         if mv.readonly:
-            raise TypeError("ring_allreduce_f32 requires a writable buffer")
+            raise TypeError("%s requires a writable buffer" % name)
         if not mv.c_contiguous:
-            raise ValueError("ring_allreduce_f32 requires a C-contiguous buffer")
+            raise ValueError("%s requires a C-contiguous buffer" % name)
         if mv.ndim != 1 or mv.format != "B":
             mv = mv.cast("B")
         total_bytes = len(mv)
         if total_bytes == 0:
             return
-        if total_bytes % 8 != 0:
-            raise ValueError("ring_allreduce_f32 requires a multiple of 8 bytes "
-                             "(even count of float32 elements), got %d"
-                             % total_bytes)
+        min_step = 2 * elem_bytes
+        if total_bytes % min_step != 0:
+            raise ValueError("%s requires a multiple of %d bytes "
+                             "(even count of elements), got %d"
+                             % (name, min_step, total_bytes))
+        timeout_us = int(timeout_s * 1_000_000)
+
+        # Latency-optimal 1-RTT fused exchange+reduce for small TP activations
+        if total_bytes <= direct_threshold and total_bytes <= self.max_bytes:
+            seq = self._next_seq()
+            slot = seq & 1
+            self.shim.exchange_reduce(
+                self.tx_slots[slot], self.rx_slots[slot], self.flag_rel,
+                mv, total_bytes // elem_bytes, dtype_code, seq, timeout_us)
+            return
+
+        # Bandwidth-optimal 2-step scatter-reduce + allgather for larger tensors
         half = total_bytes // 2
         if half > self.max_bytes:
             raise ValueError("half-tensor %d exceeds max_bytes %d"
                              % (half, self.max_bytes))
-        timeout_us = int(timeout_s * 1_000_000)
         send_slice = (half, total_bytes) if rank == 0 else (0, half)
         keep_slice = (0, half) if rank == 0 else (half, total_bytes)
 
-        # Step 1: scatter-reduce — pipelined copy+RDMA swap of peer's half
         seq1 = self._next_seq()
         slot1 = seq1 & 1
         self.shim.exchange_buf(
             self.tx_slots[slot1], self.rx_slots[slot1], self.flag_rel,
             half, seq1, timeout_us, src=mv[send_slice[0]:send_slice[1]])
 
-        # Fused single-pass float32 add: keep += rx[slot1] and write tx[slot2]
         seq2 = self._next_seq()
         slot2 = seq2 & 1
         keep_mv = mv[keep_slice[0]:keep_slice[1]]
-        self.shim.reduce_copy_add_f32(
-            self.tx_slots[slot2], self.rx_slots[slot1], keep_mv, half // 4)
+        count = half // elem_bytes
+        if dtype_code == DTYPE_F32:
+            self.shim.reduce_copy_add_f32(
+                self.tx_slots[slot2], self.rx_slots[slot1], keep_mv, count)
+        elif dtype_code == DTYPE_BF16:
+            self.shim.reduce_copy_add_bf16(
+                self.tx_slots[slot2], self.rx_slots[slot1], keep_mv, count)
+        else:
+            self.shim.reduce_copy_add_f16(
+                self.tx_slots[slot2], self.rx_slots[slot1], keep_mv, count)
 
-        # Step 2: allgather — zero-copy RDMA swap (tx[slot2] already in MR)
         self.shim.exchange_buf(
             self.tx_slots[slot2], self.rx_slots[slot2], self.flag_rel,
             half, seq2, timeout_us)
 
-        # Write peer's reduced half into caller's send_slice (keep_slice done!)
         mv[send_slice[0]:send_slice[1]] = self.rx_view(half, slot2)
+
+    def ring_allreduce_f32(self, buf, rank, timeout_s=10.0,
+                           direct_threshold=ALLREDUCE_DIRECT_THRESHOLD):
+        """Exact 2-rank float32 allreduce (sum) in-place on `buf`. Uses a
+        single-RTT fused RDMA exchange+reduce up to `direct_threshold` and a
+        2-step scatter-reduce + allgather ring above it."""
+        self._allreduce_typed(buf, rank, DTYPE_F32, 4, "ring_allreduce_f32",
+                              timeout_s=timeout_s,
+                              direct_threshold=direct_threshold)
+
+    def ring_allreduce_bf16(self, buf, rank, timeout_s=10.0,
+                            direct_threshold=ALLREDUCE_DIRECT_THRESHOLD):
+        """Exact 2-rank bfloat16 allreduce (fp32-accumulate RNE sum in C)
+        in-place on `buf`."""
+        self._allreduce_typed(buf, rank, DTYPE_BF16, 2, "ring_allreduce_bf16",
+                              timeout_s=timeout_s,
+                              direct_threshold=direct_threshold)
+
+    def ring_allreduce_f16(self, buf, rank, timeout_s=10.0,
+                           direct_threshold=ALLREDUCE_DIRECT_THRESHOLD):
+        """Exact 2-rank float16 allreduce (fp32-accumulate RNE sum in C)
+        in-place on `buf`."""
+        self._allreduce_typed(buf, rank, DTYPE_F16, 2, "ring_allreduce_f16",
+                              timeout_s=timeout_s,
+                              direct_threshold=direct_threshold)
 
     def close(self):
         self.connected = False

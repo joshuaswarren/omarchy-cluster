@@ -118,13 +118,33 @@ def _elementwise_add(mine, peer):
     raise TypeError("elementwise add requires MLX arrays or even float32 buffers")
 
 
-def _is_float32_array(x):
+def _allreduce_dtype(x):
+    """Return ('bf16', 2) | ('f16', 2) | ('f32', 4) | (None, 0) for fused C
+    allreduce dispatch."""
     if _is_mx_array(x):
         mx = _mx_module()
-        return x.dtype == mx.float32
+        dt = x.dtype
+        if dt == mx.bfloat16:
+            return "bf16", 2
+        if dt == mx.float16:
+            return "f16", 2
+        if dt == mx.float32:
+            return "f32", 4
+        return None, 0
     if isinstance(x, array.array) and x.typecode == "f":
-        return True
-    return getattr(x, "dtype", None) == "float32"
+        return "f32", 4
+    dt = getattr(x, "dtype", None)
+    if dt == "bfloat16":
+        return "bf16", 2
+    if dt == "float16":
+        return "f16", 2
+    if dt == "float32":
+        return "f32", 4
+    return None, 0
+
+
+def _is_float32_array(x):
+    return _allreduce_dtype(x)[0] == "f32"
 
 
 class TensorDistributedGroup:
@@ -296,18 +316,27 @@ class TensorDistributedGroup:
 
     def all_sum(self, x, group=None, stream=None):
         mv, nbytes, shape, dtype, _keep = _to_raw_mv(x)
+        dt_name, elem_bytes = _allreduce_dtype(x)
+        min_step = 2 * elem_bytes
+        max_chunk = ((2 * self._max_bytes) // min_step) * min_step if min_step else 0
         with self._lock:
             self._ensure_open()
             t0 = time.perf_counter()
-            if (_is_float32_array(x) and nbytes >= 8 and nbytes % 8 == 0 and
-                    (nbytes // 2) <= self._max_bytes):
+            if (dt_name is not None and nbytes >= min_step and
+                    nbytes % min_step == 0 and max_chunk >= min_step):
                 buf = bytearray(mv)
-                if self._is_roce:
-                    self._channel.ring_allreduce_f32(
-                        buf, rank=self._rank, timeout_s=self._timeout_s)
-                else:
-                    self._channel.ring_allreduce_f32(buf, rank=self._rank)
-                out = _from_raw_mv(memoryview(buf), shape, dtype, x)
+                bmv = memoryview(buf)
+                ar_fn = getattr(self._channel, "ring_allreduce_" + dt_name)
+                direct_thr = min(roce_transport.ALLREDUCE_DIRECT_THRESHOLD,
+                                 self._max_bytes)
+                for off in range(0, nbytes, max_chunk):
+                    sub = bmv[off:off + max_chunk]
+                    if self._is_roce:
+                        ar_fn(sub, rank=self._rank, timeout_s=self._timeout_s,
+                              direct_threshold=direct_thr)
+                    else:
+                        ar_fn(sub, rank=self._rank, direct_threshold=direct_thr)
+                out = _from_raw_mv(bmv, shape, dtype, x)
             else:
                 rx_mv = self._exchange_bytes(mv)
                 peer = _from_raw_mv(rx_mv, shape, dtype, x)
@@ -520,6 +549,10 @@ class _DistributedPatch:
             for name in ("send", "recv_like", "all_gather", "all_sum")
             if hasattr(dist, name)
         }
+        self._added = [
+            name for name in ("send", "recv_like", "all_gather", "all_sum")
+            if name not in self._saved
+        ]
         dist.send = self.group.send
         dist.recv_like = self.group.recv_like
         dist.all_gather = self.group.all_gather
@@ -532,7 +565,11 @@ class _DistributedPatch:
         dist = self._mx.distributed
         for name, fn in self._saved.items():
             setattr(dist, name, fn)
+        for name in getattr(self, "_added", ()):
+            if hasattr(dist, name):
+                delattr(dist, name)
         self._saved = None
+        self._added = ()
 
     def __enter__(self):
         return self.install()

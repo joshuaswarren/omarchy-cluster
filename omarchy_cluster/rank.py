@@ -141,6 +141,52 @@ def _pipeline_split(self, group, counts):
     self.layers[: self.start_idx] = [None] * self.start_idx
 
 
+def _tensor_parallel_load(model_ref, group):
+    """Load `model_ref` lazily, shard transformer layers across `group` via
+    ``model.shard(group)`` (MLX tensor parallelism), materialize only this
+    rank's weight shards, and install rank-0 token sharing so heterogeneous
+    backends (e.g. Metal + CUDA) never drift on argmax ties."""
+    from pathlib import Path
+
+    import mlx.core as mx
+    from mlx.utils import tree_flatten
+    from mlx_lm.utils import _download, load_model, load_tokenizer
+    from . import planner
+    from .adapters import register_adapters
+
+    register_adapters()
+    path = planner.find_model_path(model_ref)
+    model_path = Path(path) if path else _download(model_ref)
+    model, config = load_model(model_path, lazy=True, strict=False)
+    if not hasattr(model, "shard"):
+        raise RuntimeError(
+            "model %s (%s) does not implement tensor-parallel .shard(group)"
+            % (model_ref, type(model).__name__))
+    model.shard(group)
+    for chunk in _parameter_eval_chunks(tree_flatten(model.parameters())):
+        mx.eval(chunk)
+    tokenizer = load_tokenizer(
+        model_path, {"trust_remote_code": True},
+        eos_token_ids=config.get("eos_token_id"))
+    mx.eval(mx.distributed.all_sum(mx.array(1.0), stream=mx.cpu))
+    _share_token(
+        model,
+        eager=hasattr(group, "transport_name"),
+        rank=group.rank(),
+        size=group.size(),
+    )
+    return model, tokenizer
+
+
+def _parallel_mode(dist_cfg=None):
+    mode = (dist_cfg or {}).get("parallel") or os.environ.get(
+        "OMARCHY_RANK_PARALLEL", "pipeline")
+    if mode not in ("pipeline", "tensor"):
+        raise ValueError("unknown parallel mode %r (expected pipeline|tensor)"
+                         % (mode,))
+    return mode
+
+
 def _sharded_load(model_ref, group, counts=None):
     """Load this rank's layers. Returns model, tokenizer, the split, and each
     rank's measured ms/layer (None when the split was given)."""
@@ -502,7 +548,7 @@ def _sampler(sampling, share=None, follow=False, follow_sampler=None):
     return pick
 
 
-def _share_token(model, eager=False):
+def _share_token(model, eager=False, rank=None, size=None):
     """Only rank 0 samples. It all_gathers its token and every other rank
     receives that exact token so backends never drift on argmax near-ties.
 
@@ -513,11 +559,15 @@ def _share_token(model, eager=False):
     prefill chunks never trigger an unmatched collective and followers also
     skip the full-vocab projection."""
     import mlx.core as mx
-    if model.model.pipeline_size == 1:
+    if size is None:
+        size = getattr(model.model, "pipeline_size", 1)
+    if rank is None:
+        rank = getattr(model.model, "pipeline_rank", 0)
+    if size == 1:
         return
     tied = "lm_head" not in model  # tied embeddings: logits come from embed_tokens.as_linear
     gather = mx.distributed.all_gather  # bound now: _stream's timing must not force it during prefill
-    if model.model.pipeline_rank == 0:
+    if rank == 0:
         if eager:
             model.omarchy_share = lambda y: mx.depends(
                 y, gather(y.reshape((1,)).astype(mx.float32)))
@@ -616,18 +666,25 @@ def _init_group(mx, dist_cfg=None, world=2):
 
 def rank1_worker(model_ref, engine, counts=None, dist_cfg=None, world=2):
     """rank 1: poll rank0's engine for prompts and run the identical
-    stream_generate so the pipeline collectives stay in lockstep."""
+    stream_generate so the distributed collectives stay in lockstep."""
     import mlx.core as mx
 
+    parallel = _parallel_mode(dist_cfg)
     group, cleanup = _init_group(mx, dist_cfg, world=world)
     try:
-        print("rank 1 ring: rank=%d size=%d device=%s transport=%s"
+        print("rank 1 ring: rank=%d size=%d device=%s transport=%s parallel=%s"
               % (group.rank(), group.size(), mx.default_device(),
-                 getattr(group, "transport_name", "mlx-ring")), flush=True)
-        model, tokenizer, _, _ = _sharded_load(model_ref, group, counts)
-        print("rank %d sharded_load done: %s layers %d-%d, active %.3f GB, peak %.3f GB" % (
-            group.rank(), model_ref, model.model.start_idx, model.model.end_idx - 1,
-            mx.get_active_memory() / 1e9, mx.get_peak_memory() / 1e9), flush=True)
+                 getattr(group, "transport_name", "mlx-ring"), parallel), flush=True)
+        if parallel == "tensor":
+            model, tokenizer = _tensor_parallel_load(model_ref, group)
+            print("rank %d tensor_parallel_load done: %s (%d layers sharded across %d ranks), active %.3f GB, peak %.3f GB" % (
+                group.rank(), model_ref, len(model.layers), group.size(),
+                mx.get_active_memory() / 1e9, mx.get_peak_memory() / 1e9), flush=True)
+        else:
+            model, tokenizer, _, _ = _sharded_load(model_ref, group, counts)
+            print("rank %d sharded_load done: %s layers %d-%d, active %.3f GB, peak %.3f GB" % (
+                group.rank(), model_ref, model.model.start_idx, model.model.end_idx - 1,
+                mx.get_active_memory() / 1e9, mx.get_peak_memory() / 1e9), flush=True)
         print("rank 1 polling %s/prompt/wait" % engine, flush=True)
         last_id = None
         while True:
@@ -781,6 +838,7 @@ class Engine:
         self._status = {"split": None, "layer_ms": None, "every": self.WATCH_EVERY,
                         "parts": {}, "events": [], "running": 0,
                         "transport": "local" if world == 1 else "mlx-ring",
+                        "parallel": "local" if world == 1 else _parallel_mode(dist_cfg),
                         "model": self.model_ref}  # what a request's "model" must match (issue 71)
         self._status_lock = threading.Lock()
         threading.Thread(target=self._boot, daemon=True).start()
@@ -795,6 +853,11 @@ class Engine:
             # MoE this node cannot hold streams its routed experts as a split rank does.
             # self.model is set last: wait_ready reads a None model as a failed boot.
             if self.world == 1:
+                dev = (self.dist_cfg or {}).get("device") or os.environ.get("OMARCHY_MLX_DEVICE")
+                if dev == "cpu":
+                    mx.set_default_device(mx.cpu)
+                elif dev == "gpu":
+                    mx.set_default_device(mx.gpu)
                 from mlx_lm.utils import load
                 from .adapters import register_adapters
                 register_adapters()
@@ -807,6 +870,7 @@ class Engine:
                 self.model, self.tok = model, tok
                 print("rank 0 replica load done: %s" % self.model_ref, flush=True)
             else:
+                parallel = _parallel_mode(self.dist_cfg)
                 group, cleanup = _init_group(mx, self.dist_cfg, world=self.world)
                 self._group = group
                 self._dist_cleanup = cleanup
@@ -815,14 +879,22 @@ class Engine:
                 tr_name = getattr(group, "transport_name", "mlx-ring")
                 with self._status_lock:
                     self._status["transport"] = tr_name
-                print("rank 0 ring: rank=%d size=%d device=%s transport=%s"
-                      % (group.rank(), group.size(), mx.default_device(), tr_name), flush=True)
-                self.model, self.tok, split, layer_ms = _sharded_load(self.model_ref, group, self.counts)
-                print("rank 0 sharded_load done: %s layers %d-%d, active %.3f GB, peak %.3f GB" % (
-                    self.model_ref, self.model.model.start_idx, self.model.model.end_idx - 1,
-                    mx.get_active_memory() / 1e9, mx.get_peak_memory() / 1e9),
-                    flush=True)
-                self._start_watch(split, layer_ms)
+                    self._status["parallel"] = parallel
+                print("rank 0 ring: rank=%d size=%d device=%s transport=%s parallel=%s"
+                      % (group.rank(), group.size(), mx.default_device(), tr_name, parallel), flush=True)
+                if parallel == "tensor":
+                    self.model, self.tok = _tensor_parallel_load(self.model_ref, group)
+                    print("rank 0 tensor_parallel_load done: %s (%d layers sharded across %d ranks), active %.3f GB, peak %.3f GB" % (
+                        self.model_ref, len(self.model.layers), group.size(),
+                        mx.get_active_memory() / 1e9, mx.get_peak_memory() / 1e9),
+                        flush=True)
+                else:
+                    self.model, self.tok, split, layer_ms = _sharded_load(self.model_ref, group, self.counts)
+                    print("rank 0 sharded_load done: %s layers %d-%d, active %.3f GB, peak %.3f GB" % (
+                        self.model_ref, self.model.model.start_idx, self.model.model.end_idx - 1,
+                        mx.get_active_memory() / 1e9, mx.get_peak_memory() / 1e9),
+                        flush=True)
+                    self._start_watch(split, layer_ms)
         except Exception as e:  # noqa: BLE001 - surfaced via wait_ready
             try:
                 self._dist_cleanup()
@@ -917,7 +989,9 @@ class Engine:
                "tokps": round(response.generation_tps, 2),
                "peak_memory_gb": round(response.peak_memory, 2),
                "transport": getattr(self._group, "transport_name",
-                                    "local" if self.world == 1 else "mlx-ring")}
+                                    "local" if self.world == 1 else "mlx-ring"),
+               "parallel": self._status.get("parallel",
+                                            "local" if self.world == 1 else "pipeline")}
         if comm_before is not None:
             res["comm"] = self._group.stats.delta(comm_before)
         if self._fetched is not None:
@@ -1090,8 +1164,9 @@ def serve_engine(model_ref, world, port, counts=None, dist_cfg=None):
     EngineHandler.engine = engine
     srv = ThreadingHTTPServer(("0.0.0.0", port), EngineHandler)
     srv.daemon_threads = True
-    print("rank 0 engine on :%d world %d (mlx-lm pipeline path, transport=%s)"
-          % (port, world, engine.status().get("transport")),
+    print("rank 0 engine on :%d world %d (mlx-lm %s path, transport=%s)"
+          % (port, world, engine.status().get("parallel"),
+             engine.status().get("transport")),
           flush=True)
     try:
         srv.serve_forever()
@@ -1124,6 +1199,10 @@ def main(argv=None):
     ap.add_argument("--roce-gid-index", type=int, default=None)
     ap.add_argument("--roce-mtu", type=int, default=1024)
     ap.add_argument("--roce-max-bytes", type=int, default=16 << 20)
+    ap.add_argument("--parallel", choices=("pipeline", "tensor"),
+                    default=os.environ.get("OMARCHY_RANK_PARALLEL", "pipeline"),
+                    help="distributed parallelism mode: pipeline splits layers "
+                         "across ranks; tensor shards every layer with model.shard(group)")
     ap.add_argument("--device", choices=("default", "cpu", "gpu"),
                     default=os.environ.get("OMARCHY_MLX_DEVICE", "default"))
     args = ap.parse_args(argv)
@@ -1139,9 +1218,11 @@ def main(argv=None):
         ap.error("need --hostfile (or MLX_HOSTFILE)")
     counts = [int(n) for n in args.layers.split(",")] if args.layers else None
     dist_cfg = None
-    if args.transport != "mlx-ring" or args.device != "default":
+    if (args.transport != "mlx-ring" or args.device != "default" or
+            args.parallel != "pipeline"):
         dist_cfg = {
             "transport": args.transport,
+            "parallel": args.parallel,
             "rank": args.rank,
             "host": args.dist_host,
             "port": args.dist_port,
@@ -1156,7 +1237,8 @@ def main(argv=None):
     else:
         if not args.engine:
             ap.error("rank 1 needs --engine (rank 0 base URL)")
-        print("rank 1 starting (mlx-lm pipeline path, transport=%s)" % args.transport, flush=True)
+        print("rank 1 starting (mlx-lm %s path, transport=%s)"
+              % (args.parallel, args.transport), flush=True)
         rank1_worker(args.model, args.engine, counts, dist_cfg=dist_cfg, world=world)
 
 

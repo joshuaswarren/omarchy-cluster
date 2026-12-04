@@ -351,4 +351,151 @@ def test_roce_negotiates_shared_chunk_size_for_same_aligned_slot():
     g1.close()
 
 
+class _TypedBytes(bytearray):
+    """Python 3.9+ buffer-protocol test double carrying .dtype and .shape."""
+
+    def __init__(self, data, dtype, shape=None):
+        super().__init__(data)
+        self.dtype = dtype
+        self.shape = shape or (len(data),)
+
+
+def _bf16_buf(vals):
+    raw = array.array(
+        "H", [roce_transport._f32_to_bf16_py(float(v)) for v in vals])
+    return _TypedBytes(raw.tobytes(), "bfloat16", (len(vals),))
+
+
+def _f16_buf(vals):
+    import struct
+    return _TypedBytes(
+        struct.pack("<%de" % len(vals), *vals), "float16", (len(vals),))
+
+
+@pytest.mark.parametrize("mode", ["roce", "tcp"])
+def test_all_sum_bf16_and_f16_including_chunked_roce_and_tcp(mode):
+    """TensorDistributedGroup.all_sum routes bfloat16 and float16 through
+    fused ring_allreduce_{bf16,f16}, both small (1-RTT) and oversized
+    (> 2 * max_bytes chunked), producing bit-identical sums across RoCE & TCP."""
+    if mode == "roce":
+        s0, s1 = _paired_fakeshims()
+        out0, out1 = _connect_pair("roce", "roce", lambda: s0, lambda: s1,
+                                   max_bytes=128)
+    else:
+        out0, out1 = _connect_pair("tcp", "tcp", lambda: None, lambda: None,
+                                   max_bytes=128)
+    assert "err" not in out0 and "err" not in out1
+    g0, g1 = out0["g"], out1["g"]
+    assert g0.transport_name == ("rocev2" if mode == "roce" else "tcp")
+
+    # Small (16 bytes <= max_bytes=128 -> 1-RTT direct) and large (640 bytes > 2*128 -> chunked)
+    for count in (8, 320):
+        v0 = [float((i % 7) - 3) * 0.5 for i in range(count)]
+        v1 = [float((i % 5) - 2) * 0.25 for i in range(count)]
+
+        for builder, py_add in (
+            (_bf16_buf, roce_transport._add_bf16_bytes_py),
+            (_f16_buf, roce_transport._add_f16_bytes_py),
+        ):
+            a0, a1 = builder(v0), builder(v1)
+            want = py_add(bytes(a0), bytes(a1))
+            r0, r1 = [], []
+            t0 = threading.Thread(target=lambda: r0.append(g0.all_sum(a0)))
+            t1 = threading.Thread(target=lambda: r1.append(g1.all_sum(a1)))
+            t0.start()
+            t1.start()
+            t0.join(timeout=5.0)
+            t1.join(timeout=5.0)
+            assert bytes(r0[0]) == want
+            assert bytes(r1[0]) == want
+
+    assert g0.stats.all_sums == 4
+    assert g1.stats.all_sums == 4
+    g0.close()
+    g1.close()
+
+
+def test_install_mx_distributed_restore_deletes_added_attrs():
+    """_DistributedPatch.restore() removes any collective attribute that did
+    not exist on mx.distributed before install()."""
+    fake_dist = types.SimpleNamespace(send="ORIG_SEND")
+    fake_mx = types.SimpleNamespace(distributed=fake_dist)
+    s0, s1 = _paired_fakeshims()
+    out0, out1 = _connect_pair("auto", "auto", lambda: s0, lambda: s1)
+    g0, g1 = out0["g"], out1["g"]
+
+    patch = roce_distributed.install_mx_distributed(g0, mx_mod=fake_mx)
+    assert fake_dist.send == g0.send and hasattr(fake_dist, "all_sum")
+    patch.restore()
+    assert fake_dist.send == "ORIG_SEND"
+    assert not hasattr(fake_dist, "recv_like")
+    assert not hasattr(fake_dist, "all_gather")
+    assert not hasattr(fake_dist, "all_sum")
+    g0.close()
+    g1.close()
+
+
+def test_share_token_supports_explicit_tensor_parallel_rank_and_size(monkeypatch):
+    """_share_token(..., rank=r, size=2) works on tensor-parallel models that
+    have no pipeline_rank/pipeline_size attributes."""
+    import sys
+
+    class _FakeArray:
+        def __init__(self, vals):
+            self.vals = list(vals)
+            self.shape = (len(self.vals),)
+
+        def reshape(self, _s):
+            return self
+
+        def astype(self, _dt):
+            return self
+
+        def __getitem__(self, sl):
+            return _FakeArray(self.vals[sl])
+
+    gathered = []
+    fake_mx = types.SimpleNamespace(
+        float32="f32",
+        int32="i32",
+        zeros=lambda shape, _dt=None: _FakeArray([0.0] * shape[-1]),
+        depends=lambda a, _b: a,
+        distributed=types.SimpleNamespace(
+            all_gather=lambda x: (gathered.append(x.vals) or _FakeArray([42.0, 0.0]))
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+
+    class _TPModel(dict):
+        def __init__(self):
+            super().__init__(lm_head="HEAD")
+            self.model = types.SimpleNamespace()  # no pipeline_rank/pipeline_size!
+            self.lm_head = lambda h: h
+
+    m0 = _TPModel()
+    rank_mod._share_token(m0, eager=True, rank=0, size=2)
+    assert callable(m0.omarchy_share) and not getattr(m0, "omarchy_follow", False)
+    out0 = m0.omarchy_share(_FakeArray([42]))
+    assert out0.vals == [42] and gathered == [[42]]
+
+    m1 = _TPModel()
+    rank_mod._share_token(m1, eager=True, rank=1, size=2)
+    assert m1.omarchy_follow is True and callable(m1.omarchy_follow_sampler)
+    tok1 = m1.omarchy_follow_sampler(None)
+    assert tok1.vals == [42.0]
+    dummy = m1.lm_head(_FakeArray([1.0, 2.0]))
+    assert dummy.shape == (1,)
+
+
+def test_parallel_mode_validation(monkeypatch):
+    monkeypatch.delenv("OMARCHY_RANK_PARALLEL", raising=False)
+    assert rank_mod._parallel_mode(None) == "pipeline"
+    assert rank_mod._parallel_mode({"parallel": "tensor"}) == "tensor"
+    assert rank_mod._parallel_mode({"parallel": "pipeline"}) == "pipeline"
+    with pytest.raises(ValueError):
+        rank_mod._parallel_mode({"parallel": "invalid"})
+
+
+
 

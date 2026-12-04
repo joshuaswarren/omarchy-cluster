@@ -1270,6 +1270,147 @@ def test_shim_defers_buffer_free_until_derived_views_released():
     assert freed == [addr], "backing buffer not freed after last derived view dropped"
 
 
+def _pack_bf16(vals):
+    import array as _array
+    raw = _array.array("H", [roce_transport._f32_to_bf16_py(float(v)) for v in vals])
+    return bytearray(raw.tobytes())
+
+
+def _unpack_bf16(buf):
+    import array as _array
+    raw = _array.array("H")
+    raw.frombytes(buf)
+    return [roce_transport._bf16_to_f32_py(u) for u in raw]
+
+
+def _pack_f16(vals):
+    return bytearray(struct.pack("<%de" % len(vals), *vals))
+
+
+def _unpack_f16(buf):
+    return list(struct.unpack("<%de" % (len(buf) // 2), buf))
+
+
+@pytest.mark.parametrize("direct_threshold", [32768, 0])
+def test_tensor_channel_ring_allreduce_bf16_and_f16_direct_and_ring(direct_threshold):
+    """Fused bfloat16 and float16 allreduce must match fp32-accumulate RNE
+    bit-for-bit on both the 1-RTT direct path (<= direct_threshold) and the
+    2-step scatter-reduce + allgather ring (> direct_threshold)."""
+    c0, c1 = _pair_tensor_channels(max_bytes=4096)
+
+    # bfloat16 (including negatives, cancelling terms, and round-to-even values)
+    v0 = [1.5, -3.25, 0.0, 100.0, 0.125, -0.5, 42.0, -7.75] * 4
+    v1 = [2.5, 3.25, -0.0, -99.5, 0.375, -1.5, -2.0, 1.75] * 4
+    b0, b1 = _pack_bf16(v0), _pack_bf16(v1)
+    want_bf16 = roce_transport._add_bf16_bytes_py(bytes(b0), bytes(b1))
+
+    err = []
+
+    def run_peer(fn, buf, rank):
+        try:
+            fn(buf, rank=rank, timeout_s=2.0, direct_threshold=direct_threshold)
+        except BaseException as e:
+            err.append(e)
+
+    t = threading.Thread(target=run_peer, args=(c1.ring_allreduce_bf16, b1, 1))
+    t.start()
+    c0.ring_allreduce_bf16(b0, rank=0, timeout_s=2.0,
+                           direct_threshold=direct_threshold)
+    t.join(timeout=5.0)
+    assert not err
+    assert bytes(b0) == want_bf16 and bytes(b1) == want_bf16
+    assert _unpack_bf16(b0)[:8] == [4.0, 0.0, 0.0, 0.5, 0.5, -2.0, 40.0, -6.0]
+
+    # float16
+    h0, h1 = _pack_f16(v0), _pack_f16(v1)
+    want_f16 = roce_transport._add_f16_bytes_py(bytes(h0), bytes(h1))
+    t = threading.Thread(target=run_peer, args=(c1.ring_allreduce_f16, h1, 1))
+    t.start()
+    c0.ring_allreduce_f16(h0, rank=0, timeout_s=2.0,
+                          direct_threshold=direct_threshold)
+    t.join(timeout=5.0)
+    assert not err
+    assert bytes(h0) == want_f16 and bytes(h1) == want_f16
+    assert _unpack_f16(h0)[:8] == [4.0, 0.0, 0.0, 0.5, 0.5, -2.0, 40.0, -6.0]
+
+    # Boundary & overflow RNE checks: bf16 overflow -> +inf; f16 65504+15 -> 65504, 65504+16 -> +inf
+    import math as _math
+    ov_bf = roce_transport._add_bf16_bytes_py(
+        bytes(_pack_bf16([3.38e38, -3.38e38])),
+        bytes(_pack_bf16([1e38, -1e38])))
+    ov_bf_vals = _unpack_bf16(ov_bf)
+    assert _math.isinf(ov_bf_vals[0]) and ov_bf_vals[0] > 0
+    assert _math.isinf(ov_bf_vals[1]) and ov_bf_vals[1] < 0
+
+    edge_f16 = roce_transport._add_f16_bytes_py(
+        bytes(_pack_f16([65504.0, 65504.0, -65504.0, -65504.0])),
+        bytes(_pack_f16([15.0, 16.0, -15.0, -16.0])))
+    edge_vals = _unpack_f16(edge_f16)
+    assert edge_vals[0] == 65504.0 and _math.isinf(edge_vals[1]) and edge_vals[1] > 0
+    assert edge_vals[2] == -65504.0 and _math.isinf(edge_vals[3]) and edge_vals[3] < 0
+
+    # Input guards: odd count (6 bytes = 3 elements), readonly, non-contiguous, bad rank
+    with pytest.raises(ValueError):
+        c0.ring_allreduce_bf16(bytearray(6), rank=0)
+    with pytest.raises(ValueError):
+        c0.ring_allreduce_f16(bytearray(6), rank=0)
+    with pytest.raises(TypeError):
+        c0.ring_allreduce_bf16(b"\x00" * 8, rank=0)
+    with pytest.raises(ValueError):
+        c0.ring_allreduce_f16(memoryview(bytearray(16))[::2], rank=0)
+    with pytest.raises(ValueError):
+        c0.ring_allreduce_bf16(bytearray(8), rank=2)
+
+    c0.close()
+    c1.close()
+
+
+@pytest.mark.parametrize("direct_threshold", [32768, 0])
+def test_tcp_tensor_channel_bf16_and_f16_match_roce_bit_for_bit(direct_threshold):
+    """TcpTensorChannel bf16/f16 allreduce must match RoceTensorChannel
+    bit-for-bit on both 1-RTT direct and 2-step ring paths."""
+    import socket as _socket
+    from omarchy_cluster import roce_bench
+
+    srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    s1 = _socket.create_connection(("127.0.0.1", port), timeout=5.0)
+    s0, _ = srv.accept()
+    srv.close()
+    try:
+        ch0 = roce_bench.TcpTensorChannel(s0)
+        ch1 = roce_bench.TcpTensorChannel(s1)
+
+        v0 = [1.5, -2.25, 0.5, 16.0, -0.25, 3.0, 7.5, -1.0] * 3
+        v1 = [0.5, 2.25, 1.5, -15.5, 0.75, 4.0, -7.5, 9.0] * 3
+
+        b0, b1 = _pack_bf16(v0), _pack_bf16(v1)
+        want_bf16 = roce_transport._add_bf16_bytes_py(bytes(b0), bytes(b1))
+        t = threading.Thread(
+            target=ch1.ring_allreduce_bf16,
+            kwargs={"buf": b1, "rank": 1, "direct_threshold": direct_threshold})
+        t.start()
+        ch0.ring_allreduce_bf16(b0, rank=0, direct_threshold=direct_threshold)
+        t.join(timeout=5.0)
+        assert bytes(b0) == want_bf16 and bytes(b1) == want_bf16
+
+        h0, h1 = _pack_f16(v0), _pack_f16(v1)
+        want_f16 = roce_transport._add_f16_bytes_py(bytes(h0), bytes(h1))
+        t = threading.Thread(
+            target=ch1.ring_allreduce_f16,
+            kwargs={"buf": h1, "rank": 1, "direct_threshold": direct_threshold})
+        t.start()
+        ch0.ring_allreduce_f16(h0, rank=0, direct_threshold=direct_threshold)
+        t.join(timeout=5.0)
+        assert bytes(h0) == want_f16 and bytes(h1) == want_f16
+    finally:
+        s0.close()
+        s1.close()
+
+
+
 
 
 
