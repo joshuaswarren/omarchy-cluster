@@ -140,7 +140,7 @@ def test_engine_publishes_num_draft_tokens_and_reports_acceptance(monkeypatch):
     assert engine._pending["num_draft_tokens"] == 3
     assert res["num_draft_tokens"] == 3
     assert res["draft_accepted"] == 2
-    assert res["draft_accept_rate"] == 0.5
+    assert res["draft_token_fraction"] == 0.5
 
     # Per-request override to 0 disables MTP cleanly and omits draft stats.
     res0 = engine._generate("hi", 4, num_draft_tokens=0)

@@ -1121,7 +1121,7 @@ class Engine:
         if resolved_nd > 0:
             res["num_draft_tokens"] = resolved_nd
             res["draft_accepted"] = draft_accepted
-            res["draft_accept_rate"] = round(
+            res["draft_token_fraction"] = round(
                 draft_accepted / max(response.generation_tokens, 1), 4)
         if comm_before is not None:
             res["comm"] = self._group.stats.delta(comm_before)
