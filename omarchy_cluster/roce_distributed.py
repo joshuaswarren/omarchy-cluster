@@ -1,0 +1,620 @@
+"""RoCEv2 distributed collective backend for 2-node MLX inference.
+
+Wires ``RoceTensorChannel`` (RDMA WRITE + fused ring-allreduce over 100GbE
+RoCEv2, bridging Linux libibverbs and macOS MelonDMA) directly into
+``mlx.core.distributed`` (``send``, ``recv_like``, ``all_gather``, ``all_sum``)
+so pipeline-parallel hidden-state handoffs and tensor-parallel allreduces run
+over RDMA when available, with automatic zero-crash fallback to persistent
+``TCP_NODELAY``.
+"""
+from __future__ import annotations
+
+import array
+import errno
+import json
+import socket
+import threading
+import time
+
+from . import roce_bench, roce_transport
+
+
+class DistributedStats:
+    """Per-rank wire telemetry counters for distributed collectives."""
+
+    def __init__(self, transport):
+        self.transport = transport
+        self.sends = 0
+        self.recvs = 0
+        self.all_gathers = 0
+        self.all_sums = 0
+        self.bytes_sent = 0
+        self.bytes_recv = 0
+        self.comm_us = 0.0
+
+    def snapshot(self):
+        return {
+            "transport": self.transport,
+            "sends": self.sends,
+            "recvs": self.recvs,
+            "all_gathers": self.all_gathers,
+            "all_sums": self.all_sums,
+            "bytes_sent": self.bytes_sent,
+            "bytes_recv": self.bytes_recv,
+            "comm_us": self.comm_us,
+        }
+
+    def delta(self, prev):
+        sends = self.sends - prev["sends"]
+        recvs = self.recvs - prev["recvs"]
+        gathers = self.all_gathers - prev["all_gathers"]
+        sums = self.all_sums - prev["all_sums"]
+        return {
+            "transport": self.transport,
+            "ops": sends + recvs + gathers + sums,
+            "sends": sends,
+            "recvs": recvs,
+            "all_gathers": gathers,
+            "all_sums": sums,
+            "bytes_sent": self.bytes_sent - prev["bytes_sent"],
+            "bytes_recv": self.bytes_recv - prev["bytes_recv"],
+            "comm_ms": round((self.comm_us - prev["comm_us"]) / 1e3, 3),
+        }
+
+
+def _mx_module():
+    import mlx.core as mx
+    return mx
+
+
+def _is_mx_array(x):
+    cls = type(x)
+    return cls.__module__.startswith("mlx.") and cls.__name__ == "array"
+
+
+def _to_raw_mv(x):
+    """Evaluate and extract a contiguous 1-D byte memoryview from an MLX array
+    or plain buffer-protocol object. Returns (mv, nbytes, shape, dtype, keep)."""
+    if _is_mx_array(x):
+        mx = _mx_module()
+        flat = x.reshape(-1).view(mx.uint8)
+        mx.eval(flat)
+        mv = memoryview(flat)
+        if mv.ndim != 1 or mv.format != "B":
+            mv = mv.cast("B")
+        return mv, len(mv), x.shape, x.dtype, flat
+    mv = memoryview(x)
+    if mv.ndim != 1 or mv.format != "B":
+        mv = mv.cast("B")
+    return mv, len(mv), getattr(x, "shape", (len(mv),)), getattr(x, "dtype", None), x
+
+
+def _from_raw_mv(mv, shape, dtype, template):
+    """Reconstruct an MLX array (preserving bf16/fp16/fp32/int32 bit-for-bit)
+    or a plain bytearray for non-MLX test buffers."""
+    if _is_mx_array(template):
+        mx = _mx_module()
+        if len(mv) == 0:
+            return mx.zeros(shape, dtype=dtype)
+        # mx.array(mv, uint8) copies mv eagerly into MLX storage before return,
+        # so the caller's MR rx slot is immediately safe to reuse without a GPU flush.
+        return mx.array(mv, dtype=mx.uint8).view(dtype).reshape(shape)
+    return bytearray(mv)
+
+
+def _concat_rank_order(mine, peer, rank):
+    a, b = (mine, peer) if rank == 0 else (peer, mine)
+    if _is_mx_array(mine):
+        mx = _mx_module()
+        if mine.ndim == 0:
+            return mx.stack([a, b], axis=0)
+        return mx.concatenate([a, b], axis=0)
+    return bytearray(bytes(a) + bytes(b))
+
+
+def _elementwise_add(mine, peer):
+    if _is_mx_array(mine):
+        return mine + peer
+    raise TypeError("elementwise add requires MLX arrays or even float32 buffers")
+
+
+def _is_float32_array(x):
+    if _is_mx_array(x):
+        mx = _mx_module()
+        return x.dtype == mx.float32
+    if isinstance(x, array.array) and x.typecode == "f":
+        return True
+    return getattr(x, "dtype", None) == "float32"
+
+
+class TensorDistributedGroup:
+    """2-rank distributed collective group backed by ``RoceTensorChannel`` or
+    ``TcpTensorChannel``.
+
+    Implements the ``mx.distributed`` group & collective contract (``rank()``,
+    ``size()``, ``send``, ``recv_like``, ``all_gather``, ``all_sum``) over one
+    persistent point-to-point channel. Payloads exceeding ``max_bytes`` are
+    chunked automatically so long prefill prompts never hit MR size limits.
+    """
+
+    def __init__(self, channel, rank, transport_name="rocev2",
+                 max_bytes=None, timeout_s=30.0):
+        if rank not in (0, 1):
+            raise ValueError("2-node TensorDistributedGroup expects rank 0 or 1")
+        self._channel = channel
+        self._rank = int(rank)
+        self.transport_name = str(transport_name)
+        self._is_roce = isinstance(channel, roce_transport.RoceTensorChannel)
+        self._max_bytes = int(
+            max_bytes or getattr(channel, "max_bytes", 16 << 20))
+        self._timeout_s = float(timeout_s)
+        self._lock = threading.Lock()
+        self._closed = False
+        self.stats = DistributedStats(self.transport_name)
+
+    def rank(self):
+        return self._rank
+
+    def size(self):
+        return 2
+
+    def _peer(self):
+        return 1 - self._rank
+
+    def _send_bytes(self, mv):
+        n = len(mv)
+        if n == 0:
+            if self._is_roce:
+                self._channel.send_tensor(b"", timeout_s=self._timeout_s,
+                                          wait_ack=True)
+            else:
+                self._channel.send_tensor(b"", wait_ack=True)
+            return
+        step = self._max_bytes
+        for off in range(0, n, step):
+            chunk = mv[off:off + step]
+            if self._is_roce:
+                self._channel.send_tensor(chunk, timeout_s=self._timeout_s,
+                                          wait_ack=True)
+            else:
+                self._channel.send_tensor(chunk, wait_ack=True)
+
+    def _recv_bytes(self, nbytes):
+        if nbytes == 0:
+            if self._is_roce:
+                self._channel.recv_tensor(0, timeout_s=self._timeout_s,
+                                          send_ack=True, copy=False)
+            else:
+                self._channel.recv_tensor_into(bytearray(), send_ack=True)
+            return memoryview(b"")
+        step = self._max_bytes
+        if nbytes <= step:
+            if self._is_roce:
+                return self._channel.recv_tensor(
+                    nbytes, timeout_s=self._timeout_s,
+                    send_ack=True, copy=False)
+            buf = bytearray(nbytes)
+            self._channel.recv_tensor_into(buf, send_ack=True)
+            return memoryview(buf)
+        buf = bytearray(nbytes)
+        out_mv = memoryview(buf)
+        for off in range(0, nbytes, step):
+            cnt = min(step, nbytes - off)
+            if self._is_roce:
+                v = self._channel.recv_tensor(
+                    cnt, timeout_s=self._timeout_s,
+                    send_ack=True, copy=False)
+                out_mv[off:off + cnt] = v
+            else:
+                self._channel.recv_tensor_into(
+                    out_mv[off:off + cnt], send_ack=True)
+        return out_mv
+
+    def _exchange_bytes(self, mv):
+        n = len(mv)
+        if n == 0:
+            if self._is_roce:
+                self._channel.exchange_tensor(b"", timeout_s=self._timeout_s,
+                                              copy=False)
+            else:
+                self._channel.exchange_tensor_into(b"", bytearray())
+            return memoryview(b"")
+        step = self._max_bytes
+        if n <= step:
+            if self._is_roce:
+                return self._channel.exchange_tensor(
+                    mv, timeout_s=self._timeout_s, copy=False)
+            buf = bytearray(n)
+            self._channel.exchange_tensor_into(mv, buf)
+            return memoryview(buf)
+        buf = bytearray(n)
+        out_mv = memoryview(buf)
+        for off in range(0, n, step):
+            cnt = min(step, n - off)
+            if self._is_roce:
+                v = self._channel.exchange_tensor(
+                    mv[off:off + cnt], timeout_s=self._timeout_s, copy=False)
+                out_mv[off:off + cnt] = v
+            else:
+                self._channel.exchange_tensor_into(
+                    mv[off:off + cnt], out_mv[off:off + cnt])
+        return out_mv
+
+    def _ensure_open(self):
+        if self._closed:
+            raise roce_transport.RoceUnavailable("distributed group is closed")
+
+    def send(self, x, dst, group=None, stream=None):
+        if int(dst) != self._peer():
+            raise ValueError("2-node send dst=%s mismatches peer=%d"
+                             % (dst, self._peer()))
+        mv, nbytes, _shape, _dtype, _keep = _to_raw_mv(x)
+        with self._lock:
+            self._ensure_open()
+            t0 = time.perf_counter()
+            self._send_bytes(mv)
+            self.stats.comm_us += (time.perf_counter() - t0) * 1e6
+            self.stats.sends += 1
+            self.stats.bytes_sent += nbytes
+        return x
+
+    def recv_like(self, x, src, group=None, stream=None):
+        if int(src) != self._peer():
+            raise ValueError("2-node recv_like src=%s mismatches peer=%d"
+                             % (src, self._peer()))
+        if _is_mx_array(x):
+            nbytes, shape, dtype = int(x.nbytes), x.shape, x.dtype
+        else:
+            mv = memoryview(x)
+            if mv.ndim != 1 or mv.format != "B":
+                mv = mv.cast("B")
+            nbytes = len(mv)
+            shape = getattr(x, "shape", (nbytes,))
+            dtype = getattr(x, "dtype", None)
+        with self._lock:
+            self._ensure_open()
+            t0 = time.perf_counter()
+            rx_mv = self._recv_bytes(nbytes)
+            out = _from_raw_mv(rx_mv, shape, dtype, x)
+            self.stats.comm_us += (time.perf_counter() - t0) * 1e6
+            self.stats.recvs += 1
+            self.stats.bytes_recv += nbytes
+        return out
+
+    def all_gather(self, x, group=None, stream=None):
+        mv, nbytes, shape, dtype, _keep = _to_raw_mv(x)
+        with self._lock:
+            self._ensure_open()
+            t0 = time.perf_counter()
+            rx_mv = self._exchange_bytes(mv)
+            peer = _from_raw_mv(rx_mv, shape, dtype, x)
+            self.stats.comm_us += (time.perf_counter() - t0) * 1e6
+            self.stats.all_gathers += 1
+            self.stats.bytes_sent += nbytes
+            self.stats.bytes_recv += nbytes
+        return _concat_rank_order(x, peer, self._rank)
+
+    def all_sum(self, x, group=None, stream=None):
+        mv, nbytes, shape, dtype, _keep = _to_raw_mv(x)
+        with self._lock:
+            self._ensure_open()
+            t0 = time.perf_counter()
+            if (_is_float32_array(x) and nbytes >= 8 and nbytes % 8 == 0 and
+                    (nbytes // 2) <= self._max_bytes):
+                buf = bytearray(mv)
+                if self._is_roce:
+                    self._channel.ring_allreduce_f32(
+                        buf, rank=self._rank, timeout_s=self._timeout_s)
+                else:
+                    self._channel.ring_allreduce_f32(buf, rank=self._rank)
+                out = _from_raw_mv(memoryview(buf), shape, dtype, x)
+            else:
+                rx_mv = self._exchange_bytes(mv)
+                peer = _from_raw_mv(rx_mv, shape, dtype, x)
+                out = _elementwise_add(x, peer)
+            self.stats.comm_us += (time.perf_counter() - t0) * 1e6
+            self.stats.all_sums += 1
+            self.stats.bytes_sent += nbytes
+            self.stats.bytes_recv += nbytes
+        return out
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._is_roce:
+                self._channel.close()
+            else:
+                sock = getattr(self._channel, "sock", None)
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+
+def _send_json_line(sock, obj):
+    roce_bench._send_json_line(sock, obj)
+
+
+def _recv_json_line(sock):
+    return roce_bench._recv_json_line(sock)
+
+
+def _open_bootstrap_socket(rank, host, port, wait_s=60.0):
+    """Establish the paired bootstrap TCP socket between rank 0 and rank 1.
+    Either rank may start first."""
+    deadline = time.monotonic() + float(wait_s)
+    if rank == 0:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((host, int(port)))
+        srv.listen(1)
+        srv.settimeout(max(1.0, float(wait_s)))
+        try:
+            conn, _ = srv.accept()
+            conn.settimeout(None)
+            return conn
+        finally:
+            srv.close()
+    while True:
+        try:
+            conn = socket.create_connection((host, int(port)), timeout=5.0)
+            conn.settimeout(None)
+            return conn
+        except OSError as e:
+            if time.monotonic() >= deadline or e.errno not in (
+                    errno.ECONNREFUSED, errno.ETIMEDOUT, errno.EHOSTUNREACH,
+                    None):
+                raise
+            time.sleep(0.25)
+
+
+def connect_distributed_group(
+    rank,
+    host,
+    port=19490,
+    *,
+    transport="auto",
+    max_bytes=16 << 20,
+    path_mtu=1024,
+    gid_index=None,
+    local_ip=None,
+    timeout_s=30.0,
+    connect_wait_s=60.0,
+    shim_loader=None,
+):
+    """Bootstrap a 2-rank distributed collective group over RoCEv2 with
+    automatic zero-crash fallback to persistent TCP_NODELAY.
+
+    ``transport``:
+      - ``"auto"``: try RoCEv2 (``RoceTensorChannel``) on both ranks; fall back
+        cleanly to persistent TCP on the already-open socket if either rank
+        lacks a working shim or QP setup fails.
+      - ``"roce"``: require RoCEv2 (raise ``RoceUnavailable`` on failure).
+      - ``"tcp"``: use persistent ``TCP_NODELAY`` directly (for matched A/B).
+    """
+    if rank not in (0, 1):
+        raise ValueError("2-node connect_distributed_group expects rank 0 or 1")
+    if transport not in ("auto", "roce", "tcp"):
+        raise ValueError("unknown transport %r (expected auto|roce|tcp)"
+                         % (transport,))
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+
+    sock = _open_bootstrap_socket(rank, host, port, wait_s=connect_wait_s)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.settimeout(max(1.0, float(timeout_s)))
+
+    if transport == "tcp":
+        try:
+            _send_json_line(sock, {"mode": "tcp", "rank": rank, "roce_ok": False,
+                                   "info": None, "max_bytes": max_bytes,
+                                   "reason": "tcp requested"})
+            peer = _recv_json_line(sock)
+            if peer.get("mode") == "roce":
+                raise roce_transport.RoceUnavailable(
+                    "peer required roce while local forced tcp")
+        except BaseException:
+            sock.close()
+            raise
+        peer_max = int(peer.get("max_bytes") or max_bytes)
+        if peer_max <= 0:
+            sock.close()
+            raise ValueError("peer max_bytes must be positive")
+        shared_max = min(max_bytes, peer_max)
+        sock.settimeout(None)
+        tcp_ch = roce_bench.TcpTensorChannel(sock)
+        return TensorDistributedGroup(
+            tcp_ch, rank=rank, transport_name="tcp",
+            max_bytes=shared_max, timeout_s=timeout_s)
+
+    # Attempt RoCEv2 channel setup on this rank
+    roce_ch = None
+    reason = None
+    try:
+        shim = (shim_loader or roce_transport.load_shim)()
+        if shim is None:
+            reason = "no RoCE shim available"
+        else:
+            try:
+                roce_ch = roce_transport.RoceTensorChannel(
+                    shim, max_bytes=max_bytes, path_mtu=path_mtu,
+                    gid_index=gid_index, local_ip=local_ip)
+            except BaseException:
+                shim.close()
+                raise
+    except Exception as e:  # noqa: BLE001
+        reason = str(e)
+        roce_ch = None
+
+    try:
+        _send_json_line(sock, {
+            "mode": transport,
+            "rank": rank,
+            "roce_ok": roce_ch is not None,
+            "info": roce_ch.info if roce_ch is not None else None,
+            "max_bytes": max_bytes,
+            "reason": reason,
+        })
+        peer = _recv_json_line(sock)
+        peer_max = int(peer.get("max_bytes") or max_bytes)
+        if peer_max <= 0:
+            raise ValueError("peer max_bytes must be positive")
+        shared_max = min(max_bytes, peer_max)
+
+        if roce_ch is not None and peer.get("roce_ok") and peer.get("info"):
+            conn_err = None
+            try:
+                roce_ch.connect(peer["info"])
+            except Exception as e:  # noqa: BLE001
+                conn_err = str(e)
+            _send_json_line(sock, {"connected": conn_err is None,
+                                   "reason": conn_err})
+            peer_conn = _recv_json_line(sock)
+            if conn_err is None and peer_conn.get("connected"):
+                sock.close()
+                return TensorDistributedGroup(
+                    roce_ch, rank=rank, transport_name="rocev2",
+                    max_bytes=shared_max, timeout_s=timeout_s)
+            reason = conn_err or peer_conn.get("reason") or "peer connect failed"
+
+        # RoCE could not come up on both ranks
+        if roce_ch is not None:
+            roce_ch.close()
+            roce_ch = None
+        if transport == "roce":
+            sock.close()
+            raise roce_transport.RoceUnavailable(
+                "RoCEv2 setup failed (local=%s, peer=%s)"
+                % (reason, peer.get("reason")))
+        sock.settimeout(None)
+        tcp_ch = roce_bench.TcpTensorChannel(sock)
+        return TensorDistributedGroup(
+            tcp_ch, rank=rank, transport_name="tcp",
+            max_bytes=shared_max, timeout_s=timeout_s)
+    except BaseException:
+        if roce_ch is not None:
+            roce_ch.close()
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+class _DistributedPatch:
+    """Context manager / handle installing a TensorDistributedGroup onto
+    ``mlx.core.distributed``."""
+
+    def __init__(self, group, mx_mod=None):
+        self.group = group
+        self._mx = mx_mod or _mx_module()
+        self._saved = None
+
+    def install(self):
+        dist = self._mx.distributed
+        self._saved = {
+            name: getattr(dist, name)
+            for name in ("send", "recv_like", "all_gather", "all_sum")
+            if hasattr(dist, name)
+        }
+        dist.send = self.group.send
+        dist.recv_like = self.group.recv_like
+        dist.all_gather = self.group.all_gather
+        dist.all_sum = self.group.all_sum
+        return self
+
+    def restore(self):
+        if self._saved is None:
+            return
+        dist = self._mx.distributed
+        for name, fn in self._saved.items():
+            setattr(dist, name, fn)
+        self._saved = None
+
+    def __enter__(self):
+        return self.install()
+
+    def __exit__(self, *_exc):
+        self.restore()
+
+
+def install_mx_distributed(group, mx_mod=None):
+    """Install ``group`` onto ``mlx.core.distributed`` and return a handle
+    whose ``restore()`` reverts the patch."""
+    return _DistributedPatch(group, mx_mod=mx_mod).install()
+
+
+_PIPELINED_INNER_CACHE = {}
+_PIPELINED_OUTER_CACHE = {}
+
+
+def enable_pipeline_layers(model):
+    """Ensure ``model`` supports ``PipelineMixin`` layer splitting.
+
+    Models that already inherit ``PipelineMixin`` (e.g. DeepSeek-V3, GLM-4 MoE,
+    Ministral-3, Ergo, Muse Spark) are returned untouched. Standard transformer
+    models with ``model.model.{layers, embed_tokens, norm}`` (e.g. Qwen3,
+    Qwen2, Llama) get dynamically mixed with ``PipelineMixin`` forward
+    semantics so they can run pipeline-parallel across hosts without modifying
+    upstream ``mlx-lm``.
+    """
+    inner = getattr(model, "model", None)
+    if inner is None or hasattr(inner, "pipeline"):
+        return model
+    if not (hasattr(inner, "layers") and hasattr(inner, "embed_tokens")
+            and hasattr(inner, "norm")):
+        return model
+
+    import mlx.core as mx
+    from mlx_lm.models.base import create_attention_mask
+    from mlx_lm.models.pipeline import PipelineMixin
+
+    inner_cls = type(inner)
+    if inner_cls not in _PIPELINED_INNER_CACHE:
+        class _PipelinedInner(PipelineMixin, inner_cls):
+            def __call__(self, inputs, cache=None, input_embeddings=None):
+                h = (input_embeddings if input_embeddings is not None
+                     else self.embed_tokens(inputs))
+                pipeline_rank = self.pipeline_rank
+                pipeline_size = self.pipeline_size
+                if cache is None:
+                    cache = [None] * len(self.pipeline_layers)
+                mask = create_attention_mask(h, cache[0] if cache else None)
+                if pipeline_rank < pipeline_size - 1:
+                    h = mx.distributed.recv_like(h, pipeline_rank + 1)
+                for layer, c in zip(self.pipeline_layers, cache):
+                    h = layer(h, mask, c)
+                if pipeline_rank != 0:
+                    h = mx.distributed.send(
+                        h, (pipeline_rank - 1) % pipeline_size)
+                    if (cache and cache[-1] is not None and
+                            getattr(cache[-1], "keys", None) is not None):
+                        cache[-1].keys = mx.depends(cache[-1].keys, h)
+                if pipeline_size > 1:
+                    h = mx.distributed.all_gather(h)[: h.shape[0]]
+                return self.norm(h)
+
+        _PipelinedInner.__name__ = "Pipelined" + inner_cls.__name__
+        _PIPELINED_INNER_CACHE[inner_cls] = _PipelinedInner
+
+    inner.__class__ = _PIPELINED_INNER_CACHE[inner_cls]
+    inner.pipeline_rank = 0
+    inner.pipeline_size = 1
+    inner.start_idx = 0
+    inner.end_idx = None
+
+    outer_cls = type(model)
+    if outer_cls not in _PIPELINED_OUTER_CACHE:
+        class _PipelinedOuter(outer_cls):
+            @property
+            def layers(self):
+                return self.model.pipeline_layers
+
+        _PipelinedOuter.__name__ = "Pipelined" + outer_cls.__name__
+        _PIPELINED_OUTER_CACHE[outer_cls] = _PipelinedOuter
+
+    model.__class__ = _PIPELINED_OUTER_CACHE[outer_cls]
+    return model

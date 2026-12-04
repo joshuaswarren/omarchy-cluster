@@ -128,6 +128,10 @@ class TcpTensorChannel:
 
     def exchange_tensor_into(self, src, dst):
         """Full-duplex concurrent send + recv over one TCP socket."""
+        if len(src) <= 65536:
+            _send_all(self.sock, src)
+            _recv_exact(self.sock, dst)
+            return
         err = []
 
         def _tx():
