@@ -142,6 +142,13 @@ def cmd_install_agent(args):
         shutil.rmtree(pkg_dst, ignore_errors=True)
         os.makedirs(src, exist_ok=True)
         shutil.copytree(pkg_src, pkg_dst)
+    else:
+        # The installed wrapper's PYTHONPATH points at pkg_dst, so `omarchy-cluster install-agent`
+        # run through it can never upgrade the package (a stale agent keeps serving whatever this
+        # copy is). To update this node's code, bootstrap it from another machine.
+        print("NOTE: package copy skipped - %s already is the installed copy. To upgrade this "
+              "node run `omarchy-cluster bootstrap %s@%s` from another machine."
+              % (pkg_dst, os.environ.get("USER", "user"), socket.gethostname()))
 
     # shared cluster token: agents only accept rank control from token holders
     tokdir = os.path.expanduser("~/.config/omarchy-cluster")
