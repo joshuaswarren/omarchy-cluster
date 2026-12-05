@@ -826,6 +826,11 @@ def _share_token(model, eager=False, rank=None, size=None, bcast=False):
             tok = gather(mx.depends(mx.zeros((1,), mx.float32), h))[0]
             hot = (mx.arange(vocab) == tok.astype(mx.int32)).astype(mx.float32)
             return mx.broadcast_to(hot, h.shape[:-1] + (vocab,))
+    # _stream swaps this slot for a no-collective dummy while a draft model
+    # runs: speculative_generate_step drives token delivery itself, so the
+    # head's recv/gather has no partner on rank 0 and would hang the ring.
+    model._omarchy_head_slot = (
+        inner.embed_tokens, "as_linear") if tied else (lm, "lm_head")
     if tied:
         inner.embed_tokens.as_linear = head
     else:
@@ -979,7 +984,9 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
 
     def timed(name, op):
         def call(x, *a, **k):
-            sampled = timed_steps and state["tokens"] > 0 and state["n"] % every == 0
+            sampled = (timed_steps and state["tokens"] > 0
+                       and not state.get("no_step_boundary")
+                       and state["n"] % every == 0)
             state["last_sampled"] = sampled
             if not sampled:
                 y = op(x, *a, **k)
@@ -1040,7 +1047,23 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
         prank = getattr(inner, "pipeline_rank", 0)
         # In pipeline-parallel MTP, speculative_generate_step broadcasts both
         # draft_tokens and verified tokens from rank 0; rank 0 samples locally
-        # and follower ranks skip sampling altogether.
+        # and follower ranks skip sampling altogether. On the lazy ring a
+        # follower's lm_head runs a token recv/gather per forward, which has
+        # no rank-0 partner once the share sampler is gone: hold a dummy head
+        # for the job instead (same contract eager followers already get).
+        head_slot = getattr(model, "_omarchy_head_slot", None)
+        if head_slot is not None and prank != 0:
+            obj, attr = head_slot
+            saved_samplers[(obj, attr)] = getattr(obj, attr)
+
+            def mtp_head(h):
+                return mx.depends(mx.zeros(h.shape[:-1] + (1,), mx.float32), h)
+            setattr(obj, attr, mtp_head)
+        # No per-forward ring-op boundary exists under MTP (K tokens per
+        # step, token ops driven by the spec step, not the sampler): leave
+        # step counting to on_sample's caller rather than force-eval every
+        # op of every forward.
+        state["no_step_boundary"] = True
         sampler = (_sampler(sampling, share=None, follow=False)
                    if prank == 0 else None)
         kw = {"max_tokens": max_tokens, "sampler": sampler,
@@ -1059,7 +1082,11 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
             yield r
     finally:
         for attr, fn in saved_samplers.items():
-            setattr(model, attr, fn)
+            if isinstance(attr, tuple):
+                obj, name = attr
+                setattr(obj, name, fn)
+            else:
+                setattr(model, attr, fn)
         for name, op in saved.items():
             setattr(dist, name, op)
 

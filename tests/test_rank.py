@@ -880,3 +880,159 @@ def test_bcast_capability_barrier_decodes_wire_bf16_flag(monkeypatch):
         rank._bcast_capability_barrier(mx, SimpleNamespace(size=lambda: 4))
         assert dist._omarchy_bcast is want_bcast
         assert dist._omarchy_wire_bf16 is want_bf16
+
+def test_stream_mtp_swaps_lazy_head_for_dummy_and_restores(monkeypatch):
+    """4-rank lazy ring, follower under MTP: the swapped lm_head's token
+    recv has no rank-0 partner once the share sampler is off - _stream
+    must hold a no-collective dummy for the job and restore after."""
+    import sys
+    from omarchy_cluster import rank
+
+    calls = []
+
+    class _Arr:
+        def __init__(self, shape=(1,)):
+            self.shape = shape
+
+        def __getitem__(self, sl):
+            return self
+
+        def astype(self, dt):
+            return self
+
+        def __eq__(self, other):
+            return _Arr(self.shape)
+
+        __hash__ = None
+
+    dist = SimpleNamespace(
+        _omarchy_bcast=True,
+        send=lambda x, dst: calls.append(("send", dst)) or x,
+        recv_like=lambda x, src: calls.append(("recv_like", src)) or x,
+        all_gather=lambda x: calls.append("all_gather") or x)
+    mx = SimpleNamespace(
+        distributed=dist,
+        depends=lambda a, _b: a,
+        eval=lambda *a: None,
+        zeros=lambda shape, dtype=None: _Arr(shape),
+        arange=lambda n: _Arr((n,)),
+        broadcast_to=lambda x, shape: _Arr(shape),
+        float32="f32", int32="i32")
+
+    class _LM:
+        def __init__(self, inner):
+            self.model = inner
+            self.lm_head = SimpleNamespace(weight=_Arr((50, 8)))
+
+        def __contains__(self, k):
+            return hasattr(self, k)
+
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+
+    model = _LM(SimpleNamespace(pipeline_rank=1, pipeline_size=4))
+    rank._share_token(model, eager=False, rank=1, size=4)
+    real_head = model.lm_head  # the collective bcast head thunk
+    assert callable(model._omarchy_head_slot[0].lm_head)
+
+    class _Draft:
+        supports_pipeline = True
+
+    model.mtp_draft = _Draft()
+
+    def stream_generate(model, tokenizer, prompt, **kw):
+        assert kw["draft_model"] is model.mtp_draft
+        assert kw["num_draft_tokens"] == 4
+        assert kw["sampler"] is None  # follower: no sampling under MTP
+        calls.append("forward")
+        model.lm_head(_Arr((4, 8)))   # the verify forward's head call
+        yield SimpleNamespace(text="t")
+
+    monkeypatch.setitem(sys.modules, "mlx_lm",
+                        SimpleNamespace(stream_generate=stream_generate))
+    assert [r.text for r in
+            rank._stream(model, None, [1], 4, num_draft_tokens=4)] == ["t"]
+    assert calls == ["forward"]  # no send/recv_like/all_gather in the head
+    assert model.lm_head is real_head  # restored for non-MTP jobs
+
+
+def test_stream_mtp_leaves_rank0_head_alone(monkeypatch):
+    """Rank 0 keeps its real lm_head under MTP - it argmaxes the verify
+    batch locally; only followers get the dummy."""
+    import sys
+    from omarchy_cluster import rank
+
+    class _Arr:
+        def __init__(self, shape=(1,)):
+            self.shape = shape
+
+    mx = SimpleNamespace(
+        distributed=SimpleNamespace(
+            recv_like=lambda x, *a, **k: x,
+            send=lambda x, *a, **k: x,
+            all_gather=lambda x, *a, **k: x),
+        eval=lambda *a: None)
+
+    inner = SimpleNamespace(pipeline_rank=0, pipeline_size=4)
+    real_head = object()
+    model = SimpleNamespace(model=inner, lm_head=real_head)
+    # a stray slot record (e.g. from a previous non-MTP install) must not
+    # cause rank 0's real head to be swapped out
+    model._omarchy_head_slot = (model, "lm_head")
+
+    class _Draft:
+        supports_pipeline = True
+
+    model.mtp_draft = _Draft()
+
+    def stream_generate(model, tokenizer, prompt, **kw):
+        yield SimpleNamespace(text="t")
+
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+    monkeypatch.setitem(sys.modules, "mlx_lm",
+                        SimpleNamespace(stream_generate=stream_generate))
+    assert [r.text for r in
+            rank._stream(model, None, [1], 4, num_draft_tokens=4)] == ["t"]
+    assert model.lm_head is real_head
+
+
+def test_stream_mtp_does_not_force_eval_ring_ops(monkeypatch):
+    """With a draft model there is no per-forward all_gather boundary, so
+    the marks sampler must not force-eval every ring op every step."""
+    import sys
+    from omarchy_cluster import rank
+
+    evald = []
+    mx = SimpleNamespace(
+        distributed=SimpleNamespace(
+            recv_like=lambda x, *a, **k: ("recv", x),
+            send=lambda x, *a, **k: ("send", x),
+            all_gather=lambda x, *a, **k: ("gather", x)),
+        eval=lambda *a: evald.extend(a))
+
+    inner = SimpleNamespace(pipeline_rank=0, pipeline_size=4)
+    model = SimpleNamespace(model=inner)
+
+    class _Draft:
+        supports_pipeline = True
+
+    model.mtp_draft = _Draft()
+
+    def stream_generate(model, tokenizer, prompt, **kw):
+        for step in range(2):  # two verify forwards, K+1 rows each
+            h = mx.distributed.recv_like("h%d" % step, 1)
+            mx.distributed.send("o%d" % step, 0)
+            yield SimpleNamespace(text=str(step))
+
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+    monkeypatch.setitem(sys.modules, "mlx_lm",
+                        SimpleNamespace(stream_generate=stream_generate))
+    marks = []
+    assert [r.text for r in rank._stream(
+        model, None, [1], 4, marks=marks, num_draft_tokens=4)] == ["0", "1"]
+    # recv_like's host eval still runs; no sampled-step force-evals and no
+    # ring-op marks (only _stream's own start/token stamps)
+    assert evald == [("recv", "h0"), ("recv", "h1")]
+    assert [n for n, _ in marks] == ["start", "token", "token"]
