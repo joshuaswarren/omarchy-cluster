@@ -401,8 +401,8 @@ def _pipeline_load(model_ref, group):
     model.model.pipeline(group)
     _check_rank_files(path, len(model.model.layers), model.model.start_idx, model.model.end_idx)
     if _mtp_draft_tokens() > 0 and hasattr(model, "load_mtp"):
-        # Every rank arms its hidden-state taps (the packed all_sum is lockstep);
-        # the draft head + mtp_draft attach on rank 0 only.
+        # Every rank arms its hidden-state taps (the packed all_sum is lockstep)
+        # and gets an mtp_draft shim; the draft head weights load on rank 0 only.
         model.load_mtp(path)
     if os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") == "1":
         prank = getattr(model.model, "pipeline_rank", 0)
@@ -1046,6 +1046,7 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
             setattr(model, attr, step_marked(fn))
 
     draft_model, nd = _resolve_mtp_draft(model, num_draft_tokens)
+    spec_step = None
     if draft_model is not None:
         inner = getattr(model, "model", model)
         prank = getattr(inner, "pipeline_rank", 0)
@@ -1068,6 +1069,13 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
         # step counting to on_sample's caller rather than force-eval every
         # op of every forward.
         state["no_step_boundary"] = True
+        # When the draft shim supplies a ring-aware speculative step, it takes
+        # over the lockstep loop: every rank runs it, rank 0 samples and
+        # broadcasts the accept count + emitted tokens per verify and
+        # followers replay them (stock speculative_generate_step has no
+        # distributed plumbing of its own).
+        if getattr(inner, "pipeline_size", 1) > 1:
+            spec_step = getattr(draft_model, "pipeline_spec_step", None)
         sampler = (_sampler(sampling, share=None, follow=False)
                    if prank == 0 else None)
         kw = {"max_tokens": max_tokens, "sampler": sampler,
@@ -1077,6 +1085,11 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
               "sampler": _sampler(sampling, getattr(model, "omarchy_share", None),
                                   getattr(model, "omarchy_follow", False),
                                   getattr(model, "omarchy_follow_sampler", None))}
+    spec_orig = None
+    if spec_step is not None:
+        import mlx_lm.generate as _mgen
+        spec_orig = _mgen.speculative_generate_step
+        _mgen.speculative_generate_step = spec_step
     marks.append(("start", time.perf_counter()))
     state["first"] = len(marks)
     try:
@@ -1085,6 +1098,8 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
             state["tokens"] += 1
             yield r
     finally:
+        if spec_step is not None:
+            _mgen.speculative_generate_step = spec_orig
         for attr, fn in saved_samplers:
             if isinstance(attr, tuple):
                 obj, name = attr
