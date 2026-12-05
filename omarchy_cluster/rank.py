@@ -851,9 +851,13 @@ def _init_ring(mx, wait_s=1800, pause_s=2.0):
         try:
             return mx.distributed.init(backend="ring")
         except RuntimeError as exc:
-            # any connect errno retries: refused (peer not listening yet) and
-            # timeout (a wlan/Tailscale neighbour whose ARP or route wakes late)
-            if "Couldn't connect" not in str(exc) or time.monotonic() >= end:
+            # transient init failures retry within the window: connect errnos
+            # (peer not listening yet; wlan/Tailscale ARP or route waking late)
+            # and short-rendezvous size mismatch ("ring size 1 != 3" - ranks
+            # dial simultaneously, the first to time out forms a short group
+            # and raises instead of waiting for the stragglers)
+            transient = "Couldn't connect" in str(exc) or "ring size" in str(exc)
+            if not transient or time.monotonic() >= end:
                 raise
             time.sleep(pause_s)
 

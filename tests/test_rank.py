@@ -402,6 +402,23 @@ def test_init_ring_retries_until_the_peer_is_listening():
     assert calls == ["ring"] * 3
 
 
+def test_init_ring_retries_short_rendezvous_size_mismatch():
+    """Ranks dial simultaneously: the first to time out forms a short group
+    and raises "ring size 1 != 3" instead of waiting for the stragglers.
+    Same transient class as connect-refused - retry within the window."""
+    calls = []
+
+    class FakeDistributed:
+        def init(self, backend):
+            calls.append(backend)
+            if len(calls) == 1:
+                raise RuntimeError("[ring] ring size 1 != 3")
+            return "group"
+
+    assert rank._init_ring(SimpleNamespace(distributed=FakeDistributed()), wait_s=5, pause_s=0) == "group"
+    assert calls == ["ring"] * 2
+
+
 def test_init_ring_gives_up_after_the_wait_and_ignores_other_errors(monkeypatch):
     class Refusing:
         def init(self, backend):
