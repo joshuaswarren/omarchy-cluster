@@ -1102,20 +1102,27 @@ def test_raise_nofile_leaves_recursion_limit_alone(monkeypatch):
 
 
 def test_deep_tree_frames_raises_and_restores():
-    old = sys.getrecursionlimit()
-    with rank._deep_tree_frames(8000):
-        assert sys.getrecursionlimit() == 8000
-    assert sys.getrecursionlimit() == old
+    original = sys.getrecursionlimit()
+    sys.setrecursionlimit(1500)
+    try:
+        with rank._deep_tree_frames(8000):
+            assert sys.getrecursionlimit() == 8000
+        assert sys.getrecursionlimit() == 1500
+    finally:
+        sys.setrecursionlimit(original)
 
 
 def test_deep_tree_frames_restores_on_exception():
-    old = sys.getrecursionlimit()
+    original = sys.getrecursionlimit()
+    sys.setrecursionlimit(1500)
     try:
         with rank._deep_tree_frames(8000):
             raise ValueError("boom")
     except ValueError:
         pass
-    assert sys.getrecursionlimit() == old
+    finally:
+        assert sys.getrecursionlimit() == 1500
+        sys.setrecursionlimit(original)
 
 
 def test_raise_nofile_survives_missing_or_failing_resource(monkeypatch):

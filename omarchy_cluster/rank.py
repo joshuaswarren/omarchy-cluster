@@ -1564,9 +1564,10 @@ def _raise_nofile(target=8192):
 def _deep_tree_frames(target=8000):
     """Raise the recursion limit for a block that walks a large weight tree
     (model instantiation, mlx-lm wired_limit at generate dispatch: tonight's
-    Studio rank2 died in wired_limit's tree_reduce ~660 frames deep) and
-    restore it after. Scoped so worker threads never run long-lived with a
-    raised limit."""
+    Studio rank2 died in wired_limit's tree_reduce - ~660 tree_reduce frames
+    plus caller and mlx_lm frames pushed past python's default 1000, giving
+    1974 lines in rank2.log) and restore it after. Scoped so worker threads
+    never run long-lived with a raised limit."""
     old = sys.getrecursionlimit()
     if old < target:
         sys.setrecursionlimit(target)
