@@ -82,6 +82,15 @@ Privacy & Security > Local Network (or launch it once from a GUI session and ans
 the prompt there); the grant then covers the SSH-spawned launches. Linux peers that
 serve ranks also need the ring ports open: `ufw allow 52100:52110/tcp`.
 
+## A rank that dies before its first log line looks like a ring stall
+
+A rank killed by `_check_rank_files` (a shard missing from its model dir) or any
+spawn-stage crash exits before it writes anything, so its log stays 0 bytes and
+its ring port never opens while the surviving ranks sit in the rendezvous and
+look like a network stall. When a fresh boot does not form the ring, check every
+rank's log size and process liveness first: an empty log with no process is a
+spawn-stage death, not a network problem.
+
 ## Prompts and templates
 
 - The MLX engine applies the model's chat template to `messages` and to `prompt`.
