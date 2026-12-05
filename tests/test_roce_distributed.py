@@ -1357,3 +1357,40 @@ def test_pipeline_inner_broadcast_relay_nrank(monkeypatch):
     calls.clear()
     roce_distributed._bcast_relay(h, fake_mx, 1, 4)
     assert [c[2] for c in calls if c[0] == "recv_like"] == [(5,), (5,), (6,)]
+
+
+def test_wire_send_recv_convert_f32_to_bf16_on_the_wire():
+    """Negotiated bf16: _wire_send downcasts f32 payloads and _wire_recv
+    receives the bf16 bytes then upcasts - the wire carries half the
+    elements' bytes."""
+    calls = []
+
+    class _A:
+        def __init__(self, dtype):
+            self.dtype = dtype
+
+        def astype(self, dt):
+            calls.append(("astype", dt))
+            return _A(dt)
+
+    dist = types.SimpleNamespace(
+        _omarchy_wire_bf16=True,
+        send=lambda h, dst: (calls.append(("send", h.dtype, dst)) or h),
+        recv_like=lambda tpl, src: (
+            calls.append(("recv_like", tpl.dtype, src)) or tpl))
+    fake_mx = types.SimpleNamespace(
+        distributed=dist, float32="f32", bfloat16="bf16")
+    h = _A("f32")
+    out = roce_distributed._wire_send(h, 1, fake_mx)
+    assert ("send", "bf16", 1) in calls
+
+    calls.clear()
+    tpl = _A("f32")
+    back = roce_distributed._wire_recv(tpl, 0, fake_mx)
+    assert ("recv_like", "bf16", 0) in calls
+    assert calls[-1] == ("astype", "f32") and back.dtype == "f32"
+
+    calls.clear()
+    dist._omarchy_wire_bf16 = False
+    roce_distributed._wire_send(_A("f32"), 1, fake_mx)
+    assert calls == [("send", "f32", 1)]  # no conversion without the flag

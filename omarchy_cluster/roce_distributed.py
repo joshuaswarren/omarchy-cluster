@@ -588,6 +588,32 @@ def _mx_alloc(shape, dtype):
     return getattr(mx, "empty", mx.zeros)(shape, dtype=dtype)
 
 
+def _wire16(mx, dtype):
+    """True when the negotiated bf16 activation wire is on and this tensor
+    is float32 (halves boundary bytes; token ids and non-f32 payloads are
+    untouched). Read at call time: install/the load-time capability sum
+    publishes the flag before the first forward."""
+    return (getattr(mx.distributed, "_omarchy_wire_bf16", False)
+            and dtype == mx.float32)
+
+
+def _wire_send(h, dst, mx):
+    """send() with the negotiated bf16 wire: downcast f32 payloads so the
+    peer's recv_like waits on the same byte count."""
+    if _wire16(mx, h.dtype):
+        h = h.astype(mx.bfloat16)
+    return mx.distributed.send(h, dst)
+
+
+def _wire_recv(tpl, src, mx):
+    """recv_like() matching _wire_send: receive bf16 bytes into a bf16
+    template, then upcast to the template's logical dtype."""
+    if _wire16(mx, tpl.dtype):
+        y = mx.distributed.recv_like(tpl.astype(mx.bfloat16), src)
+        return y.astype(tpl.dtype)
+    return mx.distributed.recv_like(tpl, src)
+
+
 def _bcast_relay(h, mx, pipeline_rank, pipeline_size):
     """One-way broadcast of rank 0's pipeline-boundary hidden state to all
     followers, replacing all_gather(h)[:h.shape[0]] (whose gathered peer
@@ -600,7 +626,6 @@ def _bcast_relay(h, mx, pipeline_rank, pipeline_size):
     the exchange and rank 0 leaves after its sends instead of waiting for
     the full collective. On a 2-rank pair this is a single send/recv_like,
     exactly the pre-relay negotiated broadcast."""
-    send, recv_like = mx.distributed.send, mx.distributed.recv_like
     flat = h.reshape(-1)
     n = int(flat.shape[0])
     k = max(1, min(pipeline_size - 1, n))  # never split into empty parts
@@ -609,11 +634,11 @@ def _bcast_relay(h, mx, pipeline_rank, pipeline_size):
     out = []
     for part in parts:
         if pipeline_rank == 0:
-            p = send(part, 1)
+            p = _wire_send(part, 1, mx)
         else:
-            p = recv_like(part, pipeline_rank - 1)
+            p = _wire_recv(part, pipeline_rank - 1, mx)
             if pipeline_rank < pipeline_size - 1:
-                p = send(p, pipeline_rank + 1)
+                p = _wire_send(p, pipeline_rank + 1, mx)
         out.append(p)
     h = (out[0] if len(out) == 1 else mx.concatenate(out)).reshape(h.shape)
     return h
@@ -952,9 +977,9 @@ def enable_pipeline_layers(model):
                             (ids.shape[0], ids.shape[1],
                              self.hc * self._pipeline_hidden_size)
                         )
-                        h = mx.distributed.recv_like(
+                        h = _wire_recv(
                             _mx_alloc(h_shape, self._pipeline_act_dtype),
-                            pipeline_rank + 1,
+                            pipeline_rank + 1, mx,
                         )
 
                     fa_idx = next(
@@ -985,8 +1010,8 @@ def enable_pipeline_layers(model):
                                   cache=c, ids=ids)
 
                     if pipeline_rank != 0:
-                        h = mx.distributed.send(
-                            h, (pipeline_rank - 1) % pipeline_size)
+                        h = _wire_send(
+                            h, (pipeline_rank - 1) % pipeline_size, mx)
                         if cache and cache[-1] is not None:
                             last = cache[-1]
                             if (hasattr(last, "keys") and
@@ -1051,12 +1076,12 @@ def enable_pipeline_layers(model):
                     cache = [None] * len(self.pipeline_layers)
                 mask = create_attention_mask(h, cache[0] if cache else None)
                 if pipeline_rank < pipeline_size - 1:
-                    h = mx.distributed.recv_like(h, pipeline_rank + 1)
+                    h = _wire_recv(h, pipeline_rank + 1, mx)
                 for layer, c in zip(self.pipeline_layers, cache):
                     h = layer(h, mask, c)
                 if pipeline_rank != 0:
-                    h = mx.distributed.send(
-                        h, (pipeline_rank - 1) % pipeline_size)
+                    h = _wire_send(
+                        h, (pipeline_rank - 1) % pipeline_size, mx)
                     if (cache and cache[-1] is not None and
                             getattr(cache[-1], "keys", None) is not None):
                         cache[-1].keys = mx.depends(cache[-1].keys, h)
