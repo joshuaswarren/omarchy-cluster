@@ -120,12 +120,18 @@ def test_rocelink_completion_status_raises(tmp_path):
                                      local_ip="169.254.162.106")
     tx_link.connect(rx_link.info)
     rx_link.connect(tx_link.info)
+    abort = threading.Event()
     th = threading.Thread(target=rx_link.recv_file,
-                          args=(str(tmp_path / "out.bin"), 30.0), daemon=True)
+                          args=(str(tmp_path / "out.bin"), 30.0, abort),
+                          daemon=True)
     th.start()
     with pytest.raises(roce_transport.RoceUnavailable):
         tx_link.send_file(str(src), rx_link.info)
+    # the receiver would otherwise poll until its 30s deadline from inside a
+    # daemon thread, racing later tests that monkeypatch time.monotonic
+    abort.set()
     th.join(5.0)
+    assert not th.is_alive()
 
 
 def test_post_agent_json_maps_http_and_url_errors(monkeypatch):

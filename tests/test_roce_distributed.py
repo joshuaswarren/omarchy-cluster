@@ -38,7 +38,8 @@ def _f32(values):
 
 def _connect_pair(transport0="auto", transport1="auto",
                   loader0=None, loader1=None, max_bytes=4096,
-                  max_bytes1=None, pipelined0=None, pipelined1=None):
+                  max_bytes1=None, pipelined0=None, pipelined1=None,
+                  wire_bf160=None, wire_bf161=None):
     port = _free_port()
     out0, out1 = {}, {}
 
@@ -47,7 +48,7 @@ def _connect_pair(transport0="auto", transport1="auto",
             out0["g"] = roce_distributed.connect_distributed_group(
                 rank=0, host="127.0.0.1", port=port, transport=transport0,
                 max_bytes=max_bytes, connect_wait_s=5.0, shim_loader=loader0,
-                pipelined=pipelined0)
+                pipelined=pipelined0, wire_bf16=wire_bf160)
         except BaseException as e:
             out0["err"] = e
 
@@ -57,7 +58,7 @@ def _connect_pair(transport0="auto", transport1="auto",
                 rank=1, host="127.0.0.1", port=port, transport=transport1,
                 max_bytes=max_bytes if max_bytes1 is None else max_bytes1,
                 connect_wait_s=5.0, shim_loader=loader1,
-                pipelined=pipelined1)
+                pipelined=pipelined1, wire_bf16=wire_bf161)
         except BaseException as e:
             out1["err"] = e
 
@@ -793,6 +794,7 @@ def test_enable_pipeline_layers_supports_hc_qwen4_model(monkeypatch):
 
     fake_mx = types.SimpleNamespace(
         zeros=lambda shape, dtype=None: _FakeArr(shape, dtype, "zeros"),
+        empty=lambda shape, dtype=None: _FakeArr(shape, dtype, "empty"),
         tile=lambda x, reps: _FakeArr((x.shape[0], x.shape[1], x.shape[2] * reps[2]), x.dtype, "tiled"),
         depends=lambda a, _b: a,
         distributed=types.SimpleNamespace(
@@ -965,3 +967,146 @@ def test_tcp_channel_unit_ack_flag():
         with pytest.raises((BlockingIOError, InterruptedError)):
             end.recv(8)
     s.close(); c.close()
+
+
+def test_wire_bf16_negotiation_requires_both_peers():
+    """bf16 wire format engages only when BOTH ranks advertise it."""
+    for w0, w1, want in ((True, True, True), (True, False, False),
+                         (False, True, False), (False, False, False)):
+        out0, out1 = _connect_pair("tcp", "tcp", lambda: None, lambda: None,
+                                   wire_bf160=w0, wire_bf161=w1)
+        assert "err" not in out0 and "err" not in out1
+        g0, g1 = out0["g"], out1["g"]
+        assert g0.wire_bf16 is want and g1.wire_bf16 is want
+        # non-MLX payloads are never wire-cast: exact round trip either way
+        msg = bytes((i * 31) & 0xFF for i in range(512))
+        rx = []
+        t = threading.Thread(
+            target=lambda: rx.append(g0.recv_like(bytearray(len(msg)), 1)))
+        t.start()
+        g1.send(msg, 0)
+        t.join(timeout=5.0)
+        assert bytes(rx[0]) == msg
+        g0.close(); g1.close()
+
+
+def test_wire_bf16_env_opt_in(monkeypatch):
+    monkeypatch.setenv("OMARCHY_WIRE_BF16", "1")
+    out0, out1 = _connect_pair("tcp", "tcp", lambda: None, lambda: None)
+    assert "err" not in out0 and "err" not in out1
+    assert out0["g"].wire_bf16 is True and out1["g"].wire_bf16 is True
+    out0["g"].close(); out1["g"].close()
+    monkeypatch.setenv("OMARCHY_WIRE_BF16", "0")
+    out0, out1 = _connect_pair("tcp", "tcp", lambda: None, lambda: None)
+    assert out0["g"].wire_bf16 is False and out1["g"].wire_bf16 is False
+    out0["g"].close(); out1["g"].close()
+
+
+def test_tcp_full_payload_exchange_above_max_bytes_no_chunk_barriers():
+    """TCP exchanges the whole payload in one full-duplex op: payloads past
+    max_bytes (a RoCE MR limit) and past the 64KiB threaded-exchange split
+    must still land bit-exact."""
+    out0, out1 = _connect_pair("tcp", "tcp", lambda: None, lambda: None,
+                               max_bytes=256)
+    assert "err" not in out0 and "err" not in out1
+    g0, g1 = out0["g"], out1["g"]
+    big0 = bytes((i * 17) & 0xFF for i in range(150_000))
+    big1 = bytes((i * 29) & 0xFF for i in range(150_000))
+    ag0, ag1 = [], []
+    t0 = threading.Thread(target=lambda: ag0.append(g0.all_gather(big0)))
+    t1 = threading.Thread(target=lambda: ag1.append(g1.all_gather(big1)))
+    t0.start(); t1.start()
+    t0.join(timeout=15.0); t1.join(timeout=15.0)
+    assert bytes(ag0[0]) == big0 + big1
+    assert bytes(ag1[0]) == big0 + big1
+    g0.close(); g1.close()
+
+
+def test_enable_pipeline_layers_standard_skips_discarded_embed(monkeypatch):
+    """Standard models on non-last ranks must NOT run embed_tokens: recv_like
+    replaces the template wholesale, so the lookup is pure waste."""
+    calls = []
+
+    class _FakeArr:
+        def __init__(self, shape, dtype="bf16", tag=""):
+            self.shape = shape
+            self.dtype = dtype
+            self.tag = tag
+
+        def __getitem__(self, sl):
+            return _FakeArr(self.shape, self.dtype, self.tag + "[sl]")
+
+    class _FakePipelineMixin:
+        def pipeline(self, g):
+            self.pipeline_rank = g.rank()
+            self.pipeline_size = g.size()
+            self.start_idx = 0
+            self.end_idx = len(self.layers)
+
+        @property
+        def pipeline_layers(self):
+            return [l for l in self.layers if l is not None]
+
+    fake_mx = types.SimpleNamespace(
+        empty=lambda shape, dtype=None: _FakeArr(shape, dtype, "empty"),
+        depends=lambda a, _b: a,
+        distributed=types.SimpleNamespace(
+            recv_like=lambda tpl, src: (calls.append(("recv_like", src, tpl.shape, tpl.dtype)) or _FakeArr(tpl.shape, tpl.dtype, "recvd")),
+            send=lambda h, dst: (calls.append(("send", dst, h.shape)) or h),
+            all_gather=lambda h: (calls.append(("all_gather", h.shape)) or h),
+        ),
+    )
+    fake_base = types.SimpleNamespace(
+        create_attention_mask=lambda h, cache=None: "mask")
+    fake_pipe = types.SimpleNamespace(PipelineMixin=_FakePipelineMixin)
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setitem(sys.modules, "mlx_lm", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mlx_lm.models", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.base", fake_base)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.pipeline", fake_pipe)
+
+    embed_calls = []
+
+    def _emb(ids):
+        embed_calls.append(ids)
+        return _FakeArr((ids.shape[0], ids.shape[1], 16), "bf16", "emb")
+    _emb.weight = _FakeArr((100, 16), "bf16")
+
+    class _Inner:
+        def __init__(self):
+            self.embed_tokens = _emb
+            self.layers = [lambda h, mask=None, cache=None: h]
+            self.norm = lambda h: h
+
+    class _Outer:
+        def __init__(self):
+            self.args = types.SimpleNamespace(hidden_size=16)
+            self.model = _Inner()
+
+    m = roce_distributed.enable_pipeline_layers(_Outer())
+    assert m.model._pipeline_hidden_size == 16
+    assert m.model._pipeline_act_dtype == "bf16"
+
+    # non-last rank: empty template, no embed lookup
+    m.model.pipeline_rank = 0
+    m.model.pipeline_size = 3
+    out = m.model(_FakeArr((1, 3), "i32"), cache=[None])
+    assert embed_calls == []
+    assert ("recv_like", 1, (1, 3, 16), "bf16") in calls
+    assert not any(c[0] == "send" for c in calls)  # rank 0 is the sink
+
+    # middle rank: still no embed lookup, recv from next + send to previous
+    embed_calls.clear(); calls.clear()
+    m.model.pipeline_rank = 1
+    out = m.model(_FakeArr((1, 3), "i32"), cache=[None])
+    assert embed_calls == []
+    assert ("recv_like", 2, (1, 3, 16), "bf16") in calls
+    assert ("send", 0, (1, 3, 16)) in calls
+
+    # last rank: real embedding lookup
+    embed_calls.clear(); calls.clear()
+    m.model.pipeline_rank = 2
+    out = m.model(_FakeArr((1, 3), "i32"), cache=[None])
+    assert len(embed_calls) == 1
+    assert not any(c[0] == "recv_like" for c in calls)

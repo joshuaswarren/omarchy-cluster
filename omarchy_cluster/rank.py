@@ -225,7 +225,9 @@ def _sharded_load(model_ref, group, counts=None):
     if not counts:
         counts, layer_ms = _measured_split(model_ref, group)
 
-    def pipeline(self, g):
+    def pipeline(self, g, **_kw):
+        # **_kw: newer model classes call super().pipeline(group, split=split);
+        # the split is always `counts` here, so extra kwargs are ignored.
         _pipeline_split(self, g, counts)
         _stream_short_layers(self, model_ref)
     PipelineMixin.pipeline = pipeline

@@ -27,8 +27,9 @@ PREFILL_STEP = 2048  # mlx-lm stream_generate's default prefill_step_size; rank.
 
 def find_model_path(model_ref):
     """Local dir, or cached HF main; inspect snapshots only when main has no ref."""
-    if os.path.isdir(model_ref):
-        return model_ref
+    expanded = os.path.expanduser(model_ref)
+    if os.path.isdir(expanded):
+        return expanded
     base = os.path.join(models.cache_dir(), "models--" + model_ref.replace("/", "--"))
     return models.pick_snapshot(base) if os.path.isdir(base) else None
 

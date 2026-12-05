@@ -52,3 +52,18 @@ def test_explicit_local_directory_takes_precedence_over_cached_model(tmp_path, m
 
     assert planner.find_model_path("example/model") == "example/model"
     assert planner.model_info("example/model")["path"] == "example/model"
+
+
+def test_tilde_home_paths_expand_before_the_isdir_check(tmp_path, monkeypatch):
+    """~/models/foo must resolve on macOS and Linux alike without an
+    /opt symlink: expanduser before isdir, and return the expanded path."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    local = tmp_path / "models/foo"
+    local.mkdir(parents=True)
+    (local / "config.json").write_text("{}")
+
+    assert planner.find_model_path("~/models/foo") == str(local)
+    assert planner.model_info("~/models/foo")["path"] == str(local)
+    # a ~ path that does not exist falls through to a clean miss, not a
+    # mangled models--~--... cache lookup hit
+    assert planner.find_model_path("~/models/nope") is None
