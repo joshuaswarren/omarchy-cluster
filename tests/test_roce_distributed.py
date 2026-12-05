@@ -39,7 +39,8 @@ def _f32(values):
 def _connect_pair(transport0="auto", transport1="auto",
                   loader0=None, loader1=None, max_bytes=4096,
                   max_bytes1=None, pipelined0=None, pipelined1=None,
-                  wire_bf160=None, wire_bf161=None):
+                  wire_bf160=None, wire_bf161=None,
+                  bcast0=None, bcast1=None):
     port = _free_port()
     out0, out1 = {}, {}
 
@@ -48,7 +49,8 @@ def _connect_pair(transport0="auto", transport1="auto",
             out0["g"] = roce_distributed.connect_distributed_group(
                 rank=0, host="127.0.0.1", port=port, transport=transport0,
                 max_bytes=max_bytes, connect_wait_s=5.0, shim_loader=loader0,
-                pipelined=pipelined0, wire_bf16=wire_bf160)
+                pipelined=pipelined0, wire_bf16=wire_bf160,
+                bcast=bcast0)
         except BaseException as e:
             out0["err"] = e
 
@@ -58,7 +60,8 @@ def _connect_pair(transport0="auto", transport1="auto",
                 rank=1, host="127.0.0.1", port=port, transport=transport1,
                 max_bytes=max_bytes if max_bytes1 is None else max_bytes1,
                 connect_wait_s=5.0, shim_loader=loader1,
-                pipelined=pipelined1, wire_bf16=wire_bf161)
+                pipelined=pipelined1, wire_bf16=wire_bf161,
+                bcast=bcast1)
         except BaseException as e:
             out1["err"] = e
 
@@ -1167,3 +1170,112 @@ def test_tcp_pipelined_wire_is_single_shot_above_max_bytes():
     g.all_gather(bytearray(20))
     assert ch.exch == [(20, 20)]
     g.close()
+
+
+def test_bcast_negotiation_requires_both_peers():
+    """peer_bcast engages only when BOTH ranks advertise it: an older or
+    opted-out peer keeps every collective an exchange, which a one-way
+    send/recv_like pair would corrupt."""
+    for b0, b1, want in ((True, True, True), (True, False, False),
+                         (False, True, False), (False, False, False)):
+        out0, out1 = _connect_pair("tcp", "tcp", lambda: None, lambda: None,
+                                   bcast0=b0, bcast1=b1)
+        assert "err" not in out0 and "err" not in out1
+        assert out0["g"].peer_bcast is want and out1["g"].peer_bcast is want
+        out0["g"].close(); out1["g"].close()
+
+
+def test_bcast_env_opt_out(monkeypatch):
+    monkeypatch.setenv("OMARCHY_TCP_BCAST", "0")
+    out0, out1 = _connect_pair("tcp", "tcp", lambda: None, lambda: None)
+    assert out0["g"].peer_bcast is False and out1["g"].peer_bcast is False
+    out0["g"].close(); out1["g"].close()
+
+
+def test_install_mx_distributed_marks_negotiated_bcast(monkeypatch):
+    """Pipeline model code reads mx.distributed._omarchy_bcast to learn the
+    negotiated broadcast mode."""
+    dist = types.SimpleNamespace()
+    fake_mx = types.SimpleNamespace(distributed=dist)
+    g = _rec_group(_RecTcpChannel(ack=False))
+    g.peer_bcast = True
+    patch = roce_distributed.install_mx_distributed(g, mx_mod=fake_mx)
+    assert dist._omarchy_bcast is True
+    patch.restore()
+    assert not hasattr(dist, "_omarchy_bcast")
+
+
+def test_pipeline_inner_broadcast_branch_uses_send_recv(monkeypatch):
+    """On a negotiated-bcast 2-rank group the pipeline-boundary hidden
+    state is a one-way broadcast, not an exchange: rank 0 sends and rank 1
+    recv_likes it, and neither calls all_gather."""
+    calls = []
+
+    class _FakeArr:
+        def __init__(self, shape, dtype="bf16", tag=""):
+            self.shape = shape
+            self.dtype = dtype
+            self.tag = tag
+
+        def __getitem__(self, sl):
+            return _FakeArr(self.shape, self.dtype, self.tag + "[sl]")
+
+    class _FakePipelineMixin:
+        def pipeline(self, g):
+            self.pipeline_size = 2
+
+    fake_mx = types.SimpleNamespace(
+        zeros=lambda shape, dtype=None: _FakeArr(shape, dtype, "zeros"),
+        depends=lambda a, _b: a,
+        distributed=types.SimpleNamespace(
+            _omarchy_bcast=True,
+            recv_like=lambda tpl, src: (calls.append(("recv_like", src, tpl.shape)) or _FakeArr(tpl.shape, tpl.dtype, "recvd")),
+            send=lambda h, dst: (calls.append(("send", dst, h.shape)) or h),
+            all_gather=lambda h: (calls.append(("all_gather", h.shape)) or h),
+        ),
+    )
+    fake_base = types.SimpleNamespace(
+        create_attention_mask=lambda h, cache=None: "mask")
+    fake_pipe = types.SimpleNamespace(PipelineMixin=_FakePipelineMixin)
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setitem(sys.modules, "mlx_lm", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mlx_lm.models", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.base", fake_base)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.pipeline", fake_pipe)
+    monkeypatch.setattr(roce_distributed, "_PIPELINED_INNER_CACHE", {})
+
+    def _emb(ids):
+        return _FakeArr((ids.shape[0], ids.shape[1], 16), "bf16", "emb")
+    _emb.weight = _FakeArr((100, 16), "bf16")
+
+    class _Inner:
+        def __init__(self):
+            self.embed_tokens = _emb
+            self.layers = [lambda h, mask=None, cache=None: h]
+            self.norm = lambda h: h
+
+        @property
+        def pipeline_layers(self):
+            return [l for l in self.layers if l is not None]
+
+    class _Outer:
+        def __init__(self):
+            self.args = types.SimpleNamespace(hidden_size=16)
+            self.model = _Inner()
+
+    m = roce_distributed.enable_pipeline_layers(_Outer())
+    # rank 0 (the sink): recv h, then broadcasts its h back - send, no gather
+    m.model.pipeline_rank = 0
+    m.model.pipeline_size = 2
+    m.model(_FakeArr((1, 3), "i32"), cache=[None])
+    assert ("recv_like", 1, (1, 3, 16)) in calls
+    assert ("send", 1, (1, 3, 16)) in calls
+    assert not any(c[0] == "all_gather" for c in calls)
+    calls.clear()
+    # rank 1: embed, send h, then recv_likes the broadcast - no gather either
+    m.model.pipeline_rank = 1
+    m.model(_FakeArr((1, 3), "i32"), cache=[None])
+    assert ("send", 0, (1, 3, 16)) in calls
+    assert ("recv_like", 0, (1, 3, 16)) in calls
+    assert not any(c[0] == "all_gather" for c in calls)

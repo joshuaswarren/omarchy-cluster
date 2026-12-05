@@ -182,6 +182,7 @@ def _tensor_parallel_load(model_ref, group):
         eager=hasattr(group, "transport_name"),
         rank=group.rank(),
         size=group.size(),
+        bcast=getattr(group, "peer_bcast", False),
     )
     return model, tokenizer
 
@@ -243,7 +244,8 @@ def _sharded_load(model_ref, group, counts=None):
     if total_streamed > 0 and group.rank() == 0:
         print("rank 0: disk expert-streaming active (%d layers across cluster); "
               "auto-disabling default MTP" % total_streamed, flush=True)
-    _share_token(model, eager=hasattr(group, "transport_name"))
+    _share_token(model, eager=hasattr(group, "transport_name"),
+                 bcast=getattr(group, "peer_bcast", False))
     return model, tokenizer, counts, layer_ms
 
 
@@ -649,7 +651,7 @@ def _sampler(sampling, share=None, follow=False, follow_sampler=None):
     return pick
 
 
-def _share_token(model, eager=False, rank=None, size=None):
+def _share_token(model, eager=False, rank=None, size=None, bcast=False):
     """Only rank 0 samples. It all_gathers its token and every other rank
     receives that exact token so backends never drift on argmax near-ties.
 
@@ -673,8 +675,20 @@ def _share_token(model, eager=False, rank=None, size=None):
     tied = "lm_head" not in lm  # tied embeddings: logits come from embed_tokens.as_linear
     sharded_head = getattr(lm, "sharding_group", None) is not None
     gather = mx.distributed.all_gather  # bound now: _stream's timing must not force it during prefill
+    bcast = bool(bcast) and eager and size == 2
+    if bcast:
+        # Token broadcast is one-way (the follower's all_gather half is
+        # zeros discarded by [:1]): a pipelined send returns once the
+        # payload is in the kernel, so the sender's next-step compute
+        # overlaps the token's wire flight instead of waiting a full RTT
+        # inside the sampler.
+        tok_send = mx.distributed.send
+        tok_recv = mx.distributed.recv_like
     if rank == 0:
-        if eager or sharded_head:
+        if bcast:
+            model.omarchy_share = lambda y: mx.depends(
+                y, tok_send(y.reshape((1,)).astype(mx.float32), 1))
+        elif eager or sharded_head:
             model.omarchy_share = lambda y: mx.depends(
                 y, gather(y.reshape((1,)).astype(mx.float32)))
         else:
@@ -687,10 +701,18 @@ def _share_token(model, eager=False, rank=None, size=None):
             # still evaluate on follower ranks before token all_gather.
             return mx.depends(mx.zeros(h.shape[:-1] + (1,), mx.float32), h)
 
-        def follow_sampler(logprobs):
-            if logprobs is not None:
-                mx.eval(logprobs)
-            return gather(mx.zeros((1,), mx.float32))[:1].astype(mx.int32)
+        if bcast:
+            tok_tpl = mx.zeros((1,), mx.float32)  # hoisted: one alloc, not per token
+
+            def follow_sampler(logprobs):
+                if logprobs is not None:
+                    mx.eval(logprobs)
+                return tok_recv(tok_tpl, 0)[:1].astype(mx.int32)
+        else:
+            def follow_sampler(logprobs):
+                if logprobs is not None:
+                    mx.eval(logprobs)
+                return gather(mx.zeros((1,), mx.float32))[:1].astype(mx.int32)
 
         model.omarchy_follow_sampler = follow_sampler
         if not sharded_head:
@@ -847,6 +869,70 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
     only moves the wait from the GPU to the host."""
     import mlx.core as mx
     from mlx_lm import stream_generate
+    timed_steps = marks is not None  # without marks, only the recv_like host eval below runs
+    if marks is None:
+        marks = []
+    dist = mx.distributed
+    saved = {name: getattr(dist, name) for name in _RING_OPS}
+    state = {"n": 0, "first": len(marks), "tokens": 0,
+             "sampler_marks": False, "last_sampled": False}
+
+    def timed(name, op):
+        def call(x, *a, **k):
+            sampled = timed_steps and state["tokens"] > 0 and state["n"] % every == 0
+            state["last_sampled"] = sampled
+            if not sampled:
+                y = op(x, *a, **k)
+                if name == "recv_like":
+                    mx.eval(y)
+            else:
+                mx.eval(x)
+                marks.append((name + "<", time.perf_counter()))
+                y = op(x, *a, **k)
+                mx.eval(y)
+                marks.append((name + ">", time.perf_counter()))
+            if name == "all_gather" and not state["sampler_marks"]:
+                # all_gather is the last ring op of a pipeline forward -
+                # but only while no sampler marks steps (the negotiated
+                # broadcast path, below, ends steps on send/recv_like).
+                if sampled and on_sample:
+                    on_sample(marks[state["first"]:])
+                state["n"] += 1
+                state["first"] = len(marks)
+            return y
+        return call
+
+    for name, op in saved.items():
+        setattr(dist, name, timed(name, op))
+
+    # With negotiated broadcast the decode token travels send->recv, not
+    # all_gather, so the per-step boundary lives in the samplers: each
+    # call bumps the step counter and hands a sampled step's ring-op marks
+    # to on_sample. Followers on the lazy path and the upstream MTP step
+    # never call these attrs, so their all_gather counting above stands.
+    # The wrap must precede _sampler(...) binding the attrs into kw below;
+    # without a marks list nothing reads the counters, so the attrs are
+    # left untouched (the MTP tests assert sampler identity).
+    saved_samplers = {}
+    if timed_steps:
+        for attr in ("omarchy_share", "omarchy_follow_sampler"):
+            fn = getattr(model, attr, None)
+            if fn is None:
+                continue
+            saved_samplers[attr] = fn
+
+            def step_marked(fn):
+                def call(*a, **k):
+                    y = fn(*a, **k)
+                    state["sampler_marks"] = True
+                    if state["last_sampled"] and on_sample:
+                        on_sample(marks[state["first"]:])
+                    state["n"] += 1
+                    state["first"] = len(marks)
+                    return y
+                return call
+            setattr(model, attr, step_marked(fn))
+
     draft_model, nd = _resolve_mtp_draft(model, num_draft_tokens)
     if draft_model is not None:
         inner = getattr(model, "model", model)
@@ -863,36 +949,6 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
               "sampler": _sampler(sampling, getattr(model, "omarchy_share", None),
                                   getattr(model, "omarchy_follow", False),
                                   getattr(model, "omarchy_follow_sampler", None))}
-    timed_steps = marks is not None  # without marks, only the recv_like host eval below runs
-    if marks is None:
-        marks = []
-    dist = mx.distributed
-    saved = {name: getattr(dist, name) for name in _RING_OPS}
-    state = {"n": 0, "first": len(marks), "tokens": 0}
-
-    def timed(name, op):
-        def call(x, *a, **k):
-            sampled = timed_steps and state["tokens"] > 0 and state["n"] % every == 0
-            if not sampled:
-                y = op(x, *a, **k)
-                if name == "recv_like":
-                    mx.eval(y)
-            else:
-                mx.eval(x)
-                marks.append((name + "<", time.perf_counter()))
-                y = op(x, *a, **k)
-                mx.eval(y)
-                marks.append((name + ">", time.perf_counter()))
-            if name == "all_gather":  # the last ring op of every pipeline forward
-                if sampled and on_sample:
-                    on_sample(marks[state["first"]:])
-                state["n"] += 1
-                state["first"] = len(marks)
-            return y
-        return call
-
-    for name, op in saved.items():
-        setattr(dist, name, timed(name, op))
     marks.append(("start", time.perf_counter()))
     state["first"] = len(marks)
     try:
@@ -901,6 +957,8 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
             state["tokens"] += 1
             yield r
     finally:
+        for attr, fn in saved_samplers.items():
+            setattr(model, attr, fn)
         for name, op in saved.items():
             setattr(dist, name, op)
 
