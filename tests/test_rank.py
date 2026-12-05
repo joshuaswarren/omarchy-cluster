@@ -1038,3 +1038,70 @@ def test_stream_mtp_does_not_force_eval_ring_ops(monkeypatch):
     # ring-op marks (only _stream's own start/token stamps)
     assert evald == [("recv", "h0"), ("recv", "h1")]
     assert [n for n, _ in marks] == ["start", "token", "token"]
+
+
+def test_boot_error_keeps_full_traceback(monkeypatch):
+    """str(e) alone loses the failing file/frame - a nested boot failure
+    must leave the innermost frame readable in engine._error."""
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=SimpleNamespace()))
+    monkeypatch.setitem(sys.modules, "mlx.core", SimpleNamespace())
+
+    def _boom_inner():
+        raise RuntimeError("Unable to read from file.")
+
+    def _init_group(*a, **k):
+        return _boom_inner()
+
+    monkeypatch.setattr(rank, "_init_group", _init_group)
+
+    eng = rank.Engine.__new__(rank.Engine)
+    eng._dist_cleanup = lambda: None
+    eng.ready = threading.Event()
+    eng.world = 2
+    eng.dist_cfg = None
+    eng.model_ref = "m"
+    eng.counts = None
+    eng._boot()
+    assert eng.ready.is_set()
+    assert "RuntimeError: Unable to read from file." in eng._error
+    assert "_boom_inner" in eng._error
+    assert "test_rank.py" in eng._error
+
+
+def test_raise_nofile_lifts_soft_capped_by_hard(monkeypatch):
+    calls = []
+
+    def fake_resource(soft, hard):
+        return SimpleNamespace(
+            RLIMIT_NOFILE=7,
+            getrlimit=lambda r: (soft, hard),
+            setrlimit=lambda r, lim: calls.append(lim))
+
+    # below the target: raise to it
+    monkeypatch.setitem(sys.modules, "resource", fake_resource(256, 100000))
+    assert rank._raise_nofile() == 8192
+    assert calls == [(8192, 100000)]
+    calls.clear()
+    # hard limit below the target: capped by it
+    monkeypatch.setitem(sys.modules, "resource", fake_resource(256, 4096))
+    assert rank._raise_nofile() == 4096
+    assert calls == [(4096, 4096)]
+    calls.clear()
+    # an already-high soft limit is never lowered
+    monkeypatch.setitem(sys.modules, "resource", fake_resource(9000, 100000))
+    assert rank._raise_nofile() == 8192
+    assert calls == []
+
+
+def test_raise_nofile_survives_missing_or_failing_resource(monkeypatch):
+    # resource is a Unix module - a platform without it must not kill startup
+    monkeypatch.delitem(sys.modules, "resource", raising=False)
+    monkeypatch.setitem(sys.modules, "resource", None)
+    assert rank._raise_nofile() is None
+
+    def _fail(r):
+        raise OSError("nope")
+
+    monkeypatch.setitem(sys.modules, "resource", SimpleNamespace(
+        RLIMIT_NOFILE=7, getrlimit=_fail))
+    assert rank._raise_nofile() is None

@@ -26,6 +26,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from urllib.parse import urlencode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1237,7 +1238,9 @@ class Engine:
                 self._dist_cleanup()
             except Exception:  # noqa: BLE001
                 pass
-            self._error = "%s: %s" % (type(e).__name__, e)
+            # str(e) alone loses the failing file/frame (e.g. MLX's bare
+            # '[read] Unable to read from file.'); keep the whole traceback.
+            self._error = "%s: %s\n%s" % (type(e).__name__, e, traceback.format_exc())
             self.ready.set()
             return
         self.ready.set()
@@ -1535,7 +1538,24 @@ def serve_engine(model_ref, world, port, counts=None, dist_cfg=None):
         engine._dist_cleanup()
 
 
+def _raise_nofile(target=8192):
+    """Raise the soft descriptor limit toward `target` - never past the hard
+    limit and never below the current soft one. macOS's default ulimit -n is
+    256, which EMFILEs once shard files, expert-stream handles and ring
+    sockets are open together ('[read] Unable to read from file.')."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = min(target, hard)
+        if want > soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+        return want
+    except (ImportError, OSError, ValueError):
+        return None
+
+
 def main(argv=None):
+    _raise_nofile()
     ap = argparse.ArgumentParser(prog="omarchy-cluster rank")
     ap.add_argument("--model", required=True)
     ap.add_argument("--layers", default=None,
