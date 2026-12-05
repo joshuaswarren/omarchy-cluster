@@ -512,6 +512,14 @@ def _answers(ip, port):
         return False
 
 
+def _ring_ready(ip, port, timeout):
+    try:
+        socket.create_connection((ip, port), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
 class NoAddressAnswers(SystemExit):
     """Exits like sys.exit(message); a caller that has already started something catches it to clean up first."""
 
@@ -665,13 +673,12 @@ def cmd_serve(args):
             # up, so every worker dials into a live listener instead of
             # racing rank 0 to bind (the rendezvous race that killed the
             # 0612 boots: short size-1 groups under spawn jitter).
-            for _ in range(45):
-                try:
-                    with socket.create_connection((rank_ips[0], 52100), timeout=3):
-                        print("rank 0 ring listener up on %s:52100" % rank_ips[0], flush=True)
-                        break
-                except OSError:
-                    time.sleep(2.0)
+            deadline = time.monotonic() + 90.0
+            while time.monotonic() < deadline:
+                if _ring_ready(rank_ips[0], 52100, min(3.0, deadline - time.monotonic())):
+                    print("rank 0 ring listener up on %s:52100" % rank_ips[0], flush=True)
+                    break
+                time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
             else:
                 print("WARNING: rank 0 ring listener not detected on %s:52100 "
                       "within 90 s - launching remaining ranks anyway"

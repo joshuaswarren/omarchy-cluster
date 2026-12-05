@@ -47,6 +47,7 @@ def cluster(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_start_gateway", lambda state, port, engine, max_concurrent: state.update(engine=engine))
     monkeypatch.setattr(llamacpp_engine, "wait_http", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_answers", lambda ip, port: True)  # plumbing only: the fake nodes' addresses are not real hosts
+    monkeypatch.setattr(cli, "_ring_ready", lambda ip, port, timeout: True)  # same: no real TCP probes in tests
     return launches
 
 
@@ -216,3 +217,23 @@ def test_one_rank_is_held_to_resident_memory(monkeypatch, cluster):
     monkeypatch.setattr(cli.discover, "discover_nodes", lambda *a, **k: make_nodes(free=12_000_000))
     with pytest.raises(SystemExit, match="studio: 8 layers do not fit"):
         cli._explicit_plan(serve_args("m", nodes="studio", split="8"))
+
+
+def test_multi_rank_serve_proceeds_once_rank_zero_ring_is_ready(tmp_path, monkeypatch, cluster, capsys):
+    probes = []
+    monkeypatch.setattr(cli, "_ring_ready", lambda ip, port, timeout: probes.append(timeout) or len(probes) > 1)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    cli.cmd_serve(serve_args(make_model(tmp_path), nodes="studio,m2", split="4,4"))
+    assert "rank 0 ring listener up" in capsys.readouterr().out
+    assert len(probes) == 2 and all(t <= 3.0 for t in probes)
+
+
+def test_rank_zero_probe_gives_up_at_the_90s_monotonic_deadline(tmp_path, monkeypatch, cluster, capsys):
+    clock = {"now": 0.0}
+    monkeypatch.setattr(cli.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(cli.time, "sleep", lambda s: clock.__setitem__("now", clock["now"] + s))
+    monkeypatch.setattr(cli, "_ring_ready",
+                        lambda ip, port, timeout: clock.__setitem__("now", clock["now"] + timeout) or False)
+    cli.cmd_serve(serve_args(make_model(tmp_path), nodes="studio,m2", split="4,4"))
+    assert "within 90 s" in capsys.readouterr().out
+    assert clock["now"] <= 91.0  # the wall-clock deadline, not 45 * (3 s connect + 2 s sleep)
