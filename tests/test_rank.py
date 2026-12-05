@@ -682,3 +682,60 @@ def test_bcast_capability_barrier_decodes_flag_count(monkeypatch):
         rank._bcast_capability_barrier(mx, group)
         assert dist._omarchy_bcast is want, (total, size)
         assert seen["eval"]
+
+
+def test_share_token_lazy_bcast_head_dispatches_through_attr(monkeypatch):
+    """_stream step-marks by wrapping model._omarchy_bcast_head AFTER the
+    head is already installed in lm_head - so the installed head must
+    resolve the attr at call time, or the wrap is dead code."""
+    import sys
+    from omarchy_cluster import rank
+
+    calls = []
+
+    class _Arr:
+        def __init__(self, shape=(1,)):
+            self.shape = shape
+
+        def __getitem__(self, sl):
+            return self
+
+        def astype(self, dt):
+            return self
+
+        def __eq__(self, other):
+            return _Arr(self.shape)
+
+        __hash__ = None
+
+    dist = SimpleNamespace(
+        _omarchy_bcast=True,
+        send=lambda x, dst: x,
+        recv_like=lambda x, src: x,
+        all_gather=lambda x: x)
+    mx = SimpleNamespace(
+        distributed=dist,
+        depends=lambda a, _b: a,
+        zeros=lambda shape, dtype=None: _Arr(shape),
+        arange=lambda n: _Arr((n,)),
+        broadcast_to=lambda x, shape: _Arr(shape),
+        float32="f32", int32="i32")
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+
+    class _LM:
+        def __init__(self, inner):
+            self.model = inner
+            self.lm_head = SimpleNamespace(weight=_Arr((50, 8)))
+
+        def __contains__(self, k):
+            return hasattr(self, k)
+
+    model = _LM(SimpleNamespace(pipeline_rank=1, pipeline_size=4))
+    rank._share_token(model, eager=False, rank=1, size=4)
+
+    # what _stream's timed_steps wrap does: swap the attr for a wrapper
+    real = model._omarchy_bcast_head
+    model._omarchy_bcast_head = lambda h: calls.append("marked") or real(h)
+    model.lm_head(_Arr((1, 3)))
+    assert calls == ["marked"]  # wrap is live, not dead code

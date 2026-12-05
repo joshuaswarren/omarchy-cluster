@@ -778,7 +778,7 @@ def _share_token(model, eager=False, rank=None, size=None, bcast=False):
         tok_tpl = mx.zeros((1,), mx.float32)
         nxt = rank + 1
 
-        def head(h):
+        def bcast_head(h):
             # depends: keep the recv after this rank's forward ops; relay
             # onward (0 -> 1 -> ... -> size-1) before the token is read.
             tok = mx.depends(tok_recv(tok_tpl, rank - 1), h)
@@ -786,9 +786,13 @@ def _share_token(model, eager=False, rank=None, size=None, bcast=False):
                 tok = mx.depends(tok, tok_send(tok, nxt))
             hot = (mx.arange(vocab) == tok[0].astype(mx.int32)).astype(mx.float32)
             return mx.broadcast_to(hot, h.shape[:-1] + (vocab,))
-        # _stream wraps this attr (not lm_head/embed_tokens directly) so
-        # per-step ring-op marks keep working with the gather gone.
-        model._omarchy_bcast_head = head
+        # _stream wraps this attr for per-step ring-op marks; lm_head/
+        # as_linear was bound at load time, so the installed head must
+        # call THROUGH the attr for the wrap to take effect.
+        model._omarchy_bcast_head = bcast_head
+
+        def head(h):
+            return model._omarchy_bcast_head(h)
     else:
         def head(h):
             # depends: keep this collective after the forward's all_gather of h
