@@ -203,6 +203,9 @@ def model_info_or_hub(model_ref, fetch=_hub_fetch):
     info = model_info(model_ref)
     if info:
         return info
+    if os.path.isdir(model_ref) and os.path.isfile(os.path.join(model_ref, "model.safetensors.index.json")):
+        # a directory holding only the json files (a serve host staging no shards) still places from the index
+        return model_info_from_index(model_ref, model_ref)
     try:
         cfg = json.loads(fetch("%s/%s/resolve/main/config.json" % (HUB, model_ref)))
         listing = json.loads(fetch("%s/api/models/%s?blobs=true" % (HUB, model_ref)))
