@@ -236,7 +236,8 @@ def _sharded_load(model_ref, group, counts=None):
     # rank 0 samples and shares the token (_share_token), so the Ergo adapter may drop the embedding and head a rank never
     # reads. It reads this at split time; the Muse adapter reads it at register time, above, so Muse keeps everything.
     os.environ.setdefault("MLX_OMARCHY_PIPELINE_PRUNE", "1")
-    model, tokenizer = _pipeline_load(model_ref, group)
+    with _deep_tree_frames():
+        model, tokenizer = _pipeline_load(model_ref, group)
     import mlx.core as mx
     local_streamed = int(getattr(getattr(model, "model", model), "omarchy_streamed_layers", 0))
     # Same collective as before, but each broadcast-capable rank lifts its
@@ -1094,10 +1095,11 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
     marks.append(("start", time.perf_counter()))
     state["first"] = len(marks)
     try:
-        for r in stream_generate(model, tokenizer, prompt, **kw):
-            marks.append(("token", time.perf_counter()))
-            state["tokens"] += 1
-            yield r
+        with _deep_tree_frames():
+            for r in stream_generate(model, tokenizer, prompt, **kw):
+                marks.append(("token", time.perf_counter()))
+                state["tokens"] += 1
+                yield r
     finally:
         if spec_step is not None:
             _mgen.speculative_generate_step = spec_orig
@@ -1564,6 +1566,22 @@ def _raise_nofile(target=8192):
         return want
     except (ImportError, OSError, ValueError):
         return None
+
+
+@contextlib.contextmanager
+def _deep_tree_frames(target=8000):
+    """Raise the recursion limit for a block that walks a large weight tree
+    (model instantiation, mlx-lm wired_limit at generate dispatch: tonight's
+    Studio rank2 died in wired_limit's tree_reduce ~660 frames deep) and
+    restore it after. Scoped so worker threads never run long-lived with a
+    raised limit."""
+    old = sys.getrecursionlimit()
+    if old < target:
+        sys.setrecursionlimit(target)
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(old)
 
 
 def main(argv=None):
