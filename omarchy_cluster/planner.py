@@ -201,11 +201,13 @@ def model_info_or_hub(model_ref, fetch=_hub_fetch):
     """`model_info`, or for a model this host does not hold, its config and weight sizes from the hub: placing needs
     only the numbers, so a host that runs no rank stores nothing. None when the hub cannot say (offline, not a model)."""
     info = model_info(model_ref)
-    if info:
+    if info and info.get("weights_bytes"):
         return info
     if os.path.isdir(model_ref) and os.path.isfile(os.path.join(model_ref, "model.safetensors.index.json")):
         # a directory holding only the json files (a serve host staging no shards) still places from the index
-        return model_info_from_index(model_ref, model_ref)
+        info = model_info_from_index(model_ref, model_ref)
+        if info and info.get("weights_bytes"):
+            return info
     try:
         cfg = json.loads(fetch("%s/%s/resolve/main/config.json" % (HUB, model_ref)))
         listing = json.loads(fetch("%s/api/models/%s?blobs=true" % (HUB, model_ref)))
