@@ -128,7 +128,7 @@ class TcpTensorChannel:
     """Persistent TCP_NODELAY baseline with the exact same tensor/allreduce
     semantics as RoceTensorChannel for matched A/B benchmarking."""
 
-    def __init__(self, sock, shim_for_reduce=None):
+    def __init__(self, sock, shim_for_reduce=None, ack=True):
         self.sock = sock
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
@@ -140,17 +140,23 @@ class TcpTensorChannel:
         self._lib = (getattr(shim_for_reduce, "lib", shim_for_reduce)
                      if shim_for_reduce is not None
                      else roce_transport.load_shim_lib())
+        # ack=False ("pipelined") drops the 8-byte app-level ACK handshake:
+        # one full RTT less per send/recv pair and per chunk, and send()
+        # returns once the payload is in the kernel so the caller's compute
+        # overlaps the wire flight. Both peers must agree (negotiated in the
+        # connect handshake) - a mixed ack/no-ack pair corrupts the stream.
+        self.ack = bool(ack)
         self._ack = bytearray(8)
 
     def send_tensor(self, data, wait_ack=True):
         _send_all(self.sock, data)
-        if wait_ack:
+        if wait_ack and self.ack:
             _recv_exact(self.sock, self._ack)
         return len(data)
 
     def recv_tensor_into(self, dst, send_ack=True):
         _recv_exact(self.sock, dst)
-        if send_ack:
+        if send_ack and self.ack:
             _send_all(self.sock, b"\x01" * 8)
         return len(dst)
 
