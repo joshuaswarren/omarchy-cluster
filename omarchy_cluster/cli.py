@@ -661,13 +661,26 @@ def cmd_serve(args):
         with open(os.path.expanduser("~/.local/state/omarchy-cluster/serve.json"), "w") as f:
             json.dump(state, f, indent=2)
         if rank == 0 and len(stages) > 1:
-            # Staggered spawn: hold ranks 1+ for a fixed delay after rank 0
-            # launches, so rank 0 mlx import + ring bind completes before
-            # workers dial. Do NOT probe the ring port: mlx ring accept is
+            # Staggered spawn: hold ranks 1+ until rank 0's agent confirms
+            # the rank process is up, plus a fixed delay for the mlx import
+            # and ring bind. Do NOT probe the ring port: mlx ring accept is
             # single-shot and a TCP probe steals the accept slot, breaking
             # real peer connections (wB1 caught this on PR #224).
-            time.sleep(120)
-            print("rank 0 stagger delay complete (120 s)", flush=True)
+            agent_alive = False
+            for _ in range(10):
+                try:
+                    with socket.create_connection(
+                            (node["ip"], node.get("port", 8025)), timeout=3):
+                        agent_alive = True
+                        break
+                except OSError:
+                    time.sleep(2.0)
+            if not agent_alive:
+                print("WARNING: rank 0 agent not reachable on %s:%d"
+                      % (node["ip"], node.get("port", 8025)), flush=True)
+            time.sleep(60)
+            print("rank 0 stagger complete (agent alive: %s, 60 s mlx bind delay)"
+                  % agent_alive, flush=True)
 
     local_name = platform.node().split(".")[0]
     if stages[0]["node"] == local_name:
