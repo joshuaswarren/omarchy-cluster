@@ -547,9 +547,9 @@ def test_share_token_broadcast_path_sends_instead_of_gathering(monkeypatch):
     assert "all_gather" in calls  # unnegotiated peer keeps the exchange
 
 
-def test_share_token_broadcast_needs_size_two(monkeypatch):
-    """A >2-rank ring can't broadcast by plain send to a single peer: the
-    follower keeps the all_gather path."""
+def test_share_token_broadcast_relays_on_nrank(monkeypatch):
+    """A >2-rank ring relays the token hop-to-hop: rank 1 in a size-4 ring
+    recv_likes from rank 0 and forwards to rank 2."""
     import sys
     from omarchy_cluster import rank
 
@@ -586,8 +586,259 @@ def test_share_token_broadcast_needs_size_two(monkeypatch):
         def __contains__(self, k):
             return hasattr(self, k)
 
-    inner = SimpleNamespace(pipeline_rank=1, pipeline_size=3)
+    inner = SimpleNamespace(pipeline_rank=1, pipeline_size=4)
     model = _LM(inner)
-    rank._share_token(model, eager=True, bcast=True, rank=1, size=3)
+    rank._share_token(model, eager=True, bcast=True, rank=1, size=4)
     model.omarchy_follow_sampler(None)
-    assert "all_gather" in calls and ("recv_like", 0) not in calls
+    assert ("recv_like", 0) in calls and ("send", 2) in calls
+    assert "all_gather" not in calls
+
+    calls.clear()
+    rank._share_token(model, eager=True, bcast=True, rank=3, size=4)
+    model.omarchy_follow_sampler(None)
+    assert calls == [("recv_like", 2)]  # last rank terminates the relay
+
+
+def test_share_token_lazy_ring_bcast_installs_relay_head(monkeypatch):
+    """Lazy ring (eager=False): with negotiated bcast the follower's
+    one-hot head recv_likes the token from the previous rank and relays
+    it onward - the collective lives inside head(h) via depends ordering,
+    and the attr is recorded for _stream's step marks."""
+    import sys
+    from omarchy_cluster import rank
+
+    calls = []
+
+    class _Arr:
+        def __init__(self, shape=(1,), val=0):
+            self.shape = shape
+
+        def __getitem__(self, sl):
+            return self
+
+        def astype(self, dt):
+            return self
+
+        def __eq__(self, other):
+            return _Arr(self.shape)
+
+        __hash__ = None
+
+    dist = SimpleNamespace(
+        _omarchy_bcast=True,
+        send=lambda x, dst: calls.append(("send", dst)) or x,
+        recv_like=lambda x, src: calls.append(("recv_like", src)) or x,
+        all_gather=lambda x: calls.append("all_gather") or x)
+    mx = SimpleNamespace(
+        distributed=dist,
+        depends=lambda a, _b: a,
+        eval=lambda *a: None,
+        zeros=lambda shape, dtype=None: _Arr(shape),
+        arange=lambda n: _Arr((n,)),
+        broadcast_to=lambda x, shape: _Arr(shape),
+        float32="f32", int32="i32")
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+
+    class _LM:
+        def __init__(self, inner):
+            self.model = inner
+            self.lm_head = SimpleNamespace(weight=_Arr((50, 8)))
+
+        def __contains__(self, k):
+            return hasattr(self, k)
+
+    inner = SimpleNamespace(pipeline_rank=2, pipeline_size=4)
+    model = _LM(inner)
+    rank._share_token(model, eager=False, rank=2, size=4)
+    assert callable(model._omarchy_bcast_head)
+    head = model.lm_head  # swapped
+    head(_Arr((1, 3)))
+    assert ("recv_like", 1) in calls and ("send", 3) in calls
+    assert "all_gather" not in calls
+
+    calls.clear()
+    inner3 = SimpleNamespace(pipeline_rank=3, pipeline_size=4)
+    model3 = _LM(inner3)
+    rank._share_token(model3, eager=False, rank=3, size=4)
+    model3.lm_head(_Arr((1, 3)))
+    assert calls == [("recv_like", 2)]  # last rank terminates the relay
+
+
+def test_bcast_capability_barrier_decodes_flag_count(monkeypatch):
+    """The load-time all_sum doubles as negotiation: payload 1.0 + flag per
+    capable rank. All capable -> _omarchy_bcast set; any old peer (no
+    lift) -> unset, and both sides still ran the identical collective."""
+    import sys
+    from omarchy_cluster import rank
+
+    class _Val:
+        def __init__(self, v):
+            self.v = v
+
+        def item(self):
+            return self.v
+
+    for total, size, want in (
+            (4.0 + 4 * rank._BCAST_FLAG, 4, True),   # all new
+            (4.0 + 3 * rank._BCAST_FLAG, 4, False),  # one old peer
+            (2.0 + 2 * rank._BCAST_FLAG, 2, True)):
+        seen = {}
+        dist = SimpleNamespace(
+            all_sum=lambda a, stream=None: _Val(total))
+        mx = SimpleNamespace(
+            distributed=dist,
+            array=lambda v, dtype=None: v,
+            float32="f32", cpu="cpu",
+            eval=lambda *a: seen.setdefault("eval", True))
+        monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+        monkeypatch.setitem(sys.modules, "mlx.core", mx)
+        group = SimpleNamespace(size=lambda: size)  # no peer_bcast -> env pref
+        monkeypatch.delenv("OMARCHY_BCAST", raising=False)
+        monkeypatch.delenv("OMARCHY_TCP_BCAST", raising=False)
+        rank._bcast_capability_barrier(mx, group)
+        assert dist._omarchy_bcast is want, (total, size)
+        assert seen["eval"]
+
+
+def test_share_token_lazy_bcast_head_dispatches_through_attr(monkeypatch):
+    """_stream step-marks by wrapping model._omarchy_bcast_head AFTER the
+    head is already installed in lm_head - so the installed head must
+    resolve the attr at call time, or the wrap is dead code."""
+    import sys
+    from omarchy_cluster import rank
+
+    calls = []
+
+    class _Arr:
+        def __init__(self, shape=(1,)):
+            self.shape = shape
+
+        def __getitem__(self, sl):
+            return self
+
+        def astype(self, dt):
+            return self
+
+        def __eq__(self, other):
+            return _Arr(self.shape)
+
+        __hash__ = None
+
+    dist = SimpleNamespace(
+        _omarchy_bcast=True,
+        send=lambda x, dst: x,
+        recv_like=lambda x, src: x,
+        all_gather=lambda x: x)
+    mx = SimpleNamespace(
+        distributed=dist,
+        depends=lambda a, _b: a,
+        zeros=lambda shape, dtype=None: _Arr(shape),
+        arange=lambda n: _Arr((n,)),
+        broadcast_to=lambda x, shape: _Arr(shape),
+        float32="f32", int32="i32")
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+
+    class _LM:
+        def __init__(self, inner):
+            self.model = inner
+            self.lm_head = SimpleNamespace(weight=_Arr((50, 8)))
+
+        def __contains__(self, k):
+            return hasattr(self, k)
+
+    model = _LM(SimpleNamespace(pipeline_rank=1, pipeline_size=4))
+    rank._share_token(model, eager=False, rank=1, size=4)
+
+    # what _stream's timed_steps wrap does: swap the attr for a wrapper
+    real = model._omarchy_bcast_head
+    model._omarchy_bcast_head = lambda h: calls.append("marked") or real(h)
+    model.lm_head(_Arr((1, 3)))
+    assert calls == ["marked"]  # wrap is live, not dead code
+
+
+def test_share_token_bcast_sends_int32_not_float32(monkeypatch):
+    """Token ids are int32 on the broadcast wire: under OMARCHY_WIRE_BF16
+    an f32 send gets downcast to bf16 and ids >256 corrupt (1001 -> 1000)."""
+    import sys
+    from omarchy_cluster import rank
+
+    sent = []
+
+    class _Arr:
+        def __init__(self, dtype="i64"):
+            self.dtype = dtype
+
+        def reshape(self, shape):
+            return self
+
+        def astype(self, dt):
+            a = _Arr(); a.dtype = dt
+            return a
+
+        def __getitem__(self, sl):
+            return self
+
+        __hash__ = None
+
+    dist = SimpleNamespace(
+        send=lambda x, dst: sent.append(x.dtype) or x,
+        recv_like=lambda x, src: x,
+        all_gather=lambda x: x)
+    mx = SimpleNamespace(
+        distributed=dist,
+        depends=lambda a, _b: a,
+        zeros=lambda shape, dtype=None: _Arr(dtype),
+        float32="f32", int32="i32")
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+
+    class _LM:
+        def __init__(self, inner):
+            self.model = inner
+            self.lm_head = SimpleNamespace(weight=_Arr((50, 8)))
+
+        def __contains__(self, k):
+            return hasattr(self, k)
+
+    model = _LM(SimpleNamespace(pipeline_rank=0, pipeline_size=4))
+    rank._share_token(model, eager=True, rank=0, size=4, bcast=True)
+    model.omarchy_share(_Arr())
+    assert sent == ["i32"]
+
+
+def test_capability_fraction_never_moves_the_streamed_count():
+    """The flag lives below round(): an old peer decoding
+    int(round(total)) sees exactly the streamed-layer sum for every
+    negotiated size <= 31."""
+    from omarchy_cluster import rank
+
+    for size in (2, 4, 8, 15, 31):
+        for streamed in (0, 7, 128):
+            total = streamed + size * rank._BCAST_FLAG
+            assert int(round(total)) == streamed
+            assert rank._capable_bcast_count(total) == size
+    # mixed version: n_capable < size reads through identically
+    assert rank._capable_bcast_count(4 + 2 * rank._BCAST_FLAG) == 2
+
+
+def _forward_bcast(t0, wait_ms, own_ms):
+    """rank 0 marks under negotiated broadcast: boundary h is send, not
+    all_gather."""
+    t1 = t0 + wait_ms / 1000
+    t2 = t1 + own_ms / 1000
+    return [("token", t0), ("recv_like<", t0), ("recv_like>", t1),
+            ("send<", t2), ("send>", t2 + 0.0002)]
+
+
+def test_sample_accepts_the_broadcast_send_boundary(monkeypatch):
+    """Broadcast replaces the forward-ending all_gather with send; the
+    contention watchdog must still read the step."""
+    monkeypatch.setattr(rank.Engine, "_boot", lambda self: None)
+    engine = rank.Engine("model", 2)
+    engine._start_watch([26, 1], [0.5, 8.0])
+    engine._sample(_forward_bcast(0.0, 4.0, 17.0))
+    parts = engine.status()["parts"]
+    assert parts["rank0"]["last_ms"] == 17.0
+    assert parts["rank1+"]["last_ms"] == 4.0
