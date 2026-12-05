@@ -189,6 +189,11 @@ class TensorDistributedGroup:
         self._timeout_s = float(timeout_s)
         self._lock = threading.Lock()
         self._closed = False
+        # Host rx staging buffers pooled by size: per-token decode recv_like
+        # calls arrive with a handful of repeating sizes, and every consumer
+        # (_from_raw_mv / bytearray copy) duplicates the payload before the
+        # group lock releases, so a pooled buffer can never alias a live out.
+        self._rx_pool = {}
         self._native = None
         self._native_dirty = False
         self.native_backend = None
@@ -273,6 +278,14 @@ class TensorDistributedGroup:
     def _peer(self):
         return 1 - self._rank
 
+    def _rx_buf(self, nbytes):
+        buf = self._rx_pool.get(nbytes)
+        if buf is None:
+            buf = bytearray(nbytes)
+            if len(self._rx_pool) < 16:
+                self._rx_pool[nbytes] = buf
+        return buf
+
     def _send_bytes(self, mv):
         n = len(mv)
         if n == 0:
@@ -305,10 +318,10 @@ class TensorDistributedGroup:
                 return self._channel.recv_tensor(
                     nbytes, timeout_s=self._timeout_s,
                     send_ack=True, copy=False)
-            buf = bytearray(nbytes)
+            buf = self._rx_buf(nbytes)
             self._channel.recv_tensor_into(buf, send_ack=True)
             return memoryview(buf)
-        buf = bytearray(nbytes)
+        buf = self._rx_buf(nbytes)
         out_mv = memoryview(buf)
         for off in range(0, nbytes, step):
             cnt = min(step, nbytes - off)
@@ -336,10 +349,10 @@ class TensorDistributedGroup:
             if self._is_roce:
                 return self._channel.exchange_tensor(
                     mv, timeout_s=self._timeout_s, copy=False)
-            buf = bytearray(n)
+            buf = self._rx_buf(n)
             self._channel.exchange_tensor_into(mv, buf)
             return memoryview(buf)
-        buf = bytearray(n)
+        buf = self._rx_buf(n)
         out_mv = memoryview(buf)
         for off in range(0, n, step):
             cnt = min(step, n - off)
@@ -529,6 +542,13 @@ def _check_parallel_match(local_parallel, peer):
             % (local_parallel, peer_parallel))
 
 
+def _tcp_pipelined_default():
+    """Local preference for the negotiated no-app-ACK TCP mode. Default on;
+    ``OMARCHY_TCP_PIPELINED=0`` opts out (rollback / matched A/B)."""
+    return os.environ.get("OMARCHY_TCP_PIPELINED", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
 def connect_distributed_group(
     rank,
     host,
@@ -543,6 +563,7 @@ def connect_distributed_group(
     timeout_s=30.0,
     connect_wait_s=60.0,
     shim_loader=None,
+    pipelined=None,
 ):
     """Bootstrap a 2-rank distributed collective group over RoCEv2 with
     automatic zero-crash fallback to persistent TCP_NODELAY.
@@ -553,6 +574,12 @@ def connect_distributed_group(
         lacks a working shim or QP setup fails.
       - ``"roce"``: require RoCEv2 (raise ``RoceUnavailable`` on failure).
       - ``"tcp"``: use persistent ``TCP_NODELAY`` directly (for matched A/B).
+
+    ``pipelined`` (TCP path only): advertise the no-app-ACK channel mode. It
+    is enabled only when BOTH ranks advertise it - peers built before this
+    flag negotiate the ACK'd wire protocol exactly as before - and drops one
+    full RTT of handshake from every send/recv pair and every chunk. ``None``
+    reads ``OMARCHY_TCP_PIPELINED`` (default on).
     """
     if rank not in (0, 1):
         raise ValueError("2-node connect_distributed_group expects rank 0 or 1")
@@ -561,6 +588,9 @@ def connect_distributed_group(
                          % (transport,))
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
+    if pipelined is None:
+        pipelined = _tcp_pipelined_default()
+    pipelined = bool(pipelined)
 
     sock = _open_bootstrap_socket(rank, host, port, wait_s=connect_wait_s)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -571,6 +601,7 @@ def connect_distributed_group(
             _send_json_line(sock, {"mode": "tcp", "rank": rank, "roce_ok": False,
                                    "info": None, "max_bytes": max_bytes,
                                    "parallel": parallel,
+                                   "pipelined": pipelined,
                                    "reason": "tcp requested"})
             peer = _recv_json_line(sock)
             _check_parallel_match(parallel, peer)
@@ -586,7 +617,8 @@ def connect_distributed_group(
             raise ValueError("peer max_bytes must be positive")
         shared_max = min(max_bytes, peer_max)
         sock.settimeout(None)
-        tcp_ch = roce_bench.TcpTensorChannel(sock)
+        tcp_ch = roce_bench.TcpTensorChannel(
+            sock, ack=not (pipelined and bool(peer.get("pipelined"))))
         return TensorDistributedGroup(
             tcp_ch, rank=rank, transport_name="tcp",
             max_bytes=shared_max, timeout_s=timeout_s)
@@ -618,6 +650,7 @@ def connect_distributed_group(
             "info": roce_ch.info if roce_ch is not None else None,
             "max_bytes": max_bytes,
             "parallel": parallel,
+            "pipelined": pipelined,
             "reason": reason,
         })
         peer = _recv_json_line(sock)
@@ -653,7 +686,8 @@ def connect_distributed_group(
                 "RoCEv2 setup failed (local=%s, peer=%s)"
                 % (reason, peer.get("reason")))
         sock.settimeout(None)
-        tcp_ch = roce_bench.TcpTensorChannel(sock)
+        tcp_ch = roce_bench.TcpTensorChannel(
+            sock, ack=not (pipelined and bool(peer.get("pipelined"))))
         return TensorDistributedGroup(
             tcp_ch, rank=rank, transport_name="tcp",
             max_bytes=shared_max, timeout_s=timeout_s)
