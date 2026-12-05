@@ -38,7 +38,7 @@ def _f32(values):
 
 def _connect_pair(transport0="auto", transport1="auto",
                   loader0=None, loader1=None, max_bytes=4096,
-                  max_bytes1=None):
+                  max_bytes1=None, pipelined0=None, pipelined1=None):
     port = _free_port()
     out0, out1 = {}, {}
 
@@ -46,7 +46,8 @@ def _connect_pair(transport0="auto", transport1="auto",
         try:
             out0["g"] = roce_distributed.connect_distributed_group(
                 rank=0, host="127.0.0.1", port=port, transport=transport0,
-                max_bytes=max_bytes, connect_wait_s=5.0, shim_loader=loader0)
+                max_bytes=max_bytes, connect_wait_s=5.0, shim_loader=loader0,
+                pipelined=pipelined0)
         except BaseException as e:
             out0["err"] = e
 
@@ -55,7 +56,8 @@ def _connect_pair(transport0="auto", transport1="auto",
             out1["g"] = roce_distributed.connect_distributed_group(
                 rank=1, host="127.0.0.1", port=port, transport=transport1,
                 max_bytes=max_bytes if max_bytes1 is None else max_bytes1,
-                connect_wait_s=5.0, shim_loader=loader1)
+                connect_wait_s=5.0, shim_loader=loader1,
+                pipelined=pipelined1)
         except BaseException as e:
             out1["err"] = e
 
@@ -850,3 +852,116 @@ def test_enable_pipeline_layers_supports_hc_qwen4_model(monkeypatch):
 
 
 
+
+
+def test_tcp_pipelined_negotiated_and_collectives_stay_exact():
+    """Two pipelined-capable peers negotiate the no-app-ACK channel: one RTT
+    less per send/recv pair, collectives bit-exact (incl. chunking)."""
+    out0, out1 = _connect_pair("tcp", "tcp", lambda: None, lambda: None,
+                               max_bytes=256)
+    assert "err" not in out0 and "err" not in out1
+    g0, g1 = out0["g"], out1["g"]
+    assert g0.transport_name == "tcp" and g1.transport_name == "tcp"
+    assert g0._channel.ack is False and g1._channel.ack is False
+
+    # 1. chunked send/recv (600B > 256B shared max) streams without acks
+    payload = bytes((i * 13) & 0xFF for i in range(600))
+    rx_box = []
+    t = threading.Thread(
+        target=lambda: rx_box.append(g0.recv_like(bytearray(len(payload)), 1)))
+    t.start()
+    g1.send(payload, 0)
+    t.join(timeout=5.0)
+    assert bytes(rx_box[0]) == payload
+
+    # 2. the same-size second recv reuses the pooled staging buffer and
+    # still returns its own copy
+    rx2 = []
+    t = threading.Thread(
+        target=lambda: rx2.append(g0.recv_like(bytearray(len(payload)), 1)))
+    t.start()
+    g1.send(payload[::-1], 0)
+    t.join(timeout=5.0)
+    assert bytes(rx2[0]) == payload[::-1]
+    assert rx2[0] is not rx_box[0]
+    assert len(g0._rx_pool) >= 1
+
+    # 3. all_gather exchange (ack-free already) keeps rank ordering
+    a0, a1 = b"RANK0-TOKEN", b"RANK1-TOKEN"
+    ag0, ag1 = [], []
+    t0 = threading.Thread(target=lambda: ag0.append(g0.all_gather(a0)))
+    t1 = threading.Thread(target=lambda: ag1.append(g1.all_gather(a1)))
+    t0.start(); t1.start()
+    t0.join(timeout=5.0); t1.join(timeout=5.0)
+    assert bytes(ag0[0]) == a0 + a1 and bytes(ag1[0]) == a0 + a1
+
+    # 4. all_sum ring-allreduce over the pipelined channel
+    f0, f1 = _f32([1.0, 2.0, 3.0, 4.0]), _f32([10.0, 20.0, 30.0, 40.0])
+    sr0, sr1 = [], []
+    t0 = threading.Thread(target=lambda: sr0.append(g0.all_sum(f0)))
+    t1 = threading.Thread(target=lambda: sr1.append(g1.all_sum(f1)))
+    t0.start(); t1.start()
+    t0.join(timeout=5.0); t1.join(timeout=5.0)
+    got = array.array("f")
+    got.frombytes(sr0[0])
+    assert list(got) == [11.0, 22.0, 33.0, 44.0]
+    assert bytes(sr0[0]) == bytes(sr1[0])
+
+    g0.close(); g1.close()
+
+
+def test_tcp_pipelined_requires_both_peers():
+    """A peer not advertising pipelined (older build, or opted out) keeps
+    the ACK'd wire protocol on BOTH sides - a mixed pair would corrupt."""
+    for p0, p1 in ((False, True), (True, False), (False, False)):
+        out0, out1 = _connect_pair("tcp", "tcp", lambda: None, lambda: None,
+                                   pipelined0=p0, pipelined1=p1)
+        assert "err" not in out0 and "err" not in out1
+        g0, g1 = out0["g"], out1["g"]
+        assert g0._channel.ack is True and g1._channel.ack is True
+        msg = b"legacy-ack-mode"
+        rx = []
+        t = threading.Thread(
+            target=lambda: rx.append(g0.recv_like(bytearray(len(msg)), 1)))
+        t.start()
+        g1.send(msg, 0)
+        t.join(timeout=5.0)
+        assert bytes(rx[0]) == msg
+        g0.close(); g1.close()
+
+
+def test_tcp_pipelined_env_opt_out(monkeypatch):
+    monkeypatch.setenv("OMARCHY_TCP_PIPELINED", "0")
+    out0, out1 = _connect_pair("tcp", "tcp", lambda: None, lambda: None)
+    assert "err" not in out0 and "err" not in out1
+    g0, g1 = out0["g"], out1["g"]
+    assert g0._channel.ack is True and g1._channel.ack is True
+    g0.close(); g1.close()
+
+
+def test_tcp_channel_unit_ack_flag():
+    """Channel-level: ack=False skips the app-ACK on both halves."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    c.connect(srv.getsockname())
+    s, _ = srv.accept()
+    srv.close()
+    from omarchy_cluster import roce_bench
+    ca = roce_bench.TcpTensorChannel(s, ack=False)
+    cb = roce_bench.TcpTensorChannel(c, ack=False)
+    data = bytes(range(256)) * 4
+    buf = bytearray(len(data))
+    t = threading.Thread(target=lambda: ca.send_tensor(data, wait_ack=True))
+    t.start()
+    cb.recv_tensor_into(buf, send_ack=True)
+    t.join(timeout=5.0)
+    assert bytes(buf) == data
+    # nothing extra arrived on either side: poll must show no stray bytes
+    for end in (s, c):
+        end.setblocking(False)
+        with pytest.raises((BlockingIOError, InterruptedError)):
+            end.recv(8)
+    s.close(); c.close()
