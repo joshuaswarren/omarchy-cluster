@@ -1093,6 +1093,38 @@ def test_raise_nofile_lifts_soft_capped_by_hard(monkeypatch):
     assert calls == []
 
 
+def test_raise_nofile_leaves_recursion_limit_alone(monkeypatch):
+    monkeypatch.setattr(rank.sys, "getrecursionlimit", lambda: 1000)
+    monkeypatch.setattr(rank.sys, "setrecursionlimit",
+                        lambda n: (_ for _ in ()).throw(AssertionError(
+                            "_raise_nofile must not touch the recursion limit")))
+    assert rank._raise_nofile() is not None
+
+
+def test_deep_tree_frames_raises_and_restores():
+    original = sys.getrecursionlimit()
+    sys.setrecursionlimit(1500)
+    try:
+        with rank._deep_tree_frames(8000):
+            assert sys.getrecursionlimit() == 8000
+        assert sys.getrecursionlimit() == 1500
+    finally:
+        sys.setrecursionlimit(original)
+
+
+def test_deep_tree_frames_restores_on_exception():
+    original = sys.getrecursionlimit()
+    sys.setrecursionlimit(1500)
+    try:
+        with rank._deep_tree_frames(8000):
+            raise ValueError("boom")
+    except ValueError:
+        pass
+    finally:
+        assert sys.getrecursionlimit() == 1500
+        sys.setrecursionlimit(original)
+
+
 def test_raise_nofile_survives_missing_or_failing_resource(monkeypatch):
     # resource is a Unix module - a platform without it must not kill startup
     monkeypatch.delitem(sys.modules, "resource", raising=False)
