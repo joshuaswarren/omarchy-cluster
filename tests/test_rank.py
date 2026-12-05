@@ -420,19 +420,36 @@ def test_init_ring_gives_up_after_the_wait_and_ignores_other_errors(monkeypatch)
         rank._init_ring(SimpleNamespace(distributed=Broken()), wait_s=5, pause_s=0)
 
 
-def test_init_ring_does_not_retry_other_connect_errors():
-    """Only ECONNREFUSED (111, peer not listening yet) is worth waiting for;
-    113 (no route to host) is a wrong address and must fail at once."""
+@pytest.mark.parametrize("eno", [errno.EHOSTUNREACH, errno.ETIMEDOUT])
+def test_init_ring_retries_transient_connect_errnos(eno):
+    """A wlan/Tailscale neighbour whose route or ARP resolves late produces
+    EHOSTUNREACH (113)/ETIMEDOUT (60, 110), not ECONNREFUSED - and a
+    sleeping peer answers them the same way until it wakes. Every
+    'Couldn't connect' retries inside the wait window."""
     calls = []
 
-    class NoRoute:
+    class Waking:
         def init(self, backend):
             calls.append(backend)
+            if len(calls) < 3:
+                raise RuntimeError("[ring] Couldn't connect (error: %d)" % eno)
+            return "group"
+
+    assert rank._init_ring(SimpleNamespace(distributed=Waking()), wait_s=5, pause_s=0) == "group"
+    assert calls == ["ring"] * 3
+
+
+def test_init_ring_gives_up_on_a_persistent_connect_errno(monkeypatch):
+    """The retry is bounded: a connect errno that outlasts the wait window
+    still raises."""
+    class NoRoute:
+        def init(self, backend):
             raise RuntimeError("[ring] Couldn't connect (error: %d)" % errno.EHOSTUNREACH)
 
+    ticks = iter(range(100))
+    monkeypatch.setattr(rank.time, "monotonic", lambda: next(ticks))
     with pytest.raises(RuntimeError, match=str(errno.EHOSTUNREACH)):
-        rank._init_ring(SimpleNamespace(distributed=NoRoute()), wait_s=5, pause_s=0)
-    assert calls == ["ring"]
+        rank._init_ring(SimpleNamespace(distributed=NoRoute()), wait_s=3, pause_s=0)
 
 def test_init_ring_retries_on_this_platforms_econnrefused(monkeypatch):
     """ECONNREFUSED is 111 on Linux and 61 on macOS; the retry must follow the platform's value."""
