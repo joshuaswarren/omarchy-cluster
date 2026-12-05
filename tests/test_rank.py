@@ -698,6 +698,7 @@ def test_bcast_capability_barrier_decodes_flag_count(monkeypatch):
         monkeypatch.delenv("OMARCHY_TCP_BCAST", raising=False)
         rank._bcast_capability_barrier(mx, group)
         assert dist._omarchy_bcast is want, (total, size)
+        assert dist._omarchy_wire_bf16 is False
         assert seen["eval"]
 
 
@@ -809,7 +810,7 @@ def test_share_token_bcast_sends_int32_not_float32(monkeypatch):
 
 
 def test_capability_fraction_never_moves_the_streamed_count():
-    """The flag lives below round(): an old peer decoding
+    """The flags live below round(): an old peer decoding
     int(round(total)) sees exactly the streamed-layer sum for every
     negotiated size <= 31."""
     from omarchy_cluster import rank
@@ -818,9 +819,13 @@ def test_capability_fraction_never_moves_the_streamed_count():
         for streamed in (0, 7, 128):
             total = streamed + size * rank._BCAST_FLAG
             assert int(round(total)) == streamed
-            assert rank._capable_bcast_count(total) == size
+            assert rank._capable_counts(total) == (size, 0)
     # mixed version: n_capable < size reads through identically
-    assert rank._capable_bcast_count(4 + 2 * rank._BCAST_FLAG) == 2
+    assert rank._capable_counts(4 + 2 * rank._BCAST_FLAG) == (2, 0)
+    # bf16 flag occupies the low bits without disturbing the bcast count
+    total = 4 + 4 * rank._BCAST_FLAG + 3 * rank._WIRE_BF16_FLAG
+    assert int(round(total)) == 4
+    assert rank._capable_counts(total) == (4, 3)
 
 
 def _forward_bcast(t0, wait_ms, own_ms):
@@ -842,3 +847,36 @@ def test_sample_accepts_the_broadcast_send_boundary(monkeypatch):
     parts = engine.status()["parts"]
     assert parts["rank0"]["last_ms"] == 17.0
     assert parts["rank1+"]["last_ms"] == 4.0
+
+
+def test_bcast_capability_barrier_decodes_wire_bf16_flag(monkeypatch):
+    """The bf16 preference rides the low bits of the same all_sum: only
+    when every rank lifts it does the wire go bf16."""
+    import sys
+    from omarchy_cluster import rank
+
+    class _Val:
+        def __init__(self, v):
+            self.v = v
+
+        def item(self):
+            return self.v
+
+    F_B, F_W = rank._BCAST_FLAG, rank._WIRE_BF16_FLAG
+    for total, want_bcast, want_bf16 in (
+            (4 + 4 * F_B + 4 * F_W, True, True),
+            (4 + 4 * F_B + 3 * F_W, True, False),
+            (4 + 3 * F_B + 3 * F_W, False, False)):
+        dist = SimpleNamespace(all_sum=lambda a, stream=None: _Val(total))
+        mx = SimpleNamespace(
+            distributed=dist,
+            array=lambda v, dtype=None: v,
+            float32="f32", cpu="cpu",
+            eval=lambda *a: None)
+        monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+        monkeypatch.setitem(sys.modules, "mlx.core", mx)
+        monkeypatch.delenv("OMARCHY_BCAST", raising=False)
+        monkeypatch.delenv("OMARCHY_TCP_BCAST", raising=False)
+        rank._bcast_capability_barrier(mx, SimpleNamespace(size=lambda: 4))
+        assert dist._omarchy_bcast is want_bcast
+        assert dist._omarchy_wire_bf16 is want_bf16

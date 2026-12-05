@@ -247,8 +247,10 @@ def _sharded_load(model_ref, group, counts=None):
         float(local_streamed) + _capability_lift(mx, group),
         mx.float32), stream=mx.cpu).item())
     total_streamed = int(round(streamed_sum))  # same value older peers decode
-    mx.distributed._omarchy_bcast = (
-        _capable_bcast_count(streamed_sum) == group.size())
+    n_bcast, n_wire16 = _capable_counts(streamed_sum)
+    size = group.size()
+    mx.distributed._omarchy_bcast = n_bcast == size
+    mx.distributed._omarchy_wire_bf16 = n_wire16 == size
     model.omarchy_streamed_layers = total_streamed
     if total_streamed > 0 and group.rank() == 0:
         print("rank 0: disk expert-streaming active (%d layers across cluster); "
@@ -667,33 +669,40 @@ def _sampler(sampling, share=None, follow=False, follow_sampler=None):
 # < 0.5 for size <= 31, so an older peer still decodes the same
 # int(round(total)) streamed-layer count it always did (its barrier value
 # is unused anyway) - a mixed-version ring reads a low count and every
-# new rank falls back, never a desync. Bits 0..5 are reserved for a
-# second flag; f32 keeps the field exact while streamed < ~4000.
+# new rank falls back, never a desync. Bits 0..5 carry the wire_bf16
+# preference count; f32 keeps the field exact while streamed < ~4000.
 _CAP_SCALE = 4096.0
-_BCAST_FLAG = 64.0 / _CAP_SCALE
+_BCAST_FLAG = 64.0 / _CAP_SCALE   # count sits in bits 6..11 of frac*4096
+_WIRE_BF16_FLAG = 1.0 / _CAP_SCALE  # count in bits 0..5
 
 
 def _capability_lift(mx, group):
     """This rank's fractional payload lift for the load-time capability
-    all_sum (see the flag comment above). On eager transports peer_bcast
-    is already hello-negotiated; on the ring backend there is no
-    handshake, so the local preference is advertised and the sum counts
-    peers. Past size 31 the lift is skipped: it would push the fraction
-    to 0.5 and corrupt an old peer's streamed-layer count."""
+    all_sum (see the flag comment above). On eager transports
+    peer_bcast/wire_bf16 are already hello-negotiated; on the ring
+    backend there is no handshake, so the local preferences are
+    advertised and the sum counts peers. Past size 31 the lift is
+    skipped: it would push the fraction to 0.5 and corrupt an old peer's
+    streamed-layer count."""
     if group.size() > 31:
         return 0.0
-    pref = getattr(group, "peer_bcast", None)
-    if pref is None:
-        from .roce_distributed import _tcp_bcast_default
-        pref = _tcp_bcast_default()
-    return _BCAST_FLAG if pref else 0.0
+    from . import roce_distributed
+    bcast = getattr(group, "peer_bcast", None)
+    if bcast is None:
+        bcast = roce_distributed._tcp_bcast_default()
+    wire16 = getattr(group, "wire_bf16", None)
+    if wire16 is None:
+        wire16 = roce_distributed._wire_bf16_default()
+    return ((_BCAST_FLAG if bcast else 0.0)
+            + (_WIRE_BF16_FLAG if wire16 else 0.0))
 
 
-def _capable_bcast_count(total):
-    """Broadcast-capable rank count from a capability all_sum's total
-    (see the flag comment)."""
+def _capable_counts(total):
+    """(broadcast, wire_bf16) capable-rank counts from a capability
+    all_sum's total (see the flag comment)."""
     frac = float(total) - round(float(total))
-    return int(round(frac * _CAP_SCALE)) >> 6
+    q = int(round(frac * _CAP_SCALE))
+    return q >> 6, q & 63
 
 
 def _bcast_capability_barrier(mx, group):
@@ -703,8 +712,9 @@ def _bcast_capability_barrier(mx, group):
     total = mx.distributed.all_sum(mx.array(
         1.0 + _capability_lift(mx, group), mx.float32), stream=mx.cpu)
     mx.eval(total)
-    mx.distributed._omarchy_bcast = (
-        _capable_bcast_count(float(total.item())) == size)
+    n_bcast, n_wire16 = _capable_counts(float(total.item()))
+    mx.distributed._omarchy_bcast = n_bcast == size
+    mx.distributed._omarchy_wire_bf16 = n_wire16 == size
 
 
 def _share_token(model, eager=False, rank=None, size=None, bcast=False):
