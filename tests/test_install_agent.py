@@ -41,3 +41,11 @@ def test_install_agent_copies_package_from_a_real_checkout(monkeypatch, tmp_path
     pkg_dst, _ = _run_install(monkeypatch, tmp_path, agent_src)
     assert (pkg_dst / "cli.py").read_text() == "# fresh checkout\n"
     assert "already is the installed copy" not in capsys.readouterr().out
+
+
+def test_service_templates_raise_fd_limit():
+    """macOS launchd defaults to ulimit -n 256; the agent spawns rank
+    processes that hold shards, expert streams and ring sockets open."""
+    assert "LimitNOFILE=8192" in cli._UNIT_LINUX
+    assert "SoftResourceLimits" in cli._PLIST
+    assert "<key>NumberOfFiles</key><integer>8192</integer>" in cli._PLIST
