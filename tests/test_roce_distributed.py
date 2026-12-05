@@ -794,7 +794,6 @@ def test_enable_pipeline_layers_supports_hc_qwen4_model(monkeypatch):
 
     fake_mx = types.SimpleNamespace(
         zeros=lambda shape, dtype=None: _FakeArr(shape, dtype, "zeros"),
-        empty=lambda shape, dtype=None: _FakeArr(shape, dtype, "empty"),
         tile=lambda x, reps: _FakeArr((x.shape[0], x.shape[1], x.shape[2] * reps[2]), x.dtype, "tiled"),
         depends=lambda a, _b: a,
         distributed=types.SimpleNamespace(
@@ -1048,7 +1047,7 @@ def test_enable_pipeline_layers_standard_skips_discarded_embed(monkeypatch):
             return [l for l in self.layers if l is not None]
 
     fake_mx = types.SimpleNamespace(
-        empty=lambda shape, dtype=None: _FakeArr(shape, dtype, "empty"),
+        zeros=lambda shape, dtype=None: _FakeArr(shape, dtype, "zeros"),
         depends=lambda a, _b: a,
         distributed=types.SimpleNamespace(
             recv_like=lambda tpl, src: (calls.append(("recv_like", src, tpl.shape, tpl.dtype)) or _FakeArr(tpl.shape, tpl.dtype, "recvd")),
@@ -1088,7 +1087,7 @@ def test_enable_pipeline_layers_standard_skips_discarded_embed(monkeypatch):
     assert m.model._pipeline_hidden_size == 16
     assert m.model._pipeline_act_dtype == "bf16"
 
-    # non-last rank: empty template, no embed lookup
+    # non-last rank: discardable template, no embed lookup
     m.model.pipeline_rank = 0
     m.model.pipeline_size = 3
     out = m.model(_FakeArr((1, 3), "i32"), cache=[None])
@@ -1110,3 +1109,61 @@ def test_enable_pipeline_layers_standard_skips_discarded_embed(monkeypatch):
     out = m.model(_FakeArr((1, 3), "i32"), cache=[None])
     assert len(embed_calls) == 1
     assert not any(c[0] == "recv_like" for c in calls)
+
+
+class _RecTcpChannel:
+    """Recording TCP-shaped channel: exposes .ack so TensorDistributedGroup
+    picks the negotiated (unchunked) or compat (chunk + per-chunk ACK)
+    wire without real sockets."""
+
+    def __init__(self, ack):
+        self.ack = ack
+        self.sent, self.recvd, self.exch = [], [], []
+
+    def send_tensor(self, data, wait_ack=True):
+        self.sent.append(len(data))
+
+    def recv_tensor_into(self, dst, send_ack=True):
+        self.recvd.append(len(dst))
+
+    def exchange_tensor_into(self, src, dst):
+        self.exch.append((len(src), len(dst)))
+
+
+def _rec_group(ch, max_bytes=8):
+    return roce_distributed.TensorDistributedGroup(
+        ch, rank=0, transport_name="tcp", max_bytes=max_bytes,
+        native=False)
+
+
+def test_tcp_unnegotiated_ack_mode_keeps_per_chunk_wire():
+    """Without negotiated pipelined mode (an older peer, or
+    OMARCHY_TCP_PIPELINED=0) tensors above max_bytes must stay on the
+    chunk + per-chunk-ACK wire: the peer still waits/sends one app-ACK per
+    max_bytes slice, so a whole-tensor send would leave stale ACKs and a
+    whole-tensor recv would deadlock against its per-chunk send."""
+    ch = _RecTcpChannel(ack=True)
+    g = _rec_group(ch)
+    assert g._tcp_unchunked is False
+    g.send(bytearray(20), 1)
+    assert ch.sent == [8, 8, 4]
+    g.recv_like(bytearray(20), 1)
+    assert ch.recvd == [8, 8, 4]
+    g.all_gather(bytearray(20))
+    assert ch.exch == [(8, 8), (8, 8), (4, 4)]
+    g.close()
+
+
+def test_tcp_pipelined_wire_is_single_shot_above_max_bytes():
+    """Once pipelined is negotiated, one contiguous op replaces the
+    per-chunk barriers for send, recv and exchange."""
+    ch = _RecTcpChannel(ack=False)
+    g = _rec_group(ch)
+    assert g._tcp_unchunked is True
+    g.send(bytearray(20), 1)
+    assert ch.sent == [20]
+    g.recv_like(bytearray(20), 1)
+    assert ch.recvd == [20]
+    g.all_gather(bytearray(20))
+    assert ch.exch == [(20, 20)]
+    g.close()

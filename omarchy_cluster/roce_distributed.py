@@ -200,6 +200,15 @@ class TensorDistributedGroup:
         # (_from_raw_mv / bytearray copy) duplicates the payload before the
         # group lock releases, so a pooled buffer can never alias a live out.
         self._rx_pool = {}
+        # Unchunked whole-tensor TCP transfers are only valid once the
+        # no-app-ACK ("pipelined") wire is negotiated - the same flag is the
+        # capability boundary proving BOTH peers run post-#212 code. An
+        # ACK-mode peer still speaks chunk + app-ACK per max_bytes slice:
+        # a whole-tensor send would leave its extra ACKs in the stream, and
+        # a whole-tensor recv would deadlock against its per-chunk send /
+        # ACK wait. RoCE always keeps the MR-size chunk loop.
+        self._tcp_unchunked = (
+            not self._is_roce and not getattr(channel, "ack", True))
         self._native = None
         self._native_dirty = False
         self.native_backend = None
@@ -295,8 +304,13 @@ class TensorDistributedGroup:
     def _send_bytes(self, mv):
         n = len(mv)
         if not self._is_roce:
-            # TCP has no MR size cap: one sendall streams the whole tensor.
-            self._channel.send_tensor(mv, wait_ack=True)
+            if n == 0 or self._tcp_unchunked:
+                # TCP has no MR size cap: one sendall streams the tensor.
+                self._channel.send_tensor(mv, wait_ack=True)
+                return
+            step = self._max_bytes
+            for off in range(0, n, step):
+                self._channel.send_tensor(mv[off:off + step], wait_ack=True)
             return
         if n == 0:
             self._channel.send_tensor(b"", timeout_s=self._timeout_s,
@@ -310,9 +324,19 @@ class TensorDistributedGroup:
 
     def _recv_bytes(self, nbytes):
         if not self._is_roce:
+            if nbytes == 0:
+                self._channel.recv_tensor_into(bytearray(), send_ack=True)
+                return memoryview(b"")
             buf = self._rx_buf(nbytes)
-            self._channel.recv_tensor_into(buf, send_ack=True)
-            return memoryview(buf)
+            out_mv = memoryview(buf)
+            if self._tcp_unchunked:
+                self._channel.recv_tensor_into(out_mv, send_ack=True)
+                return out_mv
+            step = self._max_bytes
+            for off in range(0, nbytes, step):
+                self._channel.recv_tensor_into(
+                    out_mv[off:off + step], send_ack=True)
+            return out_mv
         if nbytes == 0:
             self._channel.recv_tensor(0, timeout_s=self._timeout_s,
                                       send_ack=True, copy=False)
@@ -335,11 +359,21 @@ class TensorDistributedGroup:
     def _exchange_bytes(self, mv):
         n = len(mv)
         if not self._is_roce:
-            # One full-duplex exchange: per-chunk exchanges added a join
-            # barrier per max_bytes slice on top of the wire time.
+            if n == 0:
+                self._channel.exchange_tensor_into(b"", bytearray())
+                return memoryview(b"")
             buf = self._rx_buf(n)
-            self._channel.exchange_tensor_into(mv, buf)
-            return memoryview(buf)
+            out_mv = memoryview(buf)
+            if self._tcp_unchunked:
+                # One full-duplex exchange: per-chunk exchanges added a
+                # join barrier per max_bytes slice on top of the wire time.
+                self._channel.exchange_tensor_into(mv, out_mv)
+                return out_mv
+            step = self._max_bytes
+            for off in range(0, n, step):
+                self._channel.exchange_tensor_into(
+                    mv[off:off + step], out_mv[off:off + step])
+            return out_mv
         if n == 0:
             self._channel.exchange_tensor(b"", timeout_s=self._timeout_s,
                                           copy=False)
@@ -535,6 +569,14 @@ def _open_bootstrap_socket(rank, host, port, wait_s=60.0):
                     None):
                 raise
             time.sleep(0.25)
+
+
+def _mx_alloc(shape, dtype):
+    """Uninitialized storage for a recv_like template: recv_like overwrites
+    the values wholesale, so mx.empty is ideal - but stock mlx.core has no
+    mx.empty on some shipped versions, so fall back to mx.zeros."""
+    mx = _mx_module()
+    return getattr(mx, "empty", mx.zeros)(shape, dtype=dtype)
 
 
 def _check_parallel_match(local_parallel, peer):
@@ -839,7 +881,7 @@ def enable_pipeline_layers(model):
                              self.hc * self._pipeline_hidden_size)
                         )
                         h = mx.distributed.recv_like(
-                            mx.empty(h_shape, dtype=self._pipeline_act_dtype),
+                            _mx_alloc(h_shape, self._pipeline_act_dtype),
                             pipeline_rank + 1,
                         )
 
@@ -919,13 +961,14 @@ def enable_pipeline_layers(model):
                 pipeline_rank = self.pipeline_rank
                 pipeline_size = self.pipeline_size
                 if pipeline_rank < pipeline_size - 1:
-                    # recv_like discards its template's values - an empty
-                    # tensor carries the same shape/dtype without paying for
-                    # an embedding lookup the ring would throw away.
+                    # recv_like discards its template's values - an
+                    # uninitialized tensor carries the same shape/dtype
+                    # without paying for an embedding lookup the ring
+                    # would throw away.
                     t_shape = (input_embeddings.shape
                                if input_embeddings is not None else
                                (*inputs.shape, self._pipeline_hidden_size))
-                    h = mx.empty(t_shape, dtype=self._pipeline_act_dtype)
+                    h = _mx_alloc(t_shape, self._pipeline_act_dtype)
                 else:
                     h = (input_embeddings if input_embeddings is not None
                          else self.embed_tokens(inputs))
