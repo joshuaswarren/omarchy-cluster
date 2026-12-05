@@ -1546,7 +1546,11 @@ def _raise_nofile(target=8192):
     try:
         import resource
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        want = min(target, hard)
+        # RLIM_INFINITY is -1 on some platforms/stubs: it means uncapped,
+        # not "hard limit -1" (min(target, -1) would silently never raise).
+        want = target if hard < 0 else min(target, hard)
+        if soft < 0:
+            return want  # soft already unlimited
         if want > soft:
             resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
         return want

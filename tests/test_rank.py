@@ -1105,3 +1105,25 @@ def test_raise_nofile_survives_missing_or_failing_resource(monkeypatch):
     monkeypatch.setitem(sys.modules, "resource", SimpleNamespace(
         RLIMIT_NOFILE=7, getrlimit=_fail))
     assert rank._raise_nofile() is None
+
+
+def test_raise_nofile_handles_negative_rlim_infinity(monkeypatch):
+    """RLIM_INFINITY is -1 on some platforms/stubs: a -1 hard limit means
+    uncapped, not 'cap at -1', and an infinite soft limit is left alone."""
+    calls = []
+
+    def fake_resource(soft, hard):
+        return SimpleNamespace(
+            RLIMIT_NOFILE=7, RLIM_INFINITY=-1,
+            getrlimit=lambda r: (soft, hard),
+            setrlimit=lambda r, lim: calls.append(lim))
+
+    # hard == RLIM_INFINITY (-1): raise to the target, hard untouched
+    monkeypatch.setitem(sys.modules, "resource", fake_resource(256, -1))
+    assert rank._raise_nofile() == 8192
+    assert calls == [(8192, -1)]
+    calls.clear()
+    # soft == RLIM_INFINITY (-1): already unlimited, never re-set
+    monkeypatch.setitem(sys.modules, "resource", fake_resource(-1, -1))
+    assert rank._raise_nofile() == 8192
+    assert calls == []
