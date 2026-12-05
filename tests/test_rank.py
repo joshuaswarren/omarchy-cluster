@@ -919,7 +919,9 @@ def test_stream_mtp_swaps_lazy_head_for_dummy_and_restores(monkeypatch):
         broadcast_to=lambda x, shape: _Arr(shape),
         float32="f32", int32="i32")
 
-    class _LM:
+    class _LM(dict):
+        # nn.Module inherits dict and is unhashable: the restoration record
+        # must not key on it.
         def __init__(self, inner):
             self.model = inner
             self.lm_head = SimpleNamespace(weight=_Arr((50, 8)))
