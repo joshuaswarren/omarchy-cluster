@@ -1379,10 +1379,12 @@ def test_wire_send_recv_convert_f32_to_bf16_on_the_wire():
         recv_like=lambda tpl, src: (
             calls.append(("recv_like", tpl.dtype, src)) or tpl))
     fake_mx = types.SimpleNamespace(
-        distributed=dist, float32="f32", bfloat16="bf16")
+        distributed=dist, float32="f32", bfloat16="bf16",
+        depends=lambda a, _b: a)
     h = _A("f32")
     out = roce_distributed._wire_send(h, 1, fake_mx)
     assert ("send", "bf16", 1) in calls
+    assert out.dtype == "f32"  # logical dtype, not the bf16 wire view
 
     calls.clear()
     tpl = _A("f32")
@@ -1394,3 +1396,32 @@ def test_wire_send_recv_convert_f32_to_bf16_on_the_wire():
     dist._omarchy_wire_bf16 = False
     roce_distributed._wire_send(_A("f32"), 1, fake_mx)
     assert calls == [("send", "f32", 1)]  # no conversion without the flag
+
+
+def test_wire_send_preserves_logical_dtype_for_gather_fallback():
+    """f32 + OMARCHY_WIRE_BF16=1 + OMARCHY_BCAST=0: _wire_send must return
+    the logical f32 tensor, not the bf16 wire view - the fallback
+    all_gather that follows the hop would otherwise gather mixed dtypes
+    across ranks."""
+    sent = []
+
+    class _A:
+        def __init__(self, dtype):
+            self.dtype = dtype
+
+        def astype(self, dt):
+            return _A(dt)
+
+    dist = types.SimpleNamespace(
+        _omarchy_wire_bf16=True,   # OMARCHY_WIRE_BF16=1 negotiated
+        _omarchy_bcast=False,      # OMARCHY_BCAST=0 -> gather fallback
+        send=lambda h, dst: (sent.append(h.dtype) or h),
+        recv_like=lambda tpl, src: tpl)
+    fake_mx = types.SimpleNamespace(
+        distributed=dist, float32="f32", bfloat16="bf16",
+        depends=lambda a, _b: a)
+
+    h = _A("f32")
+    h = roce_distributed._wire_send(h, 1, fake_mx)
+    assert h.dtype == "f32"     # the boundary gather sees uniform f32
+    assert sent == ["bf16"]     # while the wire carried half the bytes

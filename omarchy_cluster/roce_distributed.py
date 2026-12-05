@@ -599,9 +599,12 @@ def _wire16(mx, dtype):
 
 def _wire_send(h, dst, mx):
     """send() with the negotiated bf16 wire: downcast f32 payloads so the
-    peer's recv_like waits on the same byte count."""
+    peer's recv_like waits on the same byte count. Returns h itself
+    (depends-ordered after the send) - callers keep the logical f32
+    tensor; handing back the bf16 wire view would silently change the
+    tensor a fallback all_gather then gathers."""
     if _wire16(mx, h.dtype):
-        h = h.astype(mx.bfloat16)
+        return mx.depends(h, mx.distributed.send(h.astype(mx.bfloat16), dst))
     return mx.distributed.send(h, dst)
 
 
