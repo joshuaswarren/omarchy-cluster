@@ -1093,6 +1093,23 @@ def test_raise_nofile_lifts_soft_capped_by_hard(monkeypatch):
     assert calls == []
 
 
+def test_raise_nofile_lifts_recursion_limit(monkeypatch):
+    fake_resource = SimpleNamespace(
+        RLIMIT_NOFILE=7,
+        getrlimit=lambda r: (8192, 100000),
+        setrlimit=lambda r, lim: None)
+    monkeypatch.setitem(sys.modules, "resource", fake_resource)
+    monkeypatch.setattr(rank.sys, "getrecursionlimit", lambda: 1000)
+    raised = []
+    monkeypatch.setattr(rank.sys, "setrecursionlimit", lambda n: raised.append(n))
+    rank._raise_nofile()
+    assert raised == [8000]
+    raised.clear()
+    monkeypatch.setattr(rank.sys, "getrecursionlimit", lambda: 8000)
+    rank._raise_nofile()
+    assert raised == []
+
+
 def test_raise_nofile_survives_missing_or_failing_resource(monkeypatch):
     # resource is a Unix module - a platform without it must not kill startup
     monkeypatch.delitem(sys.modules, "resource", raising=False)
