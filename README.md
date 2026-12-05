@@ -229,6 +229,7 @@ RPC servers have no authentication. Keep raw RPC on loopback and use the
 - [Troubleshooting](docs/troubleshooting.md): logs, memory limits and prompts.
 - [Measured results](docs/benchmarks.md): benchmark tables and supporting records.
 - [Wire a Mac Studio to a DGX Spark](docs/mac-studio-spark-connectx.md): set up the link and test TCP speed.
+- [RDMA on M1 Macs](docs/m1-rdma.md): the DriverKit path to RoCEv2 and the tensor collectives omarchy-cluster runs on it.
 - [Authenticate a cross-host RPC link](docs/secure-rpc.md): mutual TLS around an unauthenticated `ggml-rpc-server` hop.
 - [C-a serve A/B spec](docs/serve-ab-ca.md): the four-device llama.cpp A/B method and its receipt shape.
 - [CL08 test inventory](docs/cl08-test-inventory.md): the loopback/mock test suite map and its gaps.
