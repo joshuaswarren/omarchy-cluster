@@ -739,3 +739,89 @@ def test_share_token_lazy_bcast_head_dispatches_through_attr(monkeypatch):
     model._omarchy_bcast_head = lambda h: calls.append("marked") or real(h)
     model.lm_head(_Arr((1, 3)))
     assert calls == ["marked"]  # wrap is live, not dead code
+
+
+def test_share_token_bcast_sends_int32_not_float32(monkeypatch):
+    """Token ids are int32 on the broadcast wire: under OMARCHY_WIRE_BF16
+    an f32 send gets downcast to bf16 and ids >256 corrupt (1001 -> 1000)."""
+    import sys
+    from omarchy_cluster import rank
+
+    sent = []
+
+    class _Arr:
+        def __init__(self, dtype="i64"):
+            self.dtype = dtype
+
+        def reshape(self, shape):
+            return self
+
+        def astype(self, dt):
+            a = _Arr(); a.dtype = dt
+            return a
+
+        def __getitem__(self, sl):
+            return self
+
+        __hash__ = None
+
+    dist = SimpleNamespace(
+        send=lambda x, dst: sent.append(x.dtype) or x,
+        recv_like=lambda x, src: x,
+        all_gather=lambda x: x)
+    mx = SimpleNamespace(
+        distributed=dist,
+        depends=lambda a, _b: a,
+        zeros=lambda shape, dtype=None: _Arr(dtype),
+        float32="f32", int32="i32")
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+
+    class _LM:
+        def __init__(self, inner):
+            self.model = inner
+            self.lm_head = SimpleNamespace(weight=_Arr((50, 8)))
+
+        def __contains__(self, k):
+            return hasattr(self, k)
+
+    model = _LM(SimpleNamespace(pipeline_rank=0, pipeline_size=4))
+    rank._share_token(model, eager=True, rank=0, size=4, bcast=True)
+    model.omarchy_share(_Arr())
+    assert sent == ["i32"]
+
+
+def test_capability_fraction_never_moves_the_streamed_count():
+    """The flag lives below round(): an old peer decoding
+    int(round(total)) sees exactly the streamed-layer sum for every
+    negotiated size <= 31."""
+    from omarchy_cluster import rank
+
+    for size in (2, 4, 8, 15, 31):
+        for streamed in (0, 7, 128):
+            total = streamed + size * rank._BCAST_FLAG
+            assert int(round(total)) == streamed
+            assert rank._capable_bcast_count(total) == size
+    # mixed version: n_capable < size reads through identically
+    assert rank._capable_bcast_count(4 + 2 * rank._BCAST_FLAG) == 2
+
+
+def _forward_bcast(t0, wait_ms, own_ms):
+    """rank 0 marks under negotiated broadcast: boundary h is send, not
+    all_gather."""
+    t1 = t0 + wait_ms / 1000
+    t2 = t1 + own_ms / 1000
+    return [("token", t0), ("recv_like<", t0), ("recv_like>", t1),
+            ("send<", t2), ("send>", t2 + 0.0002)]
+
+
+def test_sample_accepts_the_broadcast_send_boundary(monkeypatch):
+    """Broadcast replaces the forward-ending all_gather with send; the
+    contention watchdog must still read the step."""
+    monkeypatch.setattr(rank.Engine, "_boot", lambda self: None)
+    engine = rank.Engine("model", 2)
+    engine._start_watch([26, 1], [0.5, 8.0])
+    engine._sample(_forward_bcast(0.0, 4.0, 17.0))
+    parts = engine.status()["parts"]
+    assert parts["rank0"]["last_ms"] == 17.0
+    assert parts["rank1+"]["last_ms"] == 4.0

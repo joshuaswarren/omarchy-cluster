@@ -244,11 +244,11 @@ def _sharded_load(model_ref, group, counts=None):
     # simply don't lift the flag - no unmatched collective, graceful
     # fallback on a mixed-version ring.
     streamed_sum = float(mx.distributed.all_sum(mx.array(
-        float(local_streamed) + _bcast_flag_lift(mx, group),
+        float(local_streamed) + _capability_lift(mx, group),
         mx.float32), stream=mx.cpu).item())
-    n_cap = int(streamed_sum // _BCAST_FLAG)
-    total_streamed = int(round(streamed_sum - n_cap * _BCAST_FLAG))
-    mx.distributed._omarchy_bcast = n_cap == group.size()
+    total_streamed = int(round(streamed_sum))  # same value older peers decode
+    mx.distributed._omarchy_bcast = (
+        _capable_bcast_count(streamed_sum) == group.size())
     model.omarchy_streamed_layers = total_streamed
     if total_streamed > 0 and group.rank() == 0:
         print("rank 0: disk expert-streaming active (%d layers across cluster); "
@@ -660,15 +660,28 @@ def _sampler(sampling, share=None, follow=False, follow_sampler=None):
     return pick
 
 
-_BCAST_FLAG = float(1 << 20)
+# Capability negotiation rides BELOW the integer payload of the
+# load-time all_sum both load paths already run: a capable, opted-in rank
+# lifts its payload by _BCAST_FLAG so the capable count sits in bits
+# 6..11 of (total - round(total)) * _CAP_SCALE. The total fraction stays
+# < 0.5 for size <= 31, so an older peer still decodes the same
+# int(round(total)) streamed-layer count it always did (its barrier value
+# is unused anyway) - a mixed-version ring reads a low count and every
+# new rank falls back, never a desync. Bits 0..5 are reserved for a
+# second flag; f32 keeps the field exact while streamed < ~4000.
+_CAP_SCALE = 4096.0
+_BCAST_FLAG = 64.0 / _CAP_SCALE
 
 
-def _bcast_flag_lift(mx, group):
-    """Payload lift this rank adds to the load-time capability all_sum:
-    the flag iff this rank runs broadcast-capable code and opted in. On
-    eager transports peer_bcast is already the hello-negotiated flag; on
-    the ring backend there is no handshake, so the local preference is
-    advertised and the sum counts capable peers."""
+def _capability_lift(mx, group):
+    """This rank's fractional payload lift for the load-time capability
+    all_sum (see the flag comment above). On eager transports peer_bcast
+    is already hello-negotiated; on the ring backend there is no
+    handshake, so the local preference is advertised and the sum counts
+    peers. Past size 31 the lift is skipped: it would push the fraction
+    to 0.5 and corrupt an old peer's streamed-layer count."""
+    if group.size() > 31:
+        return 0.0
     pref = getattr(group, "peer_bcast", None)
     if pref is None:
         from .roce_distributed import _tcp_bcast_default
@@ -676,18 +689,22 @@ def _bcast_flag_lift(mx, group):
     return _BCAST_FLAG if pref else 0.0
 
 
+def _capable_bcast_count(total):
+    """Broadcast-capable rank count from a capability all_sum's total
+    (see the flag comment)."""
+    frac = float(total) - round(float(total))
+    return int(round(frac * _CAP_SCALE)) >> 6
+
+
 def _bcast_capability_barrier(mx, group):
     """Load-time all-rank barrier (the pre-existing all_sum(1.0)) whose
-    payload doubles as broadcast negotiation: the sum decodes to the
-    number of broadcast-capable ranks. Older peers run the identical
-    collective with payload 1.0 - the count just stays low and every new
-    rank falls back to all_gather instead of desyncing."""
+    payload doubles as broadcast negotiation (see the flag comment)."""
     size = group.size()
     total = mx.distributed.all_sum(mx.array(
-        1.0 + _bcast_flag_lift(mx, group), mx.float32), stream=mx.cpu)
+        1.0 + _capability_lift(mx, group), mx.float32), stream=mx.cpu)
     mx.eval(total)
-    n_cap = int((float(total.item()) - size) / _BCAST_FLAG + 0.5)
-    mx.distributed._omarchy_bcast = n_cap == size
+    mx.distributed._omarchy_bcast = (
+        _capable_bcast_count(float(total.item())) == size)
 
 
 def _share_token(model, eager=False, rank=None, size=None, bcast=False):
@@ -734,7 +751,7 @@ def _share_token(model, eager=False, rank=None, size=None, bcast=False):
     if rank == 0:
         if bcast:
             model.omarchy_share = lambda y: mx.depends(
-                y, tok_send(y.reshape((1,)).astype(mx.float32), 1))
+                y, tok_send(y.reshape((1,)).astype(mx.int32), 1))
         elif eager or sharded_head:
             model.omarchy_share = lambda y: mx.depends(
                 y, gather(y.reshape((1,)).astype(mx.float32)))
@@ -749,7 +766,7 @@ def _share_token(model, eager=False, rank=None, size=None, bcast=False):
             return mx.depends(mx.zeros(h.shape[:-1] + (1,), mx.float32), h)
 
         if bcast:
-            tok_tpl = mx.zeros((1,), mx.float32)  # hoisted: one alloc, not per token
+            tok_tpl = mx.zeros((1,), mx.int32)  # hoisted: one alloc, not per token
             nxt = rank + 1
 
             def follow_sampler(logprobs):
@@ -775,7 +792,7 @@ def _share_token(model, eager=False, rank=None, size=None, bcast=False):
     vocab = inner.embed_tokens.weight.shape[0] if tied else lm.lm_head.weight.shape[0]
 
     if bcast:
-        tok_tpl = mx.zeros((1,), mx.float32)
+        tok_tpl = mx.zeros((1,), mx.int32)
         nxt = rank + 1
 
         def bcast_head(h):
@@ -1304,10 +1321,13 @@ class Engine:
         """One sampled forward on rank 0: recv wait = ranks 1.. computing,
         recv exit -> all_gather entry = rank 0's own layers."""
         t = dict(forward_marks)
-        if not {"recv_like<", "recv_like>", "all_gather<"} <= t.keys():
+        # Step boundary = the forward's last ring op: all_gather normally,
+        # send once broadcast is negotiated (token + boundary h go one-way).
+        bound = t.get("all_gather<", t.get("send<"))
+        if not {"recv_like<", "recv_like>"} <= t.keys() or bound is None:
             return
         parts = {"rank1+": 1000 * (t["recv_like>"] - t["recv_like<"]),
-                 "rank0": 1000 * (t["all_gather<"] - t["recv_like>"])}
+                 "rank0": 1000 * (bound - t["recv_like>"])}
         for name, ms in parts.items():
             w = self._watch[name]
             tripped = w.add(ms)
