@@ -1,0 +1,201 @@
+# RDMA on M1 Macs: RoCEv2 over a Thunderbolt-tunneled ConnectX
+
+This guide is the one-stop description of how we run RoCEv2 RDMA on an M1
+Ultra Mac today, what the kernel does and does not provide, and what omarchy-cluster
+builds on top. Every number here is measured, not estimated.
+
+The short version: Apple's native RDMA family is missing from M1 Ultra kernel
+caches, so a kext built on it cannot load there. We use a DriverKit driver with
+its own verbs library instead. It owns a ConnectX-5 Ex in a Thunderbolt 4 dock
+and speaks RoCEv2 to a ConnectX-7 peer over a direct cable. On that link we run
+verified RDMA WRITE at about 9.4 Gbit/s, and omarchy-cluster runs tensor
+collectives over it with a transparent TCP fallback.
+
+## Why Apple's native path is absent on M1
+
+[Apple's RDMA over Thunderbolt tech note](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt)
+covers Thunderbolt 5 Macs and does not provide RoCE for this card. The deeper
+block is the kernel: `IORDMAFamily` is not present in the M1 Ultra images.
+
+- The running arm64e boot image on the M1 Ultra (macOS 26.6.2, build 25G83) and
+  `kernelcache.release.mac13j` from that same restore contain no `IORDMAFamily`.
+- The M3 Ultra image from the same restore (`kernelcache.release.mac15j`) does
+  contain it.
+- Apple's 26A428 restore still omits the family on the M1 Ultra.
+
+Community kexts such as
+[MCDMA](https://github.com/ashhart/MCDMA/blob/c07ca4e28ed129f56c26ae25233b5063495b59f3/docs/install.md)
+need that kernel family; an allowlist change will not make them load on these
+builds. A DriverKit driver with its own verbs library does not need it. That is
+the route described below.
+
+## Hardware
+
+| Part | Setup used |
+| --- | --- |
+| Mac | M1 Ultra Mac Studio, macOS 26.6.2 (25G83) |
+| Dock | Powered Thunderbolt dock (`TB4 eGFX` class), PCIe tunneled through the T6000 controller; receptacle link 40 Gb/s |
+| Mac NIC | Mellanox ConnectX-5 Ex, `15b3:1019`, PCIe Gen3 x4, QSFP28 |
+| Linux peer | any host with a ConnectX-7 (`15b3:1021`); ours linked at 32 GT/s x4, port rate 100 Gb/s (4X EDR) |
+| Cable | QSFP28 direct-attach copper, 100GBASE-CR4 |
+
+The Mac-side card is PCI-tunneled (`IOPCITunnelled = Yes`), so the 40 Gb/s
+Thunderbolt hop sits above the wire; both ends still advertise 100 Gb/s
+Ethernet. The stock `AppleEthernetMLX5` driver binds the card for plain TCP
+(see [the direct-link guide](mac-studio-spark-connectx.md)); RDMA needs the
+DriverKit driver to take the card over instead, which intentionally removes the
+BSD network interface.
+
+## The DriverKit driver (MelonDMA dext)
+
+The RDMA stack is a DriverKit dext (`com.melondma.rdma.dext`) with a userspace
+verbs-compat library. The attach chain is:
+
+```text
+client -> libibverbs.dylib + librdma_shim.dylib -> MlxUserClient -> dext -> ConnectX
+```
+
+Three setup details matter and are easy to miss.
+
+### 1. PCI-ID entitlement fix
+
+`ioreg` reports the card as little-endian `vendor-id <b3150000>`,
+`device-id <19100000>`, i.e. `0x15b3:0x1019`. The signed
+`com.apple.developer.driverkit.transport.pci` entitlement may list only
+`0x101515b3`, so the persona never matches `0x101915b3` hardware even when the
+`IOPCIMatch` personality lists all three IDs. Both the `Info.plist` personality
+and the entitlements file must carry the same set
+(`0x101515b3 0x101715b3 0x101915b3`). After a reboot with the corrected,
+re-signed build, `IODEXTMatchCount` shows 2 and the dext can take the provider.
+`codesign --verify --strict` must pass on the inner dext and the outer app.
+
+The client binary needs entitlement
+`com.apple.developer.driverkit.userclient-access` = `com.melondma.rdma.dext`;
+an ad-hoc unsigned tool is not the production open path (dev builds ran under
+`sudo`).
+
+### 2. The dext does not ARP
+
+The Mac-side RoCE endpoint exists as a GID only — there is no BSD interface.
+Linux will not resolve a GID-only peer without ARP, and the dext does not
+answer ARP, so pin the neighbor on the Linux side:
+
+```sh
+sudo ip neigh replace <MAC_ROCE_IP> lladdr <MAC_ROCE_MAC> dev <PEER_IF> nud permanent
+```
+
+Use a link-local `169.254.x.x` pair on the RDMA cable (for example
+`169.254.0.1` on the Mac side, `169.254.0.2/16` on the Linux peer), keep your
+management network separate, and exchange QP number, PSN, the 16-byte GID and
+the rkey/address range over ordinary LAN TCP. Do not reuse a numeric GID index
+across opens; on the Linux peer the RoCEv2 GID index for the link-local address
+was 3. Set `MELONDMA_LOCAL_IP`, `MELONDMA_LOCAL_MAC` and `MELONDMA_REMOTE_MAC`,
+or call `ibv_mlx5_configure_roce()` after `ibv_open_device()`.
+
+### 3. Path MTU is stuck at 1024
+
+Raising the path MTU above 1024 fails with completion error 12
+(`IBV_WC_RETRY_EXC_ERR`): the QP reaches RTS, the WRITE is posted, retries run
+out. The userspace path passes 2048 and 4096 through to the QP correctly. What
+is missing is the port operational MTU: the dext programs
+`nic_vport_context.roce_en` but issues no PAOS/PMTU write, and its port query
+hardcodes the maximum MTU instead of reading the operational frame size, so
+`ibv_query_port` publishes `active_mtu 4096` while the port still forwards at
+the firmware default matching 1024. A QP configured for 2048 or 4096 therefore
+emits frames the port does not carry. The fix is a small port-init change in
+the dext (program the port MTU and report it), not a constant.
+
+## Measured results
+
+All transfers below were payload-verified on both ends.
+
+### Live RDMA WRITE, Mac to Linux peer, path MTU 1024
+
+| Test | Result |
+| --- | --- |
+| Latency, 64 B, n=500 | min 6.62, typical 6.96, avg 6.97, p99 7.33, max 7.38 µs |
+| Goodput, 1 MiB, queue depth 32, 3 s | 9.41 Gbit/s, 1122 ops/s (peer MTU 1500) |
+| Same, peer MTU 9000 (`active_mtu` 4096) | 9.08 Gbit/s, 1082 ops/s |
+| Path MTU sweep | 1024 works; 2048 and 4096 fail (retry exceeded) |
+
+### Driver loopback (no wire), 64 iterations
+
+| Size | µs/msg | Aggregate |
+| --- | ---: | ---: |
+| 64 KiB | 55.97 | 8.39 Gbit/s |
+| 1 MiB | 866.73 | 9.76 Gbit/s |
+| 4 MiB | 3460.89 | 9.72 Gbit/s |
+
+The loopback ceiling matters: the wire result matches it, so the current
+9.4 Gbit/s is a post/completion limit in the driver, not the 40 Gb/s
+Thunderbolt tunnel. A larger MTU removes per-packet overhead only after that
+limit moves.
+
+### Contrast: plain TCP over the same cable
+
+iperf3 through the Thunderbolt tunnel reached 12.30 Gbit/s toward the peer and
+15.27 Gbit/s toward the Mac with the stock Ethernet driver
+([method and tables](mac-studio-spark-connectx.md)).
+
+### Persistent transport, omarchy-cluster (#201)
+
+Keeping the QP/MR registered and the link armed instead of re-opening per
+transfer (100 iterations per size, sha256-verified per size):
+
+| Payload | Fresh open per hop | Persistent QP/MR |
+| --- | ---: | ---: |
+| 4 KiB | 35.5 ms | 2.44 ms |
+| 8 KiB | 39.4 ms | 3.12 ms |
+| 16 KiB | 35.0 ms | 3.47 ms |
+| 32 KiB | 31.4 ms | 3.58 ms |
+| 64 KiB | 32.4 ms | 3.60 ms |
+
+That is 9–14.6x per hop on the live link, and it is why the tensor channel
+below keeps a persistent hop.
+
+## What omarchy-cluster builds on top
+
+The cluster needs two things from the link: one-shot tensor handoffs for
+pipeline parallelism, and allreduce-style collectives for tensor parallelism.
+
+- `RoceTensorChannel` (#203) provides double-buffered tx/rx MR slots for
+  zero-overwrite back-to-back exchanges, `send_tensor` / `recv_tensor` /
+  `exchange_tensor` and a 2-node `ring_allreduce_f32`, with pipelined
+  chunk copy + RDMA_WRITE overlap above 512 KiB and a fused scatter-reduce
+  kernel in the C shim. A matched RoCEv2-vs-TCP A/B bench ships alongside it;
+  the live CX7-vs-CX5 matrix passed 16/16 with zero drops.
+- MR lifetime is safe by construction (#204): buffers are not freed until all
+  derived memoryviews are released.
+- `roce_distributed.py` (#205) exposes the channel as an `mx.distributed`
+  group — `send` / `recv_like` / `all_gather` / `all_sum` — with automatic
+  chunking, bit-for-bit dtype preservation, and clean fallback to persistent
+  `TCP_NODELAY` on a missing shim or QP error. `rank.py --transport auto`
+  negotiates this per run.
+- The C shim gained a fused bf16/f16 allreduce and tensor-parallel GPU
+  inference (#206).
+- The Python `mx.eval()` collective floor (72 syncs per token) is replaced by a
+  native C++ GPU-stream `all_sum` (#207): on CUDA it launches a single-block
+  system-coherent PTX barrier kernel directly into MLX's CUDA graph; on macOS
+  it encodes `MTLSharedEvent` signal/wait inline on the active Metal command
+  stream. Both add under 10 µs per layer over a zero-communication identity,
+  against roughly 1.5 ms per layer of host dispatch they remove.
+- The CUDA barrier reads/writes the device-mapped staging memory coherently
+  (`st.global.wt` / `ld.global.cv`) so large prefill reductions never read
+  stale L1 lines (#208).
+- The TCP fallback itself is negotiated and ack-free: when both ranks
+  advertise "pipelined", the per-hop 8-byte app-ACK handshake disappears
+  (16 KiB loopback medians of 300: send 204→24 µs, hop 206→36 µs; on a real
+  LAN at least one RTT per hop) and receive staging buffers are pooled (#212).
+
+Environment switches: `--transport mlx-ring|auto|roce|tcp`,
+`OMARCHY_ROCE_NATIVE=0` to opt out of the native primitive,
+`OMARCHY_TCP_PIPELINED=0` for rollback or matched A/B runs.
+
+Two limits worth knowing before you build on this:
+
+- Large weights and KV move with RDMA WRITE. A shared-storage Metal buffer can
+  be registered (`melon_reg_metal_mr()`); a private `MTLBuffer` cannot, and the
+  GPU does not ring the NIC doorbell — copies go through pinned staging memory.
+- The MTU fix in the dext is pending; until the port operational MTU is
+  programmed and reported, keep the path MTU at 1024 and expect about
+  9.4 Gbit/s of verified RDMA WRITE on this hardware.
