@@ -1543,10 +1543,12 @@ def _raise_nofile(target=8192):
     limit and never below the current soft one. macOS's default ulimit -n is
     256, which EMFILEs once shard files, expert-stream handles and ring
     sockets are open together ('[read] Unable to read from file.'). Also lift
-    the recursion limit: mlx tree_reduce walks the whole weight tree, and a
-    rank holding 40+ resident experts blows python's default 1000
-    (RecursionError in tree_reduce during _pipeline_load)."""
-    import sys
+    the recursion limit: mlx tree_reduce walks the whole weight tree, and
+    tonight's Studio rank2 crash logged ~660 nested tree_reduce frames per
+    nesting cycle with the RecursionError raised inside isinstance's
+    __instancecheck__ - pure-python frames the default 1000 limit cannot
+    hold. (The observed depth, not a per-expert count: a representative
+    small tree takes 61.)"""
     if sys.getrecursionlimit() < 8000:
         sys.setrecursionlimit(8000)
     try:
