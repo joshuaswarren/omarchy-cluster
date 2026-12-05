@@ -97,6 +97,7 @@ ExecStart={python} -m omarchy_cluster.agent --port {port}
 Environment=PYTHONPATH={src}
 Restart=always
 RestartSec=2
+LimitNOFILE=8192
 
 [Install]
 WantedBy=default.target
@@ -120,6 +121,8 @@ _PLIST = """\
   <dict><key>PYTHONPATH</key><string>{src}</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>SoftResourceLimits</key>
+  <dict><key>NumberOfFiles</key><integer>8192</integer></dict>
   <key>StandardOutPath</key><string>{log}</string>
   <key>StandardErrorPath</key><string>{log}</string>
 </dict>
