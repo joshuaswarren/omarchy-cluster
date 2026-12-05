@@ -400,6 +400,10 @@ def _pipeline_load(model_ref, group):
     enable_pipeline_layers(model)
     model.model.pipeline(group)
     _check_rank_files(path, len(model.model.layers), model.model.start_idx, model.model.end_idx)
+    if _mtp_draft_tokens() > 0 and hasattr(model, "load_mtp"):
+        # Every rank arms its hidden-state taps (the packed all_sum is lockstep);
+        # the draft head + mtp_draft attach on rank 0 only.
+        model.load_mtp(path)
     if os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") == "1":
         prank = getattr(model.model, "pipeline_rank", 0)
         psize = getattr(model.model, "pipeline_size", 1)
