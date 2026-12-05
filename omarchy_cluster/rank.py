@@ -1546,11 +1546,11 @@ def _raise_nofile(target=8192):
     the recursion limit: mlx tree_reduce walks the whole weight tree, and a
     rank holding 40+ resident experts blows python's default 1000
     (RecursionError in tree_reduce during _pipeline_load)."""
+    import sys
+    if sys.getrecursionlimit() < 8000:
+        sys.setrecursionlimit(8000)
     try:
         import resource
-        import sys
-        if sys.getrecursionlimit() < 8000:
-            sys.setrecursionlimit(8000)
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         # RLIM_INFINITY is -1 on some platforms/stubs: it means uncapped,
         # not "hard limit -1" (min(target, -1) would silently never raise).
