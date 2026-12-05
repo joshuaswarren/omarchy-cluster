@@ -920,7 +920,17 @@ def rank1_worker(model_ref, engine, counts=None, dist_cfg=None, world=2):
     import mlx.core as mx
 
     parallel = _parallel_mode(dist_cfg)
-    group, cleanup = _init_group(mx, dist_cfg, world=world)
+    end = time.monotonic() + 1800
+    while True:
+        group, cleanup = _init_group(mx, dist_cfg, world=world)
+        if group.size() == world:
+            break
+        # short rendezvous: retry within the window instead of polling with a
+        # group that can never carry the pipeline (w71/w9C 0612)
+        if time.monotonic() >= end:
+            break
+        cleanup()
+        time.sleep(2.0)
     try:
         print("rank 1 ring: rank=%d size=%d device=%s transport=%s parallel=%s native=%s"
               % (group.rank(), group.size(), mx.default_device(),
@@ -1212,11 +1222,19 @@ class Engine:
                 print("rank 0 replica load done: %s" % self.model_ref, flush=True)
             else:
                 parallel = _parallel_mode(self.dist_cfg)
-                group, cleanup = _init_group(mx, self.dist_cfg, world=self.world)
-                self._group = group
-                self._dist_cleanup = cleanup
-                if group.size() != self.world:
-                    raise RuntimeError("ring size %d != %d" % (group.size(), self.world))
+                end = time.monotonic() + 1800
+                while True:
+                    group, cleanup = _init_group(mx, self.dist_cfg, world=self.world)
+                    self._group = group
+                    self._dist_cleanup = cleanup
+                    if group.size() == self.world:
+                        break
+                    # short rendezvous: simultaneous dialers form short groups;
+                    # retry within the window instead of dying (w71/w9C 0612)
+                    if time.monotonic() >= end:
+                        raise RuntimeError("ring size %d != %d" % (group.size(), self.world))
+                    cleanup()
+                    time.sleep(2.0)
                 tr_name = getattr(group, "transport_name", "mlx-ring")
                 nb_name = getattr(group, "native_backend", None)
                 with self._status_lock:
