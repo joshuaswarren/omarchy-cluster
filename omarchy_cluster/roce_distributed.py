@@ -177,7 +177,8 @@ class TensorDistributedGroup:
     """
 
     def __init__(self, channel, rank, transport_name="rocev2",
-                 max_bytes=None, timeout_s=30.0, native=True, wire_bf16=False):
+                 max_bytes=None, timeout_s=30.0, native=True, wire_bf16=False,
+                 peer_bcast=False):
         if rank not in (0, 1):
             raise ValueError("2-node TensorDistributedGroup expects rank 0 or 1")
         self._channel = channel
@@ -189,6 +190,14 @@ class TensorDistributedGroup:
         # all_gather / all_sum / raw bytes are untouched so token ids and
         # reductions stay exact.
         self.wire_bf16 = bool(wire_bf16)
+        # peer_bcast (negotiated): both peers run broadcast-capable rank
+        # code, so one-way all_gather uses (the decode token and the
+        # pipeline-boundary hidden state, whose all_gather results are
+        # consumed only via [:1]/[:h.shape[0]] = rank 0's own element)
+        # may run as plain send/recv_like - dropping the peer's discarded
+        # payload and, under pipelined mode, the sender's whole exchange
+        # wait. Off (older peer) keeps every collective an exchange.
+        self.peer_bcast = bool(peer_bcast)
         self._is_roce = isinstance(channel, roce_transport.RoceTensorChannel)
         self._max_bytes = int(
             max_bytes or getattr(channel, "max_bytes", 16 << 20))
@@ -595,6 +604,16 @@ def _tcp_pipelined_default():
         "0", "false", "no", "off")
 
 
+def _tcp_bcast_default():
+    """Local preference for the negotiated rank-code broadcast mode: the
+    decode token and the pipeline-boundary hidden state are all_gather
+    results consumed only through rank 0's element, so BOTH new peers may
+    run them as one-way send/recv_like (no dead payload, no sender-side
+    exchange wait). Default on; ``OMARCHY_TCP_BCAST=0`` opts out."""
+    return os.environ.get("OMARCHY_TCP_BCAST", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
 def _wire_bf16_default():
     """Local preference for the negotiated bf16 activation wire format.
     Default OFF: it trades hidden-state mantissa bits for halved per-hop
@@ -620,6 +639,7 @@ def connect_distributed_group(
     shim_loader=None,
     pipelined=None,
     wire_bf16=None,
+    bcast=None,
 ):
     """Bootstrap a 2-rank distributed collective group over RoCEv2 with
     automatic zero-crash fallback to persistent TCP_NODELAY.
@@ -641,6 +661,11 @@ def connect_distributed_group(
     on float32 MLX tensors (halves per-hop bytes). Enabled only when BOTH
     ranks advertise it; ``None`` reads ``OMARCHY_WIRE_BF16`` (default off -
     it changes boundary numerics by design, so it is strictly opt-in).
+
+    ``bcast``: advertise broadcast-capable rank code so the one-way
+    all_gathers of decode (token, pipeline-boundary hidden state) may run
+    as send/recv_like. Enabled only when BOTH ranks advertise it;
+    ``None`` reads ``OMARCHY_TCP_BCAST`` (default on).
     """
     if rank not in (0, 1):
         raise ValueError("2-node connect_distributed_group expects rank 0 or 1")
@@ -655,6 +680,9 @@ def connect_distributed_group(
     if wire_bf16 is None:
         wire_bf16 = _wire_bf16_default()
     wire_bf16 = bool(wire_bf16)
+    if bcast is None:
+        bcast = _tcp_bcast_default()
+    bcast = bool(bcast)
 
     sock = _open_bootstrap_socket(rank, host, port, wait_s=connect_wait_s)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -667,6 +695,7 @@ def connect_distributed_group(
                                    "parallel": parallel,
                                    "pipelined": pipelined,
                                    "wire_bf16": wire_bf16,
+                                   "bcast": bcast,
                                    "reason": "tcp requested"})
             peer = _recv_json_line(sock)
             _check_parallel_match(parallel, peer)
@@ -687,7 +716,8 @@ def connect_distributed_group(
         return TensorDistributedGroup(
             tcp_ch, rank=rank, transport_name="tcp",
             max_bytes=shared_max, timeout_s=timeout_s,
-            wire_bf16=wire_bf16 and bool(peer.get("wire_bf16")))
+            wire_bf16=wire_bf16 and bool(peer.get("wire_bf16")),
+            peer_bcast=bcast and bool(peer.get("bcast")))
 
     # Attempt RoCEv2 channel setup on this rank
     roce_ch = None
@@ -718,6 +748,7 @@ def connect_distributed_group(
             "parallel": parallel,
             "pipelined": pipelined,
             "wire_bf16": wire_bf16,
+            "bcast": bcast,
             "reason": reason,
         })
         peer = _recv_json_line(sock)
@@ -741,7 +772,8 @@ def connect_distributed_group(
                 return TensorDistributedGroup(
                     roce_ch, rank=rank, transport_name="rocev2",
                     max_bytes=shared_max, timeout_s=timeout_s,
-                    wire_bf16=wire_bf16 and bool(peer.get("wire_bf16")))
+                    wire_bf16=wire_bf16 and bool(peer.get("wire_bf16")),
+                    peer_bcast=bcast and bool(peer.get("bcast")))
             reason = conn_err or peer_conn.get("reason") or "peer connect failed"
 
         # RoCE could not come up on both ranks
@@ -759,7 +791,8 @@ def connect_distributed_group(
         return TensorDistributedGroup(
             tcp_ch, rank=rank, transport_name="tcp",
             max_bytes=shared_max, timeout_s=timeout_s,
-            wire_bf16=wire_bf16 and bool(peer.get("wire_bf16")))
+            wire_bf16=wire_bf16 and bool(peer.get("wire_bf16")),
+            peer_bcast=bcast and bool(peer.get("bcast")))
     except BaseException:
         if roce_ch is not None:
             roce_ch.close()
@@ -794,6 +827,11 @@ class _DistributedPatch:
         dist.recv_like = self.group.recv_like
         dist.all_gather = self.group.all_gather
         dist.all_sum = self.group.all_sum
+        # Capability marker read by pipeline model code (and _stream): when
+        # the negotiated broadcast flag is on, the one-way all_gathers of
+        # decode can be send/recv_like instead of exchanges.
+        dist._omarchy_bcast = bool(getattr(self.group, "peer_bcast", False))
+        self._added.append("_omarchy_bcast")
         return self
 
     def restore(self):
@@ -937,7 +975,16 @@ def enable_pipeline_layers(model):
                                         c0.keys = mx.depends(c0.keys, h)
                                     else:
                                         last[0] = mx.depends(c0, h)
-                    if pipeline_size > 1:
+                    if (pipeline_size == 2 and getattr(
+                            mx.distributed, "_omarchy_bcast", False)):
+                        # all_gather(h)[:h.shape[0]] keeps only rank 0's
+                        # element: the boundary hidden state is a one-way
+                        # broadcast, so send/recv_like drops the peers'
+                        # discarded payload and the sender's exchange wait.
+                        h = (mx.distributed.send(h, 1)
+                             if pipeline_rank == 0
+                             else mx.distributed.recv_like(h, 0))
+                    elif pipeline_size > 1:
                         h = mx.distributed.all_gather(h)[: h.shape[0]]
                     return self.hyper_connection_mixer(h)
 
@@ -985,7 +1032,16 @@ def enable_pipeline_layers(model):
                     if (cache and cache[-1] is not None and
                             getattr(cache[-1], "keys", None) is not None):
                         cache[-1].keys = mx.depends(cache[-1].keys, h)
-                if pipeline_size > 1:
+                if (pipeline_size == 2 and getattr(
+                        mx.distributed, "_omarchy_bcast", False)):
+                    # all_gather(h)[:h.shape[0]] keeps only rank 0's
+                    # element: the boundary hidden state is a one-way
+                    # broadcast, so send/recv_like drops the peers'
+                    # discarded payload and the sender's exchange wait.
+                    h = (mx.distributed.send(h, 1)
+                         if pipeline_rank == 0
+                         else mx.distributed.recv_like(h, 0))
+                elif pipeline_size > 1:
                     h = mx.distributed.all_gather(h)[: h.shape[0]]
                 return self.norm(h)
 

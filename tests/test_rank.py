@@ -466,3 +466,111 @@ def test_an_explicit_split_watchdog_reads_the_same_key_the_calibration_wrote(tmp
     eng._status_lock = threading.Lock()
     eng._start_watch([24, 24], None)
     assert eng._watch["rank0"].ref == 24 * 1.5
+
+
+def test_share_token_broadcast_path_sends_instead_of_gathering(monkeypatch):
+    """Negotiated broadcast (eager 2-rank): rank 0 sends its token and the
+    follower recv_likes it - no all_gather exchange, so the sender's
+    next-step compute overlaps the wire flight."""
+    import sys
+    from omarchy_cluster import rank
+
+    calls = []
+
+    class _Arr:
+        def reshape(self, s):
+            return self
+
+        def astype(self, dt):
+            calls.append(("astype", dt))
+            return self
+
+        def __getitem__(self, sl):
+            return self
+
+    dist = SimpleNamespace(
+        send=lambda x, dst: calls.append(("send", dst)) or x,
+        recv_like=lambda x, src: calls.append(("recv_like", src)) or x,
+        all_gather=lambda x: calls.append("all_gather") or x)
+    mx = SimpleNamespace(
+        distributed=dist,
+        depends=lambda a, _b: a,
+        eval=lambda *a: None,
+        zeros=lambda shape, dtype=None: _Arr(),
+        float32="f32", int32="i32")
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+
+    class _LM:
+        def __init__(self, inner):
+            self.model = inner
+            self.lm_head = object()
+
+        def __contains__(self, k):
+            return hasattr(self, k)
+
+    inner = SimpleNamespace(pipeline_rank=0, pipeline_size=2)
+    model = _LM(inner)
+
+    rank._share_token(model, eager=True, bcast=True)
+    assert hasattr(model, "omarchy_share")
+    model.omarchy_share(_Arr())
+    assert ("send", 1) in calls and "all_gather" not in calls
+
+    calls.clear()
+    inner.pipeline_rank = 1
+    rank._share_token(model, eager=True, bcast=True, rank=1)
+    assert model.omarchy_follow is True
+    model.omarchy_follow_sampler(None)
+    assert ("recv_like", 0) in calls and "all_gather" not in calls
+
+    calls.clear()
+    rank._share_token(model, eager=True, bcast=False, rank=1)
+    model.omarchy_follow_sampler(None)
+    assert "all_gather" in calls  # unnegotiated peer keeps the exchange
+
+
+def test_share_token_broadcast_needs_size_two(monkeypatch):
+    """A >2-rank ring can't broadcast by plain send to a single peer: the
+    follower keeps the all_gather path."""
+    import sys
+    from omarchy_cluster import rank
+
+    calls = []
+
+    class _Arr:
+        def reshape(self, s):
+            return self
+
+        def astype(self, dt):
+            return self
+
+        def __getitem__(self, sl):
+            return self
+
+    dist = SimpleNamespace(
+        send=lambda x, dst: calls.append(("send", dst)) or x,
+        recv_like=lambda x, src: calls.append(("recv_like", src)) or x,
+        all_gather=lambda x: calls.append("all_gather") or x)
+    mx = SimpleNamespace(
+        distributed=dist,
+        depends=lambda a, _b: a,
+        eval=lambda *a: None,
+        zeros=lambda shape, dtype=None: _Arr(),
+        float32="f32", int32="i32")
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+
+    class _LM:
+        def __init__(self, inner):
+            self.model = inner
+            self.lm_head = object()
+
+        def __contains__(self, k):
+            return hasattr(self, k)
+
+    inner = SimpleNamespace(pipeline_rank=1, pipeline_size=3)
+    model = _LM(inner)
+    rank._share_token(model, eager=True, bcast=True, rank=1, size=3)
+    model.omarchy_follow_sampler(None)
+    assert "all_gather" in calls and ("recv_like", 0) not in calls
