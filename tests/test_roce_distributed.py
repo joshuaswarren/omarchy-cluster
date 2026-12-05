@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import array
+import math
 import socket
 import sys
 import threading
@@ -1205,6 +1206,15 @@ def test_install_mx_distributed_marks_negotiated_bcast(monkeypatch):
     assert not hasattr(dist, "_omarchy_bcast")
 
 
+def _chunk_lens(n, idx):
+    prev = 0
+    out = []
+    for i in list(idx) + [n]:
+        out.append(i - prev)
+        prev = i
+    return out
+
+
 def test_pipeline_inner_broadcast_branch_uses_send_recv(monkeypatch):
     """On a negotiated-bcast 2-rank group the pipeline-boundary hidden
     state is a one-way broadcast, not an exchange: rank 0 sends and rank 1
@@ -1220,6 +1230,13 @@ def test_pipeline_inner_broadcast_branch_uses_send_recv(monkeypatch):
         def __getitem__(self, sl):
             return _FakeArr(self.shape, self.dtype, self.tag + "[sl]")
 
+        def reshape(self, shape):
+            dims = (shape,) if isinstance(shape, int) else tuple(shape)
+            n = 1
+            for d in dims:
+                n *= (int(math.prod(self.shape)) if d == -1 else d)
+            return _FakeArr((n,), self.dtype, self.tag)
+
     class _FakePipelineMixin:
         def pipeline(self, g):
             self.pipeline_size = 2
@@ -1227,6 +1244,10 @@ def test_pipeline_inner_broadcast_branch_uses_send_recv(monkeypatch):
     fake_mx = types.SimpleNamespace(
         zeros=lambda shape, dtype=None: _FakeArr(shape, dtype, "zeros"),
         depends=lambda a, _b: a,
+        split=lambda flat, idx: [_FakeArr((l,), flat.dtype)
+                                 for l in _chunk_lens(flat.shape[0], idx)],
+        concatenate=lambda parts: _FakeArr(
+            (sum(p.shape[0] for p in parts),), parts[0].dtype),
         distributed=types.SimpleNamespace(
             _omarchy_bcast=True,
             recv_like=lambda tpl, src: (calls.append(("recv_like", src, tpl.shape)) or _FakeArr(tpl.shape, tpl.dtype, "recvd")),
@@ -1270,12 +1291,69 @@ def test_pipeline_inner_broadcast_branch_uses_send_recv(monkeypatch):
     m.model.pipeline_size = 2
     m.model(_FakeArr((1, 3), "i32"), cache=[None])
     assert ("recv_like", 1, (1, 3, 16)) in calls
-    assert ("send", 1, (1, 3, 16)) in calls
+    assert ("send", 1, (48,)) in calls  # flattened whole-h part, one op
     assert not any(c[0] == "all_gather" for c in calls)
     calls.clear()
     # rank 1: embed, send h, then recv_likes the broadcast - no gather either
     m.model.pipeline_rank = 1
     m.model(_FakeArr((1, 3), "i32"), cache=[None])
     assert ("send", 0, (1, 3, 16)) in calls
-    assert ("recv_like", 0, (1, 3, 16)) in calls
+    assert ("recv_like", 0, (48,)) in calls
     assert not any(c[0] == "all_gather" for c in calls)
+
+
+def test_pipeline_inner_broadcast_relay_nrank(monkeypatch):
+    """size-4 ring: the boundary broadcast relays 0 -> 1 -> 2 -> 3 in
+    size-1 chunks - each middle hop recv_likes then forwards - and no rank
+    calls all_gather."""
+    calls = []
+
+    class _FakeArr:
+        def __init__(self, shape, dtype="bf16"):
+            self.shape = shape
+            self.dtype = dtype
+
+        def reshape(self, shape):
+            dims = (shape,) if isinstance(shape, int) else tuple(shape)
+            dims = tuple(int(math.prod(self.shape)) if d == -1 else d
+                         for d in dims)
+            return _FakeArr(dims, self.dtype)
+
+    def _flat_chunks(flat, idx):
+        return [_FakeArr((l,), flat.dtype)
+                for l in _chunk_lens(flat.shape[0], idx)]
+
+    fake_mx = types.SimpleNamespace(
+        zeros=lambda shape, dtype=None: _FakeArr(shape, dtype),
+        depends=lambda a, _b: a,
+        split=_flat_chunks,
+        concatenate=lambda parts: _FakeArr(
+            (sum(p.shape[0] for p in parts),), parts[0].dtype),
+        distributed=types.SimpleNamespace(
+            _omarchy_bcast=True,
+            recv_like=lambda tpl, src: (
+                calls.append(("recv_like", src, tpl.shape))
+                or _FakeArr(tpl.shape, tpl.dtype)),
+            send=lambda h, dst: (calls.append(("send", dst, h.shape)) or h),
+            all_gather=lambda h: calls.append("all_gather") or h),
+    )
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+
+    # exercise _bcast_relay per rank on a (1, 2, 8) hidden state = 16 elems
+    h = _FakeArr((1, 2, 8))
+    for rank, expect in (
+            (0, [("send", 1)] * 3),
+            (1, [("recv_like", 0), ("send", 2)] * 3),
+            (2, [("recv_like", 1), ("send", 3)] * 3),
+            (3, [("recv_like", 2)] * 3)):
+        calls.clear()
+        out = roce_distributed._bcast_relay(h, fake_mx, rank, 4)
+        assert out.shape == (1, 2, 8)
+        seq = [(c[0], c[1]) for c in calls]
+        assert seq == [(e[0], e[1]) for e in expect], (rank, seq)
+        assert "all_gather" not in calls
+    # chunk shapes: split 16 into 3 -> 5/5/6 per hop
+    calls.clear()
+    roce_distributed._bcast_relay(h, fake_mx, 1, 4)
+    assert [c[2] for c in calls if c[0] == "recv_like"] == [(5,), (5,), (6,)]

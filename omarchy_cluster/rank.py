@@ -176,7 +176,7 @@ def _tensor_parallel_load(model_ref, group):
     tokenizer = load_tokenizer(
         model_path, {"trust_remote_code": True},
         eos_token_ids=config.get("eos_token_id"))
-    mx.eval(mx.distributed.all_sum(mx.array(1.0), stream=mx.cpu))
+    _bcast_capability_barrier(mx, group)
     _share_token(
         model,
         eager=hasattr(group, "transport_name"),
@@ -238,8 +238,17 @@ def _sharded_load(model_ref, group, counts=None):
     model, tokenizer = _pipeline_load(model_ref, group)
     import mlx.core as mx
     local_streamed = int(getattr(getattr(model, "model", model), "omarchy_streamed_layers", 0))
-    total_streamed = int(round(mx.distributed.all_sum(
-        mx.array(float(local_streamed), mx.float32), stream=mx.cpu).item()))
+    # Same collective as before, but each broadcast-capable rank lifts its
+    # payload by the flag: the sum decodes to 'all ranks run broadcast
+    # code and opted in'. Older peers complete the identical all_sum and
+    # simply don't lift the flag - no unmatched collective, graceful
+    # fallback on a mixed-version ring.
+    streamed_sum = float(mx.distributed.all_sum(mx.array(
+        float(local_streamed) + _bcast_flag_lift(mx, group),
+        mx.float32), stream=mx.cpu).item())
+    n_cap = int(streamed_sum // _BCAST_FLAG)
+    total_streamed = int(round(streamed_sum - n_cap * _BCAST_FLAG))
+    mx.distributed._omarchy_bcast = n_cap == group.size()
     model.omarchy_streamed_layers = total_streamed
     if total_streamed > 0 and group.rank() == 0:
         print("rank 0: disk expert-streaming active (%d layers across cluster); "
@@ -651,6 +660,36 @@ def _sampler(sampling, share=None, follow=False, follow_sampler=None):
     return pick
 
 
+_BCAST_FLAG = float(1 << 20)
+
+
+def _bcast_flag_lift(mx, group):
+    """Payload lift this rank adds to the load-time capability all_sum:
+    the flag iff this rank runs broadcast-capable code and opted in. On
+    eager transports peer_bcast is already the hello-negotiated flag; on
+    the ring backend there is no handshake, so the local preference is
+    advertised and the sum counts capable peers."""
+    pref = getattr(group, "peer_bcast", None)
+    if pref is None:
+        from .roce_distributed import _tcp_bcast_default
+        pref = _tcp_bcast_default()
+    return _BCAST_FLAG if pref else 0.0
+
+
+def _bcast_capability_barrier(mx, group):
+    """Load-time all-rank barrier (the pre-existing all_sum(1.0)) whose
+    payload doubles as broadcast negotiation: the sum decodes to the
+    number of broadcast-capable ranks. Older peers run the identical
+    collective with payload 1.0 - the count just stays low and every new
+    rank falls back to all_gather instead of desyncing."""
+    size = group.size()
+    total = mx.distributed.all_sum(mx.array(
+        1.0 + _bcast_flag_lift(mx, group), mx.float32), stream=mx.cpu)
+    mx.eval(total)
+    n_cap = int((float(total.item()) - size) / _BCAST_FLAG + 0.5)
+    mx.distributed._omarchy_bcast = n_cap == size
+
+
 def _share_token(model, eager=False, rank=None, size=None, bcast=False):
     """Only rank 0 samples. It all_gathers its token and every other rank
     receives that exact token so backends never drift on argmax near-ties.
@@ -662,7 +701,12 @@ def _share_token(model, eager=False, rank=None, size=None, bcast=False):
     prefill chunks never trigger an unmatched collective and followers also
     skip the full-vocab projection (except when ``lm_head`` itself is
     tensor-sharded via ``sharding_group`` and runs ``gather_last_axis`` on
-    every rank)."""
+    every rank).
+
+    With negotiated broadcast (``bcast``/``_omarchy_bcast``, any size >= 2)
+    the token travels one-way instead: rank 0 sends to rank 1 and each
+    follower recv_likes from the previous rank and relays onward - the
+    followers' all_gather halves were zeros discarded by ``[:1]`` anyway."""
     import mlx.core as mx
     lm = getattr(model, "language_model", model)
     inner = getattr(lm, "model", lm)
@@ -675,13 +719,16 @@ def _share_token(model, eager=False, rank=None, size=None, bcast=False):
     tied = "lm_head" not in lm  # tied embeddings: logits come from embed_tokens.as_linear
     sharded_head = getattr(lm, "sharding_group", None) is not None
     gather = mx.distributed.all_gather  # bound now: _stream's timing must not force it during prefill
-    bcast = bool(bcast) and eager and size == 2
+    # bcast param covers eager transports (peer_bcast hello flag); on the
+    # lazy ring the load-time capability all_sum already published the
+    # negotiated flag on mx.distributed._omarchy_bcast.
+    bcast = (bool(bcast) or getattr(mx.distributed, "_omarchy_bcast", False)) and size >= 2
     if bcast:
-        # Token broadcast is one-way (the follower's all_gather half is
-        # zeros discarded by [:1]): a pipelined send returns once the
-        # payload is in the kernel, so the sender's next-step compute
-        # overlaps the token's wire flight instead of waiting a full RTT
-        # inside the sampler.
+        # Token broadcast is one-way (the followers' all_gather halves are
+        # zeros discarded by [:1]/[0]): sends return once the payload is
+        # handed to the wire, so the sender's next-step compute overlaps
+        # the token's flight instead of waiting a full RTT inside the
+        # sampler. On >2-rank rings followers relay it hop-to-hop.
         tok_send = mx.distributed.send
         tok_recv = mx.distributed.recv_like
     if rank == 0:
@@ -703,11 +750,15 @@ def _share_token(model, eager=False, rank=None, size=None, bcast=False):
 
         if bcast:
             tok_tpl = mx.zeros((1,), mx.float32)  # hoisted: one alloc, not per token
+            nxt = rank + 1
 
             def follow_sampler(logprobs):
                 if logprobs is not None:
                     mx.eval(logprobs)
-                return tok_recv(tok_tpl, 0)[:1].astype(mx.int32)
+                tok = tok_recv(tok_tpl, rank - 1)
+                if nxt < size:  # relay onward: 0 -> 1 -> ... -> size-1
+                    tok = mx.depends(tok, tok_send(tok, nxt))
+                return tok[:1].astype(mx.int32)
         else:
             def follow_sampler(logprobs):
                 if logprobs is not None:
@@ -723,11 +774,27 @@ def _share_token(model, eager=False, rank=None, size=None, bcast=False):
         return
     vocab = inner.embed_tokens.weight.shape[0] if tied else lm.lm_head.weight.shape[0]
 
-    def head(h):
-        # depends: keep this collective after the forward's all_gather of h
-        tok = gather(mx.depends(mx.zeros((1,), mx.float32), h))[0]
-        hot = (mx.arange(vocab) == tok.astype(mx.int32)).astype(mx.float32)
-        return mx.broadcast_to(hot, h.shape[:-1] + (vocab,))
+    if bcast:
+        tok_tpl = mx.zeros((1,), mx.float32)
+        nxt = rank + 1
+
+        def head(h):
+            # depends: keep the recv after this rank's forward ops; relay
+            # onward (0 -> 1 -> ... -> size-1) before the token is read.
+            tok = mx.depends(tok_recv(tok_tpl, rank - 1), h)
+            if nxt < size:
+                tok = mx.depends(tok, tok_send(tok, nxt))
+            hot = (mx.arange(vocab) == tok[0].astype(mx.int32)).astype(mx.float32)
+            return mx.broadcast_to(hot, h.shape[:-1] + (vocab,))
+        # _stream wraps this attr (not lm_head/embed_tokens directly) so
+        # per-step ring-op marks keep working with the gather gone.
+        model._omarchy_bcast_head = head
+    else:
+        def head(h):
+            # depends: keep this collective after the forward's all_gather of h
+            tok = gather(mx.depends(mx.zeros((1,), mx.float32), h))[0]
+            hot = (mx.arange(vocab) == tok.astype(mx.int32)).astype(mx.float32)
+            return mx.broadcast_to(hot, h.shape[:-1] + (vocab,))
     if tied:
         inner.embed_tokens.as_linear = head
     else:
@@ -915,7 +982,8 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
     # left untouched (the MTP tests assert sampler identity).
     saved_samplers = {}
     if timed_steps:
-        for attr in ("omarchy_share", "omarchy_follow_sampler"):
+        for attr in ("omarchy_share", "omarchy_follow_sampler",
+                     "_omarchy_bcast_head"):
             fn = getattr(model, attr, None)
             if fn is None:
                 continue

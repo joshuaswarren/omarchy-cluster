@@ -530,9 +530,9 @@ def test_share_token_broadcast_path_sends_instead_of_gathering(monkeypatch):
     assert "all_gather" in calls  # unnegotiated peer keeps the exchange
 
 
-def test_share_token_broadcast_needs_size_two(monkeypatch):
-    """A >2-rank ring can't broadcast by plain send to a single peer: the
-    follower keeps the all_gather path."""
+def test_share_token_broadcast_relays_on_nrank(monkeypatch):
+    """A >2-rank ring relays the token hop-to-hop: rank 1 in a size-4 ring
+    recv_likes from rank 0 and forwards to rank 2."""
     import sys
     from omarchy_cluster import rank
 
@@ -569,8 +569,116 @@ def test_share_token_broadcast_needs_size_two(monkeypatch):
         def __contains__(self, k):
             return hasattr(self, k)
 
-    inner = SimpleNamespace(pipeline_rank=1, pipeline_size=3)
+    inner = SimpleNamespace(pipeline_rank=1, pipeline_size=4)
     model = _LM(inner)
-    rank._share_token(model, eager=True, bcast=True, rank=1, size=3)
+    rank._share_token(model, eager=True, bcast=True, rank=1, size=4)
     model.omarchy_follow_sampler(None)
-    assert "all_gather" in calls and ("recv_like", 0) not in calls
+    assert ("recv_like", 0) in calls and ("send", 2) in calls
+    assert "all_gather" not in calls
+
+    calls.clear()
+    rank._share_token(model, eager=True, bcast=True, rank=3, size=4)
+    model.omarchy_follow_sampler(None)
+    assert calls == [("recv_like", 2)]  # last rank terminates the relay
+
+
+def test_share_token_lazy_ring_bcast_installs_relay_head(monkeypatch):
+    """Lazy ring (eager=False): with negotiated bcast the follower's
+    one-hot head recv_likes the token from the previous rank and relays
+    it onward - the collective lives inside head(h) via depends ordering,
+    and the attr is recorded for _stream's step marks."""
+    import sys
+    from omarchy_cluster import rank
+
+    calls = []
+
+    class _Arr:
+        def __init__(self, shape=(1,), val=0):
+            self.shape = shape
+
+        def __getitem__(self, sl):
+            return self
+
+        def astype(self, dt):
+            return self
+
+        def __eq__(self, other):
+            return _Arr(self.shape)
+
+        __hash__ = None
+
+    dist = SimpleNamespace(
+        _omarchy_bcast=True,
+        send=lambda x, dst: calls.append(("send", dst)) or x,
+        recv_like=lambda x, src: calls.append(("recv_like", src)) or x,
+        all_gather=lambda x: calls.append("all_gather") or x)
+    mx = SimpleNamespace(
+        distributed=dist,
+        depends=lambda a, _b: a,
+        eval=lambda *a: None,
+        zeros=lambda shape, dtype=None: _Arr(shape),
+        arange=lambda n: _Arr((n,)),
+        broadcast_to=lambda x, shape: _Arr(shape),
+        float32="f32", int32="i32")
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+
+    class _LM:
+        def __init__(self, inner):
+            self.model = inner
+            self.lm_head = SimpleNamespace(weight=_Arr((50, 8)))
+
+        def __contains__(self, k):
+            return hasattr(self, k)
+
+    inner = SimpleNamespace(pipeline_rank=2, pipeline_size=4)
+    model = _LM(inner)
+    rank._share_token(model, eager=False, rank=2, size=4)
+    assert callable(model._omarchy_bcast_head)
+    head = model.lm_head  # swapped
+    head(_Arr((1, 3)))
+    assert ("recv_like", 1) in calls and ("send", 3) in calls
+    assert "all_gather" not in calls
+
+    calls.clear()
+    inner3 = SimpleNamespace(pipeline_rank=3, pipeline_size=4)
+    model3 = _LM(inner3)
+    rank._share_token(model3, eager=False, rank=3, size=4)
+    model3.lm_head(_Arr((1, 3)))
+    assert calls == [("recv_like", 2)]  # last rank terminates the relay
+
+
+def test_bcast_capability_barrier_decodes_flag_count(monkeypatch):
+    """The load-time all_sum doubles as negotiation: payload 1.0 + flag per
+    capable rank. All capable -> _omarchy_bcast set; any old peer (no
+    lift) -> unset, and both sides still ran the identical collective."""
+    import sys
+    from omarchy_cluster import rank
+
+    class _Val:
+        def __init__(self, v):
+            self.v = v
+
+        def item(self):
+            return self.v
+
+    for total, size, want in (
+            (4.0 + 4 * rank._BCAST_FLAG, 4, True),   # all new
+            (4.0 + 3 * rank._BCAST_FLAG, 4, False),  # one old peer
+            (2.0 + 2 * rank._BCAST_FLAG, 2, True)):
+        seen = {}
+        dist = SimpleNamespace(
+            all_sum=lambda a, stream=None: _Val(total))
+        mx = SimpleNamespace(
+            distributed=dist,
+            array=lambda v, dtype=None: v,
+            float32="f32", cpu="cpu",
+            eval=lambda *a: seen.setdefault("eval", True))
+        monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=mx))
+        monkeypatch.setitem(sys.modules, "mlx.core", mx)
+        group = SimpleNamespace(size=lambda: size)  # no peer_bcast -> env pref
+        monkeypatch.delenv("OMARCHY_BCAST", raising=False)
+        monkeypatch.delenv("OMARCHY_TCP_BCAST", raising=False)
+        rank._bcast_capability_barrier(mx, group)
+        assert dist._omarchy_bcast is want, (total, size)
+        assert seen["eval"]

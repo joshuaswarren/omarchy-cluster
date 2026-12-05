@@ -588,6 +588,37 @@ def _mx_alloc(shape, dtype):
     return getattr(mx, "empty", mx.zeros)(shape, dtype=dtype)
 
 
+def _bcast_relay(h, mx, pipeline_rank, pipeline_size):
+    """One-way broadcast of rank 0's pipeline-boundary hidden state to all
+    followers, replacing all_gather(h)[:h.shape[0]] (whose gathered peer
+    elements are always discarded).
+
+    Ring backends connect only neighbours, so the broadcast relays
+    0 -> 1 -> ... -> size-1 in ``size-1`` chunks: each hop forwards a chunk
+    as soon as it lands, pipelining the whole ring the way the all_gather's
+    rounds did - while every follower still drops its discarded half of
+    the exchange and rank 0 leaves after its sends instead of waiting for
+    the full collective. On a 2-rank pair this is a single send/recv_like,
+    exactly the pre-relay negotiated broadcast."""
+    send, recv_like = mx.distributed.send, mx.distributed.recv_like
+    flat = h.reshape(-1)
+    n = int(flat.shape[0])
+    k = max(1, min(pipeline_size - 1, n))  # never split into empty parts
+    idx = [(i * n) // k for i in range(1, k)]
+    parts = mx.split(flat, idx) if idx else [flat]
+    out = []
+    for part in parts:
+        if pipeline_rank == 0:
+            p = send(part, 1)
+        else:
+            p = recv_like(part, pipeline_rank - 1)
+            if pipeline_rank < pipeline_size - 1:
+                p = send(p, pipeline_rank + 1)
+        out.append(p)
+    h = (out[0] if len(out) == 1 else mx.concatenate(out)).reshape(h.shape)
+    return h
+
+
 def _check_parallel_match(local_parallel, peer):
     peer_parallel = peer.get("parallel")
     if (local_parallel is not None and peer_parallel is not None and
@@ -607,11 +638,14 @@ def _tcp_pipelined_default():
 def _tcp_bcast_default():
     """Local preference for the negotiated rank-code broadcast mode: the
     decode token and the pipeline-boundary hidden state are all_gather
-    results consumed only through rank 0's element, so BOTH new peers may
-    run them as one-way send/recv_like (no dead payload, no sender-side
-    exchange wait). Default on; ``OMARCHY_TCP_BCAST=0`` opts out."""
-    return os.environ.get("OMARCHY_TCP_BCAST", "1").strip().lower() not in (
-        "0", "false", "no", "off")
+    results consumed only through rank 0's element, so broadcast-capable
+    peers may run them as one-way send/recv_like (no dead payload, no
+    sender-side exchange wait). Default on; ``OMARCHY_BCAST=0`` opts out
+    everywhere, ``OMARCHY_TCP_BCAST=0`` only on the TCP transport."""
+    def _on(name):
+        return os.environ.get(name, "1").strip().lower() not in (
+            "0", "false", "no", "off")
+    return _on("OMARCHY_BCAST") and _on("OMARCHY_TCP_BCAST")
 
 
 def _wire_bf16_default():
@@ -975,15 +1009,9 @@ def enable_pipeline_layers(model):
                                         c0.keys = mx.depends(c0.keys, h)
                                     else:
                                         last[0] = mx.depends(c0, h)
-                    if (pipeline_size == 2 and getattr(
+                    if (pipeline_size >= 2 and getattr(
                             mx.distributed, "_omarchy_bcast", False)):
-                        # all_gather(h)[:h.shape[0]] keeps only rank 0's
-                        # element: the boundary hidden state is a one-way
-                        # broadcast, so send/recv_like drops the peers'
-                        # discarded payload and the sender's exchange wait.
-                        h = (mx.distributed.send(h, 1)
-                             if pipeline_rank == 0
-                             else mx.distributed.recv_like(h, 0))
+                        h = _bcast_relay(h, mx, pipeline_rank, pipeline_size)
                     elif pipeline_size > 1:
                         h = mx.distributed.all_gather(h)[: h.shape[0]]
                     return self.hyper_connection_mixer(h)
@@ -1032,15 +1060,9 @@ def enable_pipeline_layers(model):
                     if (cache and cache[-1] is not None and
                             getattr(cache[-1], "keys", None) is not None):
                         cache[-1].keys = mx.depends(cache[-1].keys, h)
-                if (pipeline_size == 2 and getattr(
+                if (pipeline_size >= 2 and getattr(
                         mx.distributed, "_omarchy_bcast", False)):
-                    # all_gather(h)[:h.shape[0]] keeps only rank 0's
-                    # element: the boundary hidden state is a one-way
-                    # broadcast, so send/recv_like drops the peers'
-                    # discarded payload and the sender's exchange wait.
-                    h = (mx.distributed.send(h, 1)
-                         if pipeline_rank == 0
-                         else mx.distributed.recv_like(h, 0))
+                    h = _bcast_relay(h, mx, pipeline_rank, pipeline_size)
                 elif pipeline_size > 1:
                     h = mx.distributed.all_gather(h)[: h.shape[0]]
                 return self.norm(h)
