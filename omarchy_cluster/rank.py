@@ -1020,14 +1020,14 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
     # The wrap must precede _sampler(...) binding the attrs into kw below;
     # without a marks list nothing reads the counters, so the attrs are
     # left untouched (the MTP tests assert sampler identity).
-    saved_samplers = {}
+    saved_samplers = []  # (key, fn) pairs; keys may hold unhashable nn.Modules
     if timed_steps:
         for attr in ("omarchy_share", "omarchy_follow_sampler",
                      "_omarchy_bcast_head"):
             fn = getattr(model, attr, None)
             if fn is None:
                 continue
-            saved_samplers[attr] = fn
+            saved_samplers.append((attr, fn))
 
             def step_marked(fn):
                 def call(*a, **k):
@@ -1054,7 +1054,7 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
         head_slot = getattr(model, "_omarchy_head_slot", None)
         if head_slot is not None and prank != 0:
             obj, attr = head_slot
-            saved_samplers[(obj, attr)] = getattr(obj, attr)
+            saved_samplers.append(((obj, attr), getattr(obj, attr)))
 
             def mtp_head(h):
                 return mx.depends(mx.zeros(h.shape[:-1] + (1,), mx.float32), h)
@@ -1081,7 +1081,7 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
             state["tokens"] += 1
             yield r
     finally:
-        for attr, fn in saved_samplers.items():
+        for attr, fn in saved_samplers:
             if isinstance(attr, tuple):
                 obj, name = attr
                 setattr(obj, name, fn)
