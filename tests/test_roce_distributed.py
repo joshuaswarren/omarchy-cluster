@@ -302,7 +302,7 @@ def test_closed_group_refuses_collectives():
 
 
 def _connect_chain(world, loaders=None, transports=None, max_bytes=512,
-                   timeout_s=30.0, connect_wait_s=5.0, delays=None):
+                   timeout_s=30.0, connect_wait_s=5.0, delays=None, bcasts=None):
     """Bootstrap a `world`-rank pipeline group on loopback; hosts[r] is the
     address rank r listens on for rank r+1 (the ring-hostfile shape).
     ``delays[r]`` holds rank r back that many seconds before it starts."""
@@ -318,7 +318,8 @@ def _connect_chain(world, loaders=None, transports=None, max_bytes=512,
                 transport=(transports or ["auto"] * world)[r],
                 max_bytes=max_bytes, timeout_s=timeout_s,
                 connect_wait_s=connect_wait_s,
-                shim_loader=(loaders or [None] * world)[r])
+                shim_loader=(loaders or [None] * world)[r],
+                bcast=(bcasts or [None] * world)[r])
         except BaseException as e:  # noqa: BLE001
             outs[r]["err"] = e
 
@@ -429,12 +430,28 @@ def test_pipeline_group_survives_upstream_rank_starting_late():
         g.close()
 
 
-def test_pipeline_group_negotiates_bcast_and_wire_bf16_per_hop(monkeypatch):
+def test_pipeline_group_leaves_bcast_and_wire_bf16_to_the_capability_barrier(monkeypatch):
+    """A rank's hops only see its neighbours, so a hop-level flag is not a
+    pipeline-wide fact: with OMARCHY_BCAST=0 on rank 2 of 4, rank 0's hop to
+    rank 1 still negotiates broadcast, yet rank 1 and the ranks beyond would
+    all_gather. _share_token ORs ``group.peer_bcast`` with the capability
+    barrier, so the group must report None and let the barrier (the sum of
+    every rank's local preference) be the single authority."""
     monkeypatch.setenv("OMARCHY_WIRE_BF16", "1")
-    outs = _connect_chain(3)
+    outs = _connect_chain(4, transports=["tcp"] * 4, bcasts=[True, True, False, True])
     gs = [o["g"] for o in outs]
-    assert all(g.peer_bcast for g in gs)
-    assert all(g.wire_bf16 for g in gs)
+    assert [g.hops_bcast for g in gs] == [{1: True}, {0: True, 2: False},
+                                          {1: False, 3: False}, {2: False}]
+    assert all(g.peer_bcast is None for g in gs)
+    assert all(g.wire_bf16 is None for g in gs)
+    assert not bool(getattr(gs[0], "peer_bcast", False))  # what _share_token ORs in
+    # the barrier counts local preferences, one process per rank in production
+    total = 0.0
+    for r, pref in enumerate(["1", "1", "0", "1"]):
+        monkeypatch.setenv("OMARCHY_BCAST", pref)
+        total += 1.0 + rank_mod._capability_lift(None, gs[r])
+    n_bcast, n_wire16 = rank_mod._capable_counts(total)
+    assert (n_bcast, n_wire16) == (3, 4)  # bcast off pipeline-wide, bf16 wire on
     for g in gs:
         g.close()
 

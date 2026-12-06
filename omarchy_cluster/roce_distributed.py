@@ -946,8 +946,16 @@ class PipelineGroup:
         self.hop_transports = {p: g.transport_name
                                for p, g in sorted(self._hops.items())}
         self.transport_name = "+".join(sorted(set(self.hop_transports.values())))
-        self.peer_bcast = all(g.peer_bcast for g in self._hops.values())
-        self.wire_bf16 = all(g.wire_bf16 for g in self._hops.values())
+        # Hop flags are neighbour-local facts. The pipeline-wide decision
+        # (one-way token/hidden relay, bf16 wire) belongs to the load-time
+        # capability barrier, which sums every rank's own preference, so
+        # None here makes rank.py read that preference and never OR a
+        # local hop result in: a mid-pipeline rank with OMARCHY_BCAST=0
+        # would otherwise leave rank 0 sending one-way into followers that
+        # all_gather.
+        self.peer_bcast = None
+        self.wire_bf16 = None
+        self.hops_bcast = {p: g.peer_bcast for p, g in sorted(self._hops.items())}
         self.native_backend = None
         self.stats = _HopStats(self.transport_name, self._hops.values())
 
