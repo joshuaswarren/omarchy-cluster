@@ -6,6 +6,7 @@ import math
 import socket
 import sys
 import threading
+import time
 import types
 
 import pytest
@@ -284,7 +285,7 @@ def test_rank_init_group_wires_roce_and_sets_device(monkeypatch):
     assert s0.closed and s1.closed
 
 
-def test_closed_group_refuses_collectives_and_world3_auto_falls_back():
+def test_closed_group_refuses_collectives():
     s0, s1 = _paired_fakeshims()
     out0, out1 = _connect_pair("auto", "auto", lambda: s0, lambda: s1)
     g0, g1 = out0["g"], out1["g"]
@@ -299,11 +300,191 @@ def test_closed_group_refuses_collectives_and_world3_auto_falls_back():
     with pytest.raises(roce_transport.RoceUnavailable):
         g0.all_sum(_f32([1.0, 2.0]))
 
+
+def _connect_chain(world, loaders=None, transports=None, max_bytes=512,
+                   timeout_s=30.0, connect_wait_s=5.0, delays=None, bcasts=None):
+    """Bootstrap a `world`-rank pipeline group on loopback; hosts[r] is the
+    address rank r listens on for rank r+1 (the ring-hostfile shape).
+    ``delays[r]`` holds rank r back that many seconds before it starts."""
+    hosts = [["127.0.0.1:%d" % _free_port()] for _ in range(world)]
+    outs = [{} for _ in range(world)]
+
+    def run(r):
+        if delays and delays[r]:
+            time.sleep(delays[r])
+        try:
+            outs[r]["g"] = roce_distributed.connect_pipeline_group(
+                rank=r, world=world, hosts=hosts,
+                transport=(transports or ["auto"] * world)[r],
+                max_bytes=max_bytes, timeout_s=timeout_s,
+                connect_wait_s=connect_wait_s,
+                shim_loader=(loaders or [None] * world)[r],
+                bcast=(bcasts or [None] * world)[r])
+        except BaseException as e:  # noqa: BLE001
+            outs[r]["err"] = e
+
+    threads = [threading.Thread(target=run, args=(r,)) for r in range(world)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+    assert not any(t.is_alive() for t in threads), "bootstrap hung"
+    return outs
+
+
+def _run_all(fns):
+    box = [None] * len(fns)
+
+    def call(i):
+        box[i] = fns[i]()
+
+    threads = [threading.Thread(target=call, args=(i,)) for i in range(len(fns))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    return box
+
+
+def test_pipeline_group_mixed_roce_tcp_hops_and_collectives():
+    """4 ranks: hop 0-1 has a shim on both ends (RoCE), hops 1-2 and 2-3 do
+    not (TCP). Rank 1's loader hands out its shim once: the second probe
+    (towards rank 2) finds none, exactly like a host whose single 100GbE
+    link faces one neighbour."""
+    s0, s1 = _paired_fakeshims()
+    once = iter([s1])
+    outs = _connect_chain(4, loaders=[lambda: s0, lambda: next(once, None),
+                                       None, None], max_bytes=256)
+    assert all("err" not in o for o in outs), [o.get("err") for o in outs]
+    gs = [o["g"] for o in outs]
+    assert [g.size() for g in gs] == [4] * 4
+    assert [g.rank() for g in gs] == [0, 1, 2, 3]
+    assert gs[0].hop_transports == {1: "rocev2"}
+    assert gs[1].hop_transports == {0: "rocev2", 2: "tcp"}
+    assert gs[2].hop_transports == {1: "tcp", 3: "tcp"}
+    assert gs[3].hop_transports == {2: "tcp"}
+    assert gs[1].transport_name == "rocev2+tcp"
+    assert gs[3].transport_name == "tcp"
+
+    # neighbour send/recv_like, > max_bytes so both chunk loops run
+    msg = bytes(range(256)) * 5
+    rx = _run_all([lambda: gs[2].recv_like(bytearray(len(msg)), 3),
+                   lambda: gs[3].send(msg, 2)])
+    assert bytes(rx[0]) == msg
+    rx = _run_all([lambda: gs[1].recv_like(bytearray(len(msg)), 0),
+                   lambda: gs[0].send(msg, 1)])
+    assert bytes(rx[0]) == msg
+    with pytest.raises(ValueError):
+        gs[0].send(b"x", 2)
+    with pytest.raises(ValueError):
+        gs[3].recv_like(bytearray(1), 1)
+
+    # all_gather keeps rank order on every rank
+    got = _run_all([lambda r=r: gs[r].all_gather(bytes([65 + r]) * 4)
+                    for r in range(4)])
+    assert [bytes(g) for g in got] == [b"AAAABBBBCCCCDDDD"] * 4
+
+    # all_sum of f32 buffers: identical total everywhere
+    got = _run_all([lambda r=r: gs[r].all_sum(_f32([1.0 * (r + 1), 10.0]))
+                    for r in range(4)])
+    for g in got:
+        arr = array.array("f")
+        arr.frombytes(g)
+        assert list(arr) == [10.0, 40.0]
+
+    snap = gs[1].stats.snapshot()
+    assert snap["transport"] == "rocev2+tcp"
+    assert snap["sends"] >= 1 and snap["recvs"] >= 1 and snap["bytes_recv"] > 0
+    for g in gs:
+        g.close()
+    assert s0.closed and s1.closed
+    with pytest.raises(roce_transport.RoceUnavailable):
+        gs[1].send(b"abcd", 0)
+
+
+def test_pipeline_group_roce_strict_fails_when_any_hop_lacks_shim():
+    s0, s1 = _paired_fakeshims()
+    once = iter([s1])
+    outs = _connect_chain(3, loaders=[lambda: s0, lambda: next(once, None), None],
+                          transports=["roce", "roce", "roce"])
+    assert isinstance(outs[2].get("err"), roce_transport.RoceUnavailable)
+    assert isinstance(outs[1].get("err"), roce_transport.RoceUnavailable)
+    assert s1.closed  # rank 1 tore down its good hop when its other hop failed
+    outs[0]["g"].close()  # rank 0's hop came up; its peer's death surfaces on first use
+    assert s0.closed
+
+
+def test_pipeline_group_survives_upstream_rank_starting_late():
+    """A leaf's hello starts as soon as its parent listens, but the parent
+    answers only after its own upstream hop is done. With rank 0 arriving
+    well past the 1 s data timeout the hello must still wait out the
+    connect window: every rank up, or none - never a zombie hop."""
+    outs = _connect_chain(3, transports=["tcp"] * 3, timeout_s=1.0,
+                          connect_wait_s=10.0, delays=[2.5, 0, 0])
+    assert all("err" not in o for o in outs), [o.get("err") for o in outs]
+    gs = [o["g"] for o in outs]
+    got = _run_all([lambda r=r: gs[r].all_gather(bytes([48 + r]) * 2)
+                    for r in range(3)])
+    assert [bytes(g) for g in got] == [b"001122"] * 3
+    for g in gs:
+        g.close()
+
+
+def test_pipeline_group_leaves_bcast_and_wire_bf16_to_the_capability_barrier(monkeypatch):
+    """A rank's hops only see its neighbours, so a hop-level flag is not a
+    pipeline-wide fact: with OMARCHY_BCAST=0 on rank 2 of 4, rank 0's hop to
+    rank 1 still negotiates broadcast, yet rank 1 and the ranks beyond would
+    all_gather. _share_token ORs ``group.peer_bcast`` with the capability
+    barrier, so the group must report None and let the barrier (the sum of
+    every rank's local preference) be the single authority."""
+    monkeypatch.setenv("OMARCHY_WIRE_BF16", "1")
+    outs = _connect_chain(4, transports=["tcp"] * 4, bcasts=[True, True, False, True])
+    gs = [o["g"] for o in outs]
+    assert [g.hops_bcast for g in gs] == [{1: True}, {0: True, 2: False},
+                                          {1: False, 3: False}, {2: False}]
+    assert all(g.peer_bcast is None for g in gs)
+    assert all(g.wire_bf16 is None for g in gs)
+    assert not bool(getattr(gs[0], "peer_bcast", False))  # what _share_token ORs in
+    # the barrier counts local preferences, one process per rank in production
+    total = 0.0
+    for r, pref in enumerate(["1", "1", "0", "1"]):
+        monkeypatch.setenv("OMARCHY_BCAST", pref)
+        total += 1.0 + rank_mod._capability_lift(None, gs[r])
+    n_bcast, n_wire16 = rank_mod._capable_counts(total)
+    assert (n_bcast, n_wire16) == (3, 4)  # bcast off pipeline-wide, bf16 wire on
+    for g in gs:
+        g.close()
+
+
+def test_rank_init_group_world3_builds_pipeline_group_from_hosts():
+    hosts = [["127.0.0.1:%d" % _free_port()] for _ in range(3)]
     ring_called = []
     fake_mx = types.SimpleNamespace(
         cpu="CPU", gpu="GPU", set_default_device=lambda _d: None,
         distributed=types.SimpleNamespace(
             init=lambda backend="ring": (ring_called.append(backend) or "RING_G")))
+    outs = [{} for _ in range(3)]
+
+    def run(r):
+        try:
+            outs[r]["g"], outs[r]["cleanup"] = rank_mod._init_group(
+                fake_mx, {"transport": "tcp", "rank": r, "hosts": hosts},
+                world=3)
+        except BaseException as e:  # noqa: BLE001
+            outs[r]["err"] = e
+
+    threads = [threading.Thread(target=run, args=(r,)) for r in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+    assert all("err" not in o for o in outs), [o.get("err") for o in outs]
+    assert ring_called == []
+    assert outs[1]["g"].size() == 3 and outs[1]["g"].transport_name == "tcp"
+    assert fake_mx.distributed.send in [o["g"].send for o in outs]
+    for o in outs:
+        o["cleanup"]()
+    # no hostfile addresses: auto still falls back to the ring, roce/tcp refuse
     g, cleanup = rank_mod._init_group(fake_mx, {"transport": "auto"}, world=3)
     assert g == "RING_G" and ring_called == ["ring"]
     cleanup()

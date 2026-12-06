@@ -862,10 +862,13 @@ def _init_group(mx, dist_cfg=None, world=2):
     """Initialize the distributed collective group.
 
     When ``dist_cfg`` requests ``transport`` in ``('auto', 'roce', 'tcp')``,
-    bootstraps a 2-rank ``TensorDistributedGroup`` over ``RoceTensorChannel``
-    with automatic fallback to persistent ``TCP_NODELAY`` and installs it onto
-    ``mx.distributed``. Otherwise falls back to upstream ``mx.distributed``
-    ring init unchanged. Returns ``(group, cleanup_fn)``.
+    bootstraps an eager group over ``RoceTensorChannel`` with automatic
+    fallback to persistent ``TCP_NODELAY`` and installs it onto
+    ``mx.distributed``: a 2-rank ``TensorDistributedGroup``, or for a
+    larger pipeline a ``PipelineGroup`` whose hops negotiate one by one from
+    the hostfile addresses (``dist_cfg["hosts"]``). Otherwise falls back to
+    upstream ``mx.distributed`` ring init unchanged. Returns
+    ``(group, cleanup_fn)``.
     """
     dev = (dist_cfg or {}).get("device") or os.environ.get("OMARCHY_MLX_DEVICE")
     if dev == "cpu":
@@ -877,29 +880,39 @@ def _init_group(mx, dist_cfg=None, world=2):
         "OMARCHY_RANK_TRANSPORT", "mlx-ring")
     if transport == "mlx-ring":
         return _init_ring(mx), lambda: None
-    if world != 2:
+    cfg = dist_cfg or {}
+    hosts = cfg.get("hosts")
+    if world != 2 and not hosts:
         if transport == "auto":
             return _init_ring(mx), lambda: None
-        raise ValueError("transport=%s requires world=2, got %d"
+        raise ValueError("transport=%s with world=%d needs the hostfile addresses"
                          % (transport, world))
 
-    from .roce_distributed import connect_distributed_group, install_mx_distributed
-    cfg = dist_cfg or {}
+    from .roce_distributed import (connect_distributed_group,
+                                   connect_pipeline_group, install_mx_distributed)
     rank = int(cfg.get("rank", os.environ.get("MLX_RANK", 0)))
-    host = cfg.get("host") or os.environ.get("OMARCHY_DIST_HOST") or (
-        "0.0.0.0" if rank == 0 else "127.0.0.1")
-    port = int(cfg.get("port") or os.environ.get("OMARCHY_DIST_PORT", 19490))
-    group = connect_distributed_group(
-        rank=rank,
-        host=host,
-        port=port,
-        transport=transport,
-        parallel=_parallel_mode(cfg),
-        max_bytes=int(cfg.get("max_bytes") or (16 << 20)),
-        path_mtu=int(cfg.get("path_mtu") or 1024),
-        gid_index=cfg.get("gid_index"),
-        local_ip=cfg.get("local_ip"),
-    )
+    parallel = _parallel_mode(cfg)
+    common = {
+        "transport": transport,
+        "parallel": parallel,
+        "max_bytes": int(cfg.get("max_bytes") or (16 << 20)),
+        "path_mtu": int(cfg.get("path_mtu") or 1024),
+        "gid_index": cfg.get("gid_index"),
+        "local_ip": cfg.get("local_ip"),
+    }
+    if world == 2:
+        host = cfg.get("host") or os.environ.get("OMARCHY_DIST_HOST") or (
+            "0.0.0.0" if rank == 0 else "127.0.0.1")
+        port = int(cfg.get("port") or os.environ.get("OMARCHY_DIST_PORT", 19490))
+        group = connect_distributed_group(rank=rank, host=host, port=port, **common)
+    else:
+        if parallel == "tensor":
+            raise ValueError("transport=%s tensor parallel supports world=2, got %d"
+                             % (transport, world))
+        group = connect_pipeline_group(
+            rank=rank, world=world, hosts=hosts,
+            bind_host=cfg.get("host") or os.environ.get("OMARCHY_DIST_HOST") or "0.0.0.0",
+            connect_wait_s=1800.0, **common)
     patch = install_mx_distributed(group, mx_mod=mx)
 
     def _cleanup():
@@ -918,9 +931,10 @@ def rank1_worker(model_ref, engine, counts=None, dist_cfg=None, world=2):
     parallel = _parallel_mode(dist_cfg)
     group, cleanup = _init_group(mx, dist_cfg, world=world)
     try:
-        print("rank 1 ring: rank=%d size=%d device=%s transport=%s parallel=%s native=%s"
+        print("rank 1 ring: rank=%d size=%d device=%s transport=%s hops=%s parallel=%s native=%s"
               % (group.rank(), group.size(), mx.default_device(),
-                 getattr(group, "transport_name", "mlx-ring"), parallel,
+                 getattr(group, "transport_name", "mlx-ring"),
+                 getattr(group, "hop_transports", None), parallel,
                  getattr(group, "native_backend", None)), flush=True)
         if parallel == "tensor":
             model, tokenizer = _tensor_parallel_load(model_ref, group)
@@ -1219,9 +1233,11 @@ class Engine:
                     self._status["transport"] = tr_name
                     self._status["parallel"] = parallel
                     self._status["native_backend"] = nb_name
-                print("rank 0 ring: rank=%d size=%d device=%s transport=%s parallel=%s native=%s"
+                    self._status["hop_transports"] = getattr(group, "hop_transports", None)
+                print("rank 0 ring: rank=%d size=%d device=%s transport=%s hops=%s parallel=%s native=%s"
                       % (group.rank(), group.size(), mx.default_device(),
-                         tr_name, parallel, nb_name), flush=True)
+                         tr_name, getattr(group, "hop_transports", None),
+                         parallel, nb_name), flush=True)
                 if parallel == "tensor":
                     self.model, self.tok = _tensor_parallel_load(self.model_ref, group)
                     print("rank 0 tensor_parallel_load done: %s (%d layers sharded across %d ranks), active %.3f GB, peak %.3f GB" % (
@@ -1617,6 +1633,7 @@ def main(argv=None):
         os.environ["OMARCHY_MTP_DRAFT_TOKENS"] = str(max(0, args.mtp_draft_tokens))
     if args.rank < 0:
         ap.error("need --rank (or MLX_RANK)")
+    hosts = None
     if args.hostfile:
         with open(args.hostfile) as f:
             hosts = json.load(f)
@@ -1640,6 +1657,7 @@ def main(argv=None):
             "path_mtu": args.roce_mtu,
             "max_bytes": args.roce_max_bytes,
             "device": None if args.device == "default" else args.device,
+            "hosts": hosts,
         }
     _configure_tp_gpu_env(dist_cfg)
     if args.rank == 0:
