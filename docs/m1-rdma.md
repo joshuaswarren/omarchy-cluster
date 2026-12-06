@@ -186,6 +186,14 @@ pipeline parallelism, and allreduce-style collectives for tensor parallelism.
   advertise "pipelined", the per-hop 8-byte app-ACK handshake disappears
   (16 KiB loopback medians of 300: send 204→24 µs, hop 206→36 µs; on a real
   LAN at least one RTT per hop) and receive staging buffers are pooled (#212).
+- Pipelines longer than two ranks use the same negotiation per hop
+  (`PipelineGroup`): rank r listens at its ring-hostfile address for rank
+  r+1 and connects to rank r-1, and each pair settles RoCEv2 or TCP on its
+  own. A Studio-Spark 100GbE hop and plain-LAN laptop hops therefore share
+  one pipeline; `hop_transports` on the group and the rank log name the
+  result per neighbour. `--transport roce` demands RoCEv2 on every hop.
+  `all_gather` / `all_sum` walk the chain, which covers the load-time
+  barrier and capability sums; tensor parallelism stays two-rank.
 
 Environment switches: `--transport mlx-ring|auto|roce|tcp`,
 `OMARCHY_ROCE_NATIVE=0` to opt out of the native primitive,

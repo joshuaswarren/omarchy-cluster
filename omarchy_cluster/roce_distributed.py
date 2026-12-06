@@ -1,4 +1,4 @@
-"""RoCEv2 distributed collective backend for 2-node MLX inference.
+"""RoCEv2 distributed collective backend for MLX inference.
 
 Wires ``RoceTensorChannel`` (RDMA WRITE + fused ring-allreduce over 100GbE
 RoCEv2, bridging Linux libibverbs and macOS MelonDMA) directly into
@@ -6,6 +6,14 @@ RoCEv2, bridging Linux libibverbs and macOS MelonDMA) directly into
 so pipeline-parallel hidden-state handoffs and tensor-parallel allreduces run
 over RDMA when available, with automatic zero-crash fallback to persistent
 ``TCP_NODELAY``.
+
+Two group shapes share one hop negotiation:
+
+- ``TensorDistributedGroup`` (``connect_distributed_group``): 2 ranks, one
+  channel, pipeline or tensor parallel.
+- ``PipelineGroup`` (``connect_pipeline_group``): N ranks in a chain, one
+  independently negotiated channel per neighbour pair, so a 100GbE RoCEv2
+  hop and plain-LAN TCP hops coexist in one pipeline.
 """
 from __future__ import annotations
 
@@ -551,22 +559,23 @@ def _recv_json_line(sock):
     return roce_bench._recv_json_line(sock)
 
 
-def _open_bootstrap_socket(rank, host, port, wait_s=60.0):
-    """Establish the paired bootstrap TCP socket between rank 0 and rank 1.
-    Either rank may start first."""
+def _listen(host, port):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, int(port)))
+    srv.listen(1)
+    return srv
+
+
+def _accept(srv, wait_s):
+    srv.settimeout(max(1.0, float(wait_s)))
+    conn, _ = srv.accept()
+    conn.settimeout(None)
+    return conn
+
+
+def _connect_retry(host, port, wait_s):
     deadline = time.monotonic() + float(wait_s)
-    if rank == 0:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((host, int(port)))
-        srv.listen(1)
-        srv.settimeout(max(1.0, float(wait_s)))
-        try:
-            conn, _ = srv.accept()
-            conn.settimeout(None)
-            return conn
-        finally:
-            srv.close()
     while True:
         try:
             conn = socket.create_connection((host, int(port)), timeout=5.0)
@@ -578,6 +587,18 @@ def _open_bootstrap_socket(rank, host, port, wait_s=60.0):
                     None):
                 raise
             time.sleep(0.25)
+
+
+def _open_bootstrap_socket(rank, host, port, wait_s=60.0):
+    """Establish the paired bootstrap TCP socket between rank 0 and rank 1.
+    Either rank may start first."""
+    if rank == 0:
+        srv = _listen(host, port)
+        try:
+            return _accept(srv, wait_s)
+        finally:
+            srv.close()
+    return _connect_retry(host, port, wait_s)
 
 
 def _mx_alloc(shape, dtype):
@@ -731,11 +752,29 @@ def connect_distributed_group(
     """
     if rank not in (0, 1):
         raise ValueError("2-node connect_distributed_group expects rank 0 or 1")
+    _check_transport(transport, max_bytes)
+    sock = _open_bootstrap_socket(rank, host, port, wait_s=connect_wait_s)
+    return _negotiate_hop(
+        sock, rank, transport=transport, parallel=parallel,
+        max_bytes=max_bytes, path_mtu=path_mtu, gid_index=gid_index,
+        local_ip=local_ip, timeout_s=timeout_s, shim_loader=shim_loader,
+        pipelined=pipelined, wire_bf16=wire_bf16, bcast=bcast)
+
+
+def _check_transport(transport, max_bytes):
     if transport not in ("auto", "roce", "tcp"):
         raise ValueError("unknown transport %r (expected auto|roce|tcp)"
                          % (transport,))
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
+
+
+def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
+                   gid_index, local_ip, timeout_s, shim_loader, pipelined,
+                   wire_bf16, bcast):
+    """Negotiate one 2-rank ``TensorDistributedGroup`` over an open bootstrap
+    socket (``rank`` is the local role within the pair: 0 accepted, 1
+    connected). Closes the socket and any half-built channel on failure."""
     if pipelined is None:
         pipelined = _tcp_pipelined_default()
     pipelined = bool(pipelined)
@@ -746,7 +785,6 @@ def connect_distributed_group(
         bcast = _tcp_bcast_default()
     bcast = bool(bcast)
 
-    sock = _open_bootstrap_socket(rank, host, port, wait_s=connect_wait_s)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.settimeout(max(1.0, float(timeout_s)))
 
@@ -863,6 +901,187 @@ def connect_distributed_group(
         except OSError:
             pass
         raise
+
+
+class _HopStats(DistributedStats):
+    """Wire telemetry summed over a rank's hops."""
+
+    def __init__(self, transport, hops):
+        super().__init__(transport)
+        self._hops = list(hops)
+
+    def snapshot(self):
+        out = {"transport": self.transport, "sends": 0, "recvs": 0,
+               "all_gathers": 0, "all_sums": 0, "bytes_sent": 0,
+               "bytes_recv": 0, "comm_us": 0.0}
+        for g in self._hops:
+            for k, v in g.stats.snapshot().items():
+                if k != "transport":
+                    out[k] += v
+        return out
+
+
+class PipelineGroup:
+    """N-rank chain group for pipeline parallelism: rank r talks only to
+    r-1 and r+1, each pair over its own negotiated ``TensorDistributedGroup``
+    (``hop_transports`` names the result per neighbour). ``send`` /
+    ``recv_like`` go straight to the neighbour's hop; ``all_gather`` /
+    ``all_sum`` walk the chain (up to rank 0, then back down), which is all
+    the pipeline needs of them: the load-time barrier, capability sums and
+    the split measurement rows.
+
+    shortcut: all_sum gathers size x nbytes per rank and reduces locally;
+    fine for the scalars pipeline mode reduces, upgrade to a ring reduce
+    before using this group for tensor parallelism."""
+
+    def __init__(self, rank, world, hops):
+        self._rank = int(rank)
+        self._size = int(world)
+        self._hops = dict(hops)
+        self.hop_transports = {p: g.transport_name
+                               for p, g in sorted(self._hops.items())}
+        self.transport_name = "+".join(sorted(set(self.hop_transports.values())))
+        self.peer_bcast = all(g.peer_bcast for g in self._hops.values())
+        self.wire_bf16 = all(g.wire_bf16 for g in self._hops.values())
+        self.native_backend = None
+        self.stats = _HopStats(self.transport_name, self._hops.values())
+
+    def rank(self):
+        return self._rank
+
+    def size(self):
+        return self._size
+
+    def _hop(self, peer):
+        g = self._hops.get(int(peer))
+        if g is None:
+            raise ValueError("rank %d has no hop to %s (neighbours: %s)"
+                             % (self._rank, peer, sorted(self._hops)))
+        return g, 1 - g.rank()
+
+    def send(self, x, dst, group=None, stream=None):
+        g, peer = self._hop(dst)
+        return g.send(x, peer)
+
+    def recv_like(self, x, src, group=None, stream=None):
+        g, peer = self._hop(src)
+        return g.recv_like(x, peer)
+
+    def _gather_bytes(self, mv):
+        """Every rank's ``len(mv)`` bytes in rank order: ranks r..size-1
+        fold upward (each prepends its own bytes to what arrived from
+        below), rank 0 holds the total and it flows back down."""
+        n = len(mv)
+        r, size = self._rank, self._size
+        mine_and_below = bytes(mv)
+        if r < size - 1:
+            g, peer = self._hop(r + 1)
+            mine_and_below += bytes(g.recv_like(bytearray(n * (size - 1 - r)), peer))
+        if r > 0:
+            g, peer = self._hop(r - 1)
+            g.send(mine_and_below, peer)
+            full = bytes(g.recv_like(bytearray(n * size), peer))
+        else:
+            full = mine_and_below
+        if r < size - 1:
+            g, peer = self._hop(r + 1)
+            g.send(full, peer)
+        return full
+
+    def all_gather(self, x, group=None, stream=None):
+        mv, _nbytes, shape, dtype, _keep = _to_raw_mv(x)
+        full = self._gather_bytes(mv)
+        if not _is_mx_array(x):
+            return bytearray(full)
+        gshape = ((self._size,) if x.ndim == 0
+                  else (self._size * shape[0],) + tuple(shape[1:]))
+        return _from_raw_mv(memoryview(full), gshape, dtype, x)
+
+    def all_sum(self, x, group=None, stream=None):
+        mv, nbytes, shape, dtype, _keep = _to_raw_mv(x)
+        full = self._gather_bytes(mv)
+        if _is_mx_array(x):
+            stacked = _from_raw_mv(memoryview(full), (self._size,) + tuple(shape),
+                                   dtype, x)
+            return stacked.sum(axis=0)
+        if _allreduce_dtype(x)[0] != "f32":
+            raise TypeError("elementwise add requires MLX arrays or float32 buffers")
+        total = array.array("f")
+        total.frombytes(full[:nbytes])
+        for off in range(nbytes, len(full), nbytes):
+            part = array.array("f")
+            part.frombytes(full[off:off + nbytes])
+            for i, v in enumerate(part):
+                total[i] += v
+        return bytearray(total.tobytes())
+
+    def close(self):
+        for g in self._hops.values():
+            g.close()
+
+
+def _split_addr(entry):
+    """``"ip:port"`` or the ring hostfile's ``["ip:port"]`` -> (ip, port)."""
+    addr = entry[0] if isinstance(entry, (list, tuple)) else entry
+    host, _, port = str(addr).rpartition(":")
+    return host, int(port)
+
+
+def connect_pipeline_group(
+    rank,
+    world,
+    hosts,
+    *,
+    bind_host="0.0.0.0",
+    transport="auto",
+    parallel=None,
+    max_bytes=16 << 20,
+    path_mtu=1024,
+    gid_index=None,
+    local_ip=None,
+    timeout_s=30.0,
+    connect_wait_s=60.0,
+    shim_loader=None,
+    pipelined=None,
+    wire_bf16=None,
+    bcast=None,
+):
+    """Bootstrap an N-rank ``PipelineGroup``. ``hosts[r]`` is where rank r
+    listens for rank r+1 (the ring hostfile, so one file serves both
+    backends). Each hop runs the 2-rank negotiation on its own: ``auto``
+    lands on RoCEv2 where both ends hold a working shim and on TCP
+    elsewhere, ``roce`` demands RoCEv2 on every hop, ``tcp`` forces TCP.
+    The listening socket is opened before the upstream connect so a rank
+    that starts late never refuses its downstream neighbour."""
+    if world < 2 or not 0 <= rank < world:
+        raise ValueError("rank %s out of range for world %s" % (rank, world))
+    if len(hosts) < world:
+        raise ValueError("hostfile holds %d addresses for world %d"
+                         % (len(hosts), world))
+    _check_transport(transport, max_bytes)
+    neg = {"transport": transport, "parallel": parallel, "max_bytes": max_bytes,
+           "path_mtu": path_mtu, "gid_index": gid_index, "local_ip": local_ip,
+           "timeout_s": timeout_s, "shim_loader": shim_loader,
+           "pipelined": pipelined, "wire_bf16": wire_bf16, "bcast": bcast}
+    hops = {}
+    srv = None
+    try:
+        if rank < world - 1:
+            srv = _listen(bind_host, _split_addr(hosts[rank])[1])
+        if rank > 0:
+            host, port = _split_addr(hosts[rank - 1])
+            sock = _connect_retry(host, port, connect_wait_s)
+            hops[rank - 1] = _negotiate_hop(sock, 1, **neg)
+        if srv is not None:
+            hops[rank + 1] = _negotiate_hop(_accept(srv, connect_wait_s), 0, **neg)
+    except BaseException:
+        for g in hops.values():
+            g.close()
+        raise
+    finally:
+        if srv is not None:
+            srv.close()
+    return PipelineGroup(rank, world, hops)
 
 
 class _DistributedPatch:
