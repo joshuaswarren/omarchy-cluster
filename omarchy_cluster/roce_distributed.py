@@ -771,10 +771,15 @@ def _check_transport(transport, max_bytes):
 
 def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
                    gid_index, local_ip, timeout_s, shim_loader, pipelined,
-                   wire_bf16, bcast):
+                   wire_bf16, bcast, hello_wait_s=None):
     """Negotiate one 2-rank ``TensorDistributedGroup`` over an open bootstrap
     socket (``rank`` is the local role within the pair: 0 accepted, 1
-    connected). Closes the socket and any half-built channel on failure."""
+    connected). Closes the socket and any half-built channel on failure.
+
+    ``hello_wait_s`` bounds the handshake itself (default: ``timeout_s``,
+    the per-transfer data timeout). A chain hop needs the longer connect
+    window here: a downstream rank's hello lands as soon as its parent
+    listens, and the parent answers only after its own upstream hop is up."""
     if pipelined is None:
         pipelined = _tcp_pipelined_default()
     pipelined = bool(pipelined)
@@ -786,7 +791,7 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
     bcast = bool(bcast)
 
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    sock.settimeout(max(1.0, float(timeout_s)))
+    sock.settimeout(max(1.0, float(timeout_s if hello_wait_s is None else hello_wait_s)))
 
     if transport == "tcp":
         try:
@@ -1062,7 +1067,8 @@ def connect_pipeline_group(
     neg = {"transport": transport, "parallel": parallel, "max_bytes": max_bytes,
            "path_mtu": path_mtu, "gid_index": gid_index, "local_ip": local_ip,
            "timeout_s": timeout_s, "shim_loader": shim_loader,
-           "pipelined": pipelined, "wire_bf16": wire_bf16, "bcast": bcast}
+           "pipelined": pipelined, "wire_bf16": wire_bf16, "bcast": bcast,
+           "hello_wait_s": connect_wait_s}
     hops = {}
     srv = None
     try:

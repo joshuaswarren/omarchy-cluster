@@ -6,6 +6,7 @@ import math
 import socket
 import sys
 import threading
+import time
 import types
 
 import pytest
@@ -300,18 +301,23 @@ def test_closed_group_refuses_collectives():
         g0.all_sum(_f32([1.0, 2.0]))
 
 
-def _connect_chain(world, loaders=None, transports=None, max_bytes=512):
+def _connect_chain(world, loaders=None, transports=None, max_bytes=512,
+                   timeout_s=30.0, connect_wait_s=5.0, delays=None):
     """Bootstrap a `world`-rank pipeline group on loopback; hosts[r] is the
-    address rank r listens on for rank r+1 (the ring-hostfile shape)."""
+    address rank r listens on for rank r+1 (the ring-hostfile shape).
+    ``delays[r]`` holds rank r back that many seconds before it starts."""
     hosts = [["127.0.0.1:%d" % _free_port()] for _ in range(world)]
     outs = [{} for _ in range(world)]
 
     def run(r):
+        if delays and delays[r]:
+            time.sleep(delays[r])
         try:
             outs[r]["g"] = roce_distributed.connect_pipeline_group(
                 rank=r, world=world, hosts=hosts,
                 transport=(transports or ["auto"] * world)[r],
-                max_bytes=max_bytes, connect_wait_s=5.0,
+                max_bytes=max_bytes, timeout_s=timeout_s,
+                connect_wait_s=connect_wait_s,
                 shim_loader=(loaders or [None] * world)[r])
         except BaseException as e:  # noqa: BLE001
             outs[r]["err"] = e
@@ -321,6 +327,7 @@ def _connect_chain(world, loaders=None, transports=None, max_bytes=512):
         t.start()
     for t in threads:
         t.join(timeout=15.0)
+    assert not any(t.is_alive() for t in threads), "bootstrap hung"
     return outs
 
 
@@ -404,6 +411,22 @@ def test_pipeline_group_roce_strict_fails_when_any_hop_lacks_shim():
     assert s1.closed  # rank 1 tore down its good hop when its other hop failed
     outs[0]["g"].close()  # rank 0's hop came up; its peer's death surfaces on first use
     assert s0.closed
+
+
+def test_pipeline_group_survives_upstream_rank_starting_late():
+    """A leaf's hello starts as soon as its parent listens, but the parent
+    answers only after its own upstream hop is done. With rank 0 arriving
+    well past the 1 s data timeout the hello must still wait out the
+    connect window: every rank up, or none - never a zombie hop."""
+    outs = _connect_chain(3, transports=["tcp"] * 3, timeout_s=1.0,
+                          connect_wait_s=10.0, delays=[2.5, 0, 0])
+    assert all("err" not in o for o in outs), [o.get("err") for o in outs]
+    gs = [o["g"] for o in outs]
+    got = _run_all([lambda r=r: gs[r].all_gather(bytes([48 + r]) * 2)
+                    for r in range(3)])
+    assert [bytes(g) for g in got] == [b"001122"] * 3
+    for g in gs:
+        g.close()
 
 
 def test_pipeline_group_negotiates_bcast_and_wire_bf16_per_hop(monkeypatch):
