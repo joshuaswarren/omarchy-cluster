@@ -225,7 +225,7 @@ def _ring():
     return _rings[0]
 
 
-_turn = [0]
+_live = []  # (copy path, read) still loading, for picking the least-loaded copy
 
 
 def _copies(path):
@@ -236,16 +236,30 @@ def _copies(path):
     return [path] + [c for c in (os.path.join(r, name) for r in roots) if c != path and os.path.isfile(c)]
 
 
+def _least_loaded(copies):
+    """The copy with the fewest bytes still loading: a fast drive drains its share sooner and takes more of the next
+    reads, so unequal drives each run at their own speed instead of the slowest one's."""
+    _live[:] = [(p, r) for p, r in _live if not r.done()]
+    load = dict.fromkeys(copies, 0)
+    for p, r in _live:
+        if p in load:
+            load[p] += r.length
+    return min(copies, key=lambda p: load[p])
+
+
 def _queue(src, e):
-    """One expert part's read, started now; `.result()` returns its bytes. With mirrors, reads rotate across the
-    copies, so the expert parts of one chunk spread over every drive that holds the shard."""
+    """One expert part's read, started now; `.result()` returns its bytes. With mirrors, each read goes to the copy
+    with the least still loading, so one chunk's expert parts spread over every drive that holds the shard."""
     if isinstance(src, ExpertSource) and not os.environ.get("OMARCHY_EXPERT_HTTP_URL"):
         ring = _ring()
         if ring is not None:
             start, per = src._extent(e)
             copies = _copies(src.path)
-            _turn[0] += 1
-            return ring.read(copies[_turn[0] % len(copies)], start, per)
+            path = copies[0] if len(copies) == 1 else _least_loaded(copies)
+            read = ring.read(path, start, per)
+            if len(copies) > 1:
+                _live.append((path, read))
+            return read
     return _readers().submit(src.read_bytes, e)
 
 

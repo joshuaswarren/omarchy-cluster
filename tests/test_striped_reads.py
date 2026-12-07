@@ -1,4 +1,5 @@
-"""Mirrored shards: reads rotate across every copy of a shard and return what the shard itself holds."""
+"""Mirrored shards: reads spread across every copy of a shard, favour the copy with the least still loading, and return
+what the shard itself holds."""
 import json
 import os
 import random
@@ -18,7 +19,7 @@ def _shard(path, payload):
         f.write(struct.pack("<Q", len(header)) + header + payload)
 
 
-def test_reads_rotate_across_mirrors_and_return_the_shards_bytes(monkeypatch):
+def test_reads_spread_across_mirrors_and_return_the_shards_bytes(monkeypatch):
     here = os.path.dirname(__file__)  # O_DIRECT needs a real filesystem, not tmpfs
     roots = [os.path.join(here, "_stripe_%d" % i) for i in range(3)]
     payload = random.Random(5).randbytes(16 * 3 * 5000)
@@ -53,3 +54,19 @@ def test_reads_rotate_across_mirrors_and_return_the_shards_bytes(monkeypatch):
 def test_no_mirrors_reads_the_shard_itself(monkeypatch):
     monkeypatch.delenv("OMARCHY_EXPERT_MIRRORS", raising=False)
     assert experts._copies("/models/a/model.safetensors") == ["/models/a/model.safetensors"]
+
+
+class _Slow:
+    def __init__(self, length, done):
+        self.length, self._done = length, done
+
+    def done(self):
+        return self._done
+
+
+def test_the_copy_with_the_least_still_loading_takes_the_next_read(monkeypatch):
+    monkeypatch.setattr(experts, "_live", [("/fast/m", _Slow(100, True)), ("/slow/m", _Slow(100, False)),
+                                           ("/slow/m", _Slow(100, False)), ("/mid/m", _Slow(100, False))])
+    assert experts._least_loaded(["/slow/m", "/mid/m", "/fast/m"]) == "/fast/m"  # its read finished
+    assert [p for p, _ in experts._live] == ["/slow/m", "/slow/m", "/mid/m"]
+    assert experts._least_loaded(["/slow/m", "/mid/m"]) == "/mid/m"
