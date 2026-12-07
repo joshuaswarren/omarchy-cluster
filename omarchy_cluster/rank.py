@@ -237,7 +237,7 @@ def _sharded_load(model_ref, group, counts=None):
     # reads. It reads this at split time; the Muse adapter reads it at register time, above, so Muse keeps everything.
     os.environ.setdefault("MLX_OMARCHY_PIPELINE_PRUNE", "1")
     with _deep_tree_frames():
-        model, tokenizer = _pipeline_load(model_ref, group)
+        model, tokenizer = _pipeline_load(model_ref, group, counts)
     import mlx.core as mx
     local_streamed = int(getattr(getattr(model, "model", model), "omarchy_streamed_layers", 0))
     # Same collective as before, but each broadcast-capable rank lifts its
@@ -298,10 +298,11 @@ def _stream_short_layers(inner, model_ref):
     return n
 
 
-def _check_rank_files(path, n_layers, start, end):
+def _check_rank_files(path, n_layers, start, end, tables=True):
     """What mlx-lm 0.32's sharded_load checks before a split load: the index names every layer (by layer number, since
     sanitize can rename tensors; layers past the last are MTP layers, which sanitize drops), and this rank's shard files
-    are on disk. A lazy load with strict=False would otherwise run a missing tensor as its initial value."""
+    are on disk. A lazy load with strict=False would otherwise run a missing tensor as its initial value. `tables`
+    False: a pruned middle rank, which reads no embedding or head file."""
     import re
     with open(os.path.join(path, "model.safetensors.index.json")) as f:
         weight_map = json.load(f)["weight_map"]
@@ -311,7 +312,7 @@ def _check_rank_files(path, n_layers, start, end):
         layer = int(m.group(1)) if m else None
         if layer is not None:
             present.add(layer)
-        if layer is None or start <= layer < end:
+        if (layer is None and tables) or (layer is not None and start <= layer < end):
             files.add(name)
     missing = sorted(set(range(n_layers)) - present)
     if missing:
@@ -382,12 +383,47 @@ def _resolve_mtp_draft(model, num_draft_tokens=None):
     return draft, nd
 
 
-def _pipeline_load(model_ref, group):
+def _rank_shard_files(weight_map, counts, rank, pruned):
+    """The shard files rank `rank` reads under split `counts` (rank order, rank 0 runs the last layers): its layers'
+    files, plus the non-layer files (embedding, head, norms) unless the adapter prunes the tables off a middle rank
+    (MLX_OMARCHY_PIPELINE_PRUNE=1: rank 0 keeps the head, the last rank keeps the embedding)."""
+    import re
+    start = sum(counts[rank + 1:])
+    end = start + counts[rank]
+    tables = not (pruned and 0 < rank < len(counts) - 1)
+    files = set()
+    for key, name in weight_map.items():
+        m = re.search(r"(?:^|\.)layers\.(\d+)\.", key)
+        if m is None:
+            if tables:
+                files.add(name)
+        elif start <= int(m.group(1)) < end:
+            files.add(name)
+    return files
+
+
+def _rank_files_dir(path, files):
+    """A temporary directory with the model's json files and symlinks to `files` only. mlx-lm's lazy load opens every
+    shard in the directory for its header, so a rank whose other shards are absent or dangling links (the M5 Max:
+    its slice staged on NVMe, the rest symlinked into an unmounted NFS tree, 2026-12-07) loads from this instead."""
+    import tempfile
+    out = tempfile.mkdtemp(prefix="omarchy-rank-")
+    for name in os.listdir(path):
+        if name.endswith(".json"):
+            os.symlink(os.path.join(path, name), os.path.join(out, name))
+    for name in files:
+        os.symlink(os.path.join(path, name), os.path.join(out, name))
+    return out
+
+
+def _pipeline_load(model_ref, group, counts=None):
     """mlx-lm's sharded_load for a model on local disk, without its shard-file choice. Before mlx-lm 0.32 that choice
     looks the model's parameter names up in the index, so a checkpoint in its own tensor names (Ergo's released
     shards, renamed by sanitize) refuses to load. A local model needs no choice: the lazy load reads every file's
-    header, the split drops the other ranks' layers, and the eval reads only this rank's tensors. A hub id still goes
-    through sharded_load, which downloads only this rank's shards."""
+    header, the split drops the other ranks' layers, and the eval reads only this rank's tensors. With an explicit
+    split (`counts`) the lazy load sees only this rank's shard files, so the other ranks' files may be absent. A hub
+    id still goes through sharded_load, which downloads only this rank's shards."""
+    import shutil
     from pathlib import Path
 
     import mlx.core as mx
@@ -397,11 +433,20 @@ def _pipeline_load(model_ref, group):
     path = planner.find_model_path(model_ref)
     if not path or not os.path.isfile(os.path.join(path, "model.safetensors.index.json")):
         return sharded_load(model_ref, group, None)
-    model, config = load_model(Path(path), lazy=True, strict=False)
+    load_dir = path
+    if counts:
+        with open(os.path.join(path, "model.safetensors.index.json")) as f:
+            weight_map = json.load(f)["weight_map"]
+        pruned = os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") == "1"
+        load_dir = _rank_files_dir(path, _rank_shard_files(weight_map, counts, group.rank(), pruned))
+    # the lazy arrays read their files at eval, so the link directory lives until the parameters are evaluated
+    model, config = load_model(Path(load_dir), lazy=True, strict=False)
     from .roce_distributed import enable_pipeline_layers
     enable_pipeline_layers(model)
     model.model.pipeline(group)
-    _check_rank_files(path, len(model.model.layers), model.model.start_idx, model.model.end_idx)
+    _check_rank_files(path, len(model.model.layers), model.model.start_idx, model.model.end_idx,
+                      tables=not (os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") == "1"
+                                  and 0 < group.rank() < group.size() - 1))
     if _mtp_draft_tokens() > 0 and hasattr(model, "load_mtp"):
         # Every rank arms its hidden-state taps (the packed all_sum is lockstep)
         # and gets an mtp_draft shim; the draft head weights load on rank 0 only.
@@ -420,8 +465,12 @@ def _pipeline_load(model_ref, group):
         if (hasattr(model.model, "hyper_connection_mixer") and
                 prank < psize - 1 and not keep_mtp):
             model.model.embed_tokens = None
-    for chunk in _parameter_eval_chunks(tree_flatten(model.parameters())):
-        mx.eval(chunk)
+    try:
+        for chunk in _parameter_eval_chunks(tree_flatten(model.parameters())):
+            mx.eval(chunk)
+    finally:
+        if load_dir != path:
+            shutil.rmtree(load_dir, ignore_errors=True)
     tokenizer = load_tokenizer(Path(path), {"trust_remote_code": True}, eos_token_ids=config.get("eos_token_id"))
     mx.eval(mx.distributed.all_sum(mx.array(1.0), stream=mx.cpu))  # the same barrier sharded_load ends with
     return model, tokenizer
