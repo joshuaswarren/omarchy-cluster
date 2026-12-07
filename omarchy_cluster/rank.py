@@ -1015,13 +1015,15 @@ def rank1_worker(model_ref, engine, counts=None, dist_cfg=None, world=2):
                 print("rank 1 completed score job %s" % last_id, flush=True)
                 continue
             marks = [] if job.get("timing") else None
+            io_before = _expert_totals(model) if marks is not None else None
             parts = [r.text for r in _stream(
                 model, tokenizer, job["prompt"], job["max_tokens"], marks,
                 num_draft_tokens=job.get("num_draft_tokens"))]
             print("rank 1 completed job %s: text_sha256 %s" % (
                 last_id, hashlib.sha256("".join(parts).encode()).hexdigest()), flush=True)
             if marks is not None:
-                print("rank 1 job %s step_ms %s" % (last_id, json.dumps(_step_ms(marks))), flush=True)
+                print("rank 1 job %s step_ms %s expert_read %s" % (
+                    last_id, json.dumps(_step_ms(marks)), json.dumps(_expert_io(model, io_before))), flush=True)
     finally:
         cleanup()
 
@@ -1175,6 +1177,24 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
                 setattr(model, attr, fn)
         for name, op in saved.items():
             setattr(dist, name, op)
+
+
+def _expert_totals(model):
+    """(seconds waited, experts read, bytes read) of this rank's streamed experts so far; None when nothing streams."""
+    from . import experts
+    lm = getattr(model, "language_model", model)
+    caches = experts.expert_caches(getattr(getattr(lm, "model", lm), "layers", None) or [])
+    return experts.read_totals(caches) if caches else None
+
+
+def _expert_io(model, before):
+    """This rank's streamed-expert reads since `before` (an _expert_totals snapshot): experts read, megabytes, and wall
+    ms the forward waited on them, which splits a stage's time into expert I/O and the rest."""
+    now = _expert_totals(model)
+    if now is None or before is None:
+        return None
+    return {"reads": now[1] - before[1], "mb": round((now[2] - before[2]) / 1e6, 1),
+            "wait_ms": round(1000 * (now[0] - before[0]), 1)}
 
 
 def _step_ms(marks):
@@ -1386,6 +1406,7 @@ class Engine:
             self._published, self._fetched = time.perf_counter(), None
             self._cond.notify_all()
         response = None
+        io_before = _expert_totals(self.model) if timing else None
         parts = []
         draft_accepted = 0
         for response in _stream(self.model, self.tok, prompt, max_tokens, marks,
@@ -1423,6 +1444,7 @@ class Engine:
             res["poll_ms"] = round(1000 * (self._fetched - self._published), 1)
         if timing:
             res["step_ms"] = _step_ms(marks)
+            res["expert_read"] = _expert_io(self.model, io_before)
         if self._watch:
             with self._status_lock:
                 res["watch"] = json.loads(json.dumps(self._status["parts"]))

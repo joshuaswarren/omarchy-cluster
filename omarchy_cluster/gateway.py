@@ -353,7 +353,7 @@ class Gateway(BaseHTTPRequestHandler):
                       "total_tokens": res["prompt_tokens"] + res["completion_tokens"]},
             "timings": {"prefill_ms": res["prefill_ms"], "decode_ms": res["decode_ms"],
                         "tokens_per_s": res["tokps"],
-                        **{k: res[k] for k in ("poll_ms", "step_ms") if k in res},
+                        **{k: res[k] for k in ("poll_ms", "step_ms", "expert_read") if k in res},
                         **({"llama_server": res["raw_timings"]} if "raw_timings" in res else {})},
         }
         finish = res.get("finish_reason", "stop")

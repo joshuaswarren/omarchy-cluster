@@ -242,6 +242,23 @@ def _release(read):
         release()
 
 
+def expert_caches(layers):
+    """The ExpertCache of every streamed projection in `layers` (None marks a layer another rank holds)."""
+    out = []
+    for layer in layers:
+        switch = getattr(getattr(layer, "mlp", None), "switch_mlp", None)
+        for p in ("fc1", "fc2", "gate_proj", "up_proj", "down_proj"):
+            cache = getattr(getattr(switch, p, None), "cache", None)
+            if isinstance(cache, ExpertCache):
+                out.append(cache)
+    return out
+
+
+def read_totals(caches):
+    """(seconds waited, experts read, bytes read) summed over `caches`."""
+    return (sum(c.read_s for c in caches), sum(c.reads for c in caches), sum(c.read_bytes for c in caches))
+
+
 class ExpertCache:
     """The experts of one projection: the `capacity` most recently used as arrays, the rest read on demand. Experts
     `pin`ned from a route profile count against `capacity` but are never evicted. Used from the inference thread
