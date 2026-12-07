@@ -1,0 +1,5 @@
+host: Mac Studio M1 Ultra, macOS 26.6.2, internal SSD (Data volume), page cache purged before every arm (sudo -n purge)
+files: four Hugging Face blobs of 4-5 GB on the internal SSD
+MEDIAN pread x4      n=8 6489 MB/s (min 6162 max 6719), 190 CPU ms/GB
+MEDIAN mtlio pooled  n=8 6817 MB/s (min 2866 max 7091), 216 CPU ms/GB
+(the 2866 MB/s sample is the round-0 first MTLIO arm, which also creates the MTLIO queue)

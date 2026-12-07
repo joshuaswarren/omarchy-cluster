@@ -50,3 +50,18 @@ bytes are read, against the same window with a new buffer per read; same extents
 `results/pool-*.txt`. Tests: a released buffer serves the next read of its size and refuses release while in flight; a failed read keeps its buffer until the kernel has returned every chunk;
 expert arrays keep their bytes after their buffer is reused (eight `take`s share one buffer; with the release removed
 from `take`, eight buffers are taken and the test fails).
+
+## macOS: MTLIO (opt-in)
+
+`omarchy_cluster/mtlio.py` gives macOS the same read/result/release interface on a concurrent MTLIO queue into
+shared-storage MTLBuffers, reused by size; `mtlio_shim.m` is built with clang on first use. Expert streaming uses it
+only with `OMARCHY_EXPERT_MTLIO=1`. Mac Studio M1 Ultra, macOS 26.6.2, `mtlio_read_bench.py 64 4`, page cache purged
+before every arm, 8 experts in flight, A B B A, 8 samples per arm:
+
+| Drive | pread x4 (F_NOCACHE) | MTLIO, reused buffers |
+|---|---:|---:|
+| internal SSD | 6489 MB/s, 190 CPU ms/GB | 6817 MB/s (+5%), 216 CPU ms/GB |
+| external USB SSD | 815 MB/s, 223 CPU ms/GB | 814 MB/s, 224 CPU ms/GB |
+
+A 5% edge on the internal drive and parity on USB (the link is the bound) do not justify a compile step by default,
+so the pread pool stays the macOS default. `tests/test_mtlio.py` 4/4 on the Studio.

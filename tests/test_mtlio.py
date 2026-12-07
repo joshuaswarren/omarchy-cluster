@@ -68,6 +68,7 @@ def test_the_expert_cache_reads_through_mtlio_what_pread_reads(tmp_path, monkeyp
     path.write_bytes(struct.pack("<Q", len(header)) + header + payload)
     monkeypatch.delenv("OMARCHY_EXPERT_HTTP_URL", raising=False)
     monkeypatch.setattr(experts, "_rings", [])
+    monkeypatch.setenv("OMARCHY_EXPERT_MTLIO", "1")
     src = experts.ExpertSource(str(path), "layers.0.mlp.switch_mlp.fc1.weight")
     cache = experts.ExpertCache({"weight": src}, capacity=2)
     picks = [3, 15, 0, 7]

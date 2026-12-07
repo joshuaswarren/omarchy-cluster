@@ -223,7 +223,8 @@ def _ring():
                 ring = iobatch.IoRing()
         except OSError:  # io_uring disabled by the kernel (io_uring_disabled) or out of locked memory
             ring = None
-        if ring is None and sys.platform == "darwin" and not os.environ.get("OMARCHY_EXPERT_NO_MTLIO"):
+        # MTLIO only edges out the pread pool on macOS (+5% on an M1 Ultra) and needs clang at first use: opt in.
+        if ring is None and sys.platform == "darwin" and os.environ.get("OMARCHY_EXPERT_MTLIO") == "1":
             try:
                 from . import mtlio
                 if mtlio.available():

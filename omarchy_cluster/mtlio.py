@@ -4,7 +4,8 @@
 and returns at once; `result()` waits for that load and returns the bytes as a memoryview over the buffer's
 contents; `release()` hands the buffer back for the next read of its size. The loads run on a concurrent MTLIO queue,
 so every read issued before a wait is in flight together. The shim (`mtlio_shim.m`) is compiled on first use with
-the Command Line Tools' clang into the user cache; `available()` says whether that worked.
+the Command Line Tools' clang into the user cache; `available()` says whether that worked. Expert streaming uses it
+with OMARCHY_EXPERT_MTLIO=1.
 """
 import ctypes
 import hashlib
