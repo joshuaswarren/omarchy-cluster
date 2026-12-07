@@ -227,3 +227,31 @@ def test_two_streaming_ranks_on_one_node_need_the_override(monkeypatch, cluster,
     plan = cli._explicit_plan(serve_args("m", nodes="m2,studio,m2", split="3,2,3", no_fit_check=True))
     assert len(plan["stages"]) == 3
     assert "OVERRIDE: m2 streams experts on 2 ranks" in capsys.readouterr().out
+
+
+def test_rank_env_takes_one_rank_s_own_values(monkeypatch):
+    """--rank-env RANK:NAME=VALUE reaches that rank only, over the NAME=VALUE every rank gets: the M5 keeps 64
+    experts per layer resident while each of the two Spark ranks keeps 32."""
+    sent = []
+
+    class Reply:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b"{}"
+
+    monkeypatch.setattr(cli, "_read_local_token", lambda: "t")
+    monkeypatch.setattr(cli.client, "urlopen", lambda req, timeout: sent.append(json.loads(req.data)) or Reply())
+    env = ["OMARCHY_STREAM_MAX_PER_LAYER=32", "1:OMARCHY_STREAM_MAX_PER_LAYER=64", "0:X=a"]
+    args = serve_args("m", rank_env=env, engine_url="http://10.0.0.1:18031")
+    for r in (0, 1, 2):
+        cli._launch_rank_via_agent({"ip": "10.0.0.1"}, r, "m", "4,4,4", "[]", args, "Linux")
+    assert [s["env"] for s in sent] == [{"OMARCHY_STREAM_MAX_PER_LAYER": "32", "X": "a"},
+                                        {"OMARCHY_STREAM_MAX_PER_LAYER": "64"},
+                                        {"OMARCHY_STREAM_MAX_PER_LAYER": "32"}]
+    with pytest.raises(SystemExit, match="rank:NAME=VALUE"):
+        cli._launch_rank_via_agent({"ip": "10.0.0.1"}, 0, "m", "4", "[]", serve_args("m", rank_env=["x:Y=1"]), "Linux")

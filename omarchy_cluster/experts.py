@@ -36,10 +36,15 @@ class RouteProfile:
         self.calls = 0
 
     @classmethod
-    def from_env(cls):
+    def from_env(cls, rank=None):
+        """FILE from OMARCHY_ROUTE_PROFILE; a rank writes FILE.rank<N>.json so ranks sharing a host do not overwrite
+        each other."""
         path = os.environ.get("OMARCHY_ROUTE_PROFILE", "").strip()
         if not path:
             return None
+        if rank is not None:
+            stem, ext = os.path.splitext(path)
+            path = "%s.rank%d%s" % (stem, rank, ext)
         prof = cls(path)
         import atexit
         atexit.register(prof.flush)
@@ -478,13 +483,13 @@ def _names(index, i, projections):
     return got if all("weight" in parts and "scales" in parts for parts in got.values()) else None
 
 
-def stream_experts(layers, model_dir, weight_map, capacity, chunk):
+def stream_experts(layers, model_dir, weight_map, capacity, chunk, rank=None):
     """Replace the quantized expert projections of every held layer (None marks a layer another rank holds) by streamed
     ones reading from model_dir, each keeping `capacity` experts and reading at most `chunk` at a time. Layers without
     quantized routed experts are left as they are. Returns how many layers stream. Their resident expert arrays are
-    dropped unread, so a lazy load never reads them."""
+    dropped unread, so a lazy load never reads them. `rank` names this rank's route profile file."""
     cls, plan_cls, prefetched_shared_cls, fused_mlp_cls = _streamed_linear_class()
-    profile = RouteProfile.from_env()
+    profile = RouteProfile.from_env(rank)
     index = expert_index(weight_map)
     count = 0
     for i, layer in enumerate(layers):

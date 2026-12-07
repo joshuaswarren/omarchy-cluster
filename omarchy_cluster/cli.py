@@ -461,7 +461,7 @@ def _launch_rank_via_agent(node, rank, model, layers, hostfile_content, args, fa
                "engine_port": args.engine_port,
                "python": py,
                "pythonpath": pp,
-               "env": _name_values(getattr(args, "rank_env", None) or [], "--rank-env"),
+               "env": _rank_env(args, rank),
                "gpu_turn_minutes": args.gpu_turn if "macOS" not in (facts_os or "") else 0}
     if rank:
         payload["engine_url"] = args.engine_url
@@ -501,6 +501,21 @@ def _name_values(items, option):
             sys.exit("%s wants NAME=VALUE, got %r" % (option, item))
         out[name] = value
     return out
+
+
+def _rank_env(args, rank):
+    """--rank-env NAME=VALUE goes to every rank, RANK:NAME=VALUE to that rank only and over the shared value: two
+    streaming ranks on one node keep different expert counts resident."""
+    shared, own = {}, {}
+    for name, value in _name_values(getattr(args, "rank_env", None), "--rank-env").items():
+        head, sep, bare = name.partition(":")
+        if not sep:
+            shared[name] = value
+        elif not head.isdecimal() or not bare:
+            sys.exit("--rank-env wants NAME=VALUE or rank:NAME=VALUE, got %r" % name)
+        elif int(head) == rank:
+            own[bare] = value
+    return {**shared, **own}
 
 
 def _answers(ip, port):
@@ -563,8 +578,7 @@ def _explicit_plan(args):
         # a rank of a pipeline streams the routed experts it cannot hold (rank._stream_short_layers), beside the tables
         # it holds (the rank prunes with MLX_OMARCHY_PIPELINE_PRUNE=1 by default); one rank does not stream
         if len(names) > 1:
-            env = _name_values(getattr(args, "rank_env", None), "--rank-env")
-            prune = env.get("MLX_OMARCHY_PIPELINE_PRUNE", "1") == "1"  # the rank's default (_sharded_load)
+            prune = _rank_env(args, r).get("MLX_OMARCHY_PIPELINE_PRUNE", "1") == "1"  # the rank's default
             cap = planner.stage_cap(free - planner.table_bytes(info, r, len(names), prune) / 0.9, info, args.ctx)
         else:
             cap = planner.max_layers(free, info, args.ctx)
@@ -1476,8 +1490,9 @@ def main(argv=None):
                    help="python with mlx on Linux ranks (default: each node's agent picks its own)")
     p.add_argument("--rank-pythonpath", default=None,
                    help="extra PYTHONPATH entry for ranks (e.g. mlx-lm pkg dir)")
-    p.add_argument("--rank-env", action="append", default=[], metavar="NAME=VALUE",
-                   help="environment variable set for every rank (repeatable), for example MLX_DISABLE_COMPILE=1")
+    p.add_argument("--rank-env", action="append", default=[], metavar="[RANK:]NAME=VALUE",
+                   help="environment variable set for every rank, or with RANK: for that rank only (repeatable), for "
+                        "example MLX_DISABLE_COMPILE=1 or 1:OMARCHY_STREAM_MAX_PER_LAYER=64")
     p.add_argument("--gpu-turn", type=int, default=0, metavar="MINUTES",
                    help="wrap Linux ranks in ~/bin/gpu-turn, an optional site-specific "
                         "GPU queue wrapper (off by default)")
