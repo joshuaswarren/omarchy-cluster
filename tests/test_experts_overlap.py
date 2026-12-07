@@ -244,3 +244,33 @@ def test_route_profile_path_carries_the_rank(tmp_path, monkeypatch):
     monkeypatch.setenv("OMARCHY_ROUTE_PROFILE", str(tmp_path / "route.json"))
     assert experts.RouteProfile.from_env(rank=2).path == str(tmp_path / "route.rank2.json")
     assert experts.RouteProfile.from_env().path == str(tmp_path / "route.json")
+
+
+def test_pinned_experts_stay_held_under_lru_pressure():
+    """A profile-pinned expert is read once and never evicted; the other slots stay LRU (G3, 2026-12-07: with the
+    route profile's top experts pinned, 32 slots hit 0.73-0.78 of picks against 0.64 for LRU alone)."""
+    from omarchy_cluster import experts
+
+    class _FakeSource:
+        def __init__(self):
+            self.calls = []
+
+        def _open(self):
+            return None
+
+        def read_bytes(self, e):
+            self.calls.append(e)
+            return bytes([e] * 4)
+
+        def to_array(self, raw):
+            return raw
+
+    src = _FakeSource()
+    cache = experts.ExpertCache({"weight": src}, capacity=3)
+    cache.pin([7, 9, 5])  # a quarter of the slots, at least one, stays LRU: 2 of 3 pin
+    assert cache.pinned == {7, 9} and cache.reads == 2
+    for e in (1, 2, 3, 4):
+        cache.take(e)
+    cache.get_many([6, 8])
+    assert {7, 9} <= set(cache.held) and len(cache.held) == 3
+    assert cache.take(7) == (bytes([7] * 4),) and src.calls.count(7) == 1

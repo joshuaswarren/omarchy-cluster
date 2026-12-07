@@ -243,13 +243,15 @@ def _release(read):
 
 
 class ExpertCache:
-    """The experts of one projection: the `capacity` most recently used as arrays, the rest read on demand. Used from
-    the inference thread only: `_inflight` has no lock."""
+    """The experts of one projection: the `capacity` most recently used as arrays, the rest read on demand. Experts
+    `pin`ned from a route profile count against `capacity` but are never evicted. Used from the inference thread
+    only: `_inflight` has no lock."""
 
     def __init__(self, sources, capacity):
         self.sources = sources  # {"weight": ExpertSource, "scales": ..., optional "biases": ...}
         self.capacity = capacity
         self.held = OrderedDict()
+        self.pinned = set()
         self.reads = 0
         self.read_bytes = 0
         self.read_s = 0.0  # wall time the caller waited on reads and copies (omarchy-cluster bench reports it)
@@ -257,6 +259,18 @@ class ExpertCache:
 
     def _keys(self):
         return [k for k in ("weight", "scales", "biases") if k in self.sources]
+
+    def _evict(self):
+        while len(self.held) > self.capacity:
+            del self.held[next(e for e in self.held if e not in self.pinned)]
+
+    def pin(self, experts):
+        """Read `experts` (hottest first) now and hold them for good. A quarter of the slots, at least one, stays LRU:
+        replaying the 2026-12-07 Ergo route profile, 32 slots hit 0.73 of picks this way, 0.78 all pinned and 0.64
+        all LRU; the LRU share is kept for the locality a sampled replay cannot show."""
+        top = list(dict.fromkeys(experts))[:max(self.capacity - max(self.capacity // 4, 1), 0)]
+        self.get_many(top)
+        self.pinned.update(top)
 
     def touch(self, experts):
         """Mark already-held experts in this chunk as recently used so earlier misses in the chunk cannot evict them."""
@@ -298,8 +312,7 @@ class ExpertCache:
         self.reads += 1
         self.held[e] = parts
         self.held.move_to_end(e)
-        while len(self.held) > self.capacity:
-            self.held.popitem(last=False)
+        self._evict()
         return parts
 
     def get(self, e):
@@ -331,8 +344,7 @@ class ExpertCache:
         for e in experts:
             self.held[e] = parts[e]
             self.held.move_to_end(e)
-        while len(self.held) > self.capacity:
-            self.held.popitem(last=False)
+        self._evict()
         return [parts[e] for e in experts]
 
 
@@ -530,9 +542,16 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk, rank=None):
     """Replace the quantized expert projections of every held layer (None marks a layer another rank holds) by streamed
     ones reading from model_dir, each keeping `capacity` experts and reading at most `chunk` at a time. Layers without
     quantized routed experts are left as they are. Returns how many layers stream. Their resident expert arrays are
-    dropped unread, so a lazy load never reads them. `rank` names this rank's route profile file."""
+    dropped unread, so a lazy load never reads them. `rank` names this rank's route profile file.
+    OMARCHY_EXPERT_PIN=FILE, a route profile from an earlier run, pins each layer's most picked experts at load."""
     cls, plan_cls, prefetched_shared_cls, fused_mlp_cls = _streamed_linear_class()
     profile = RouteProfile.from_env(rank)
+    pin_path = os.environ.get("OMARCHY_EXPERT_PIN", "").strip()
+    hot = {}
+    if pin_path:
+        with open(pin_path) as f:
+            hot = {int(i): sorted((e for e, n in enumerate(row["counts"]) if n), key=lambda e: -row["counts"][e])
+                   for i, row in json.load(f)["layers"].items()}
     index = expert_index(weight_map)
     count = 0
     for i, layer in enumerate(layers):
@@ -553,6 +572,8 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk, rank=None):
             sources = {part: ExpertSource(os.path.join(model_dir, weight_map[name]), name, as_uint32=part == "weight")
                        for part, name in parts.items()}
             caches[p] = ExpertCache(sources, capacity)
+            if hot.get(i):
+                caches[p].pin(hot[i])
         ordered = [p for p in PROJECTIONS if p in caches]
         # the projections of this switch route the same picks: build the tables once
         plan = plan_cls(layer=i, profile=profile, n_experts=int(getattr(switch, ordered[0]).scales.shape[0]))
