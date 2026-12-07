@@ -207,7 +207,7 @@ def memory_budget_bytes():
     The rank budgets layers and streamed experts against this."""
     limits = [memory_free_bytes(), gpu_client_budget_bytes(), vulkan_heap_budget_bytes()]
     explicit = os.environ.get("OMARCHY_MEMORY_BUDGET_BYTES", "").strip()
-    if explicit.isdigit():
+    if explicit.isdecimal():
         limits.append(int(explicit))
     return min(b for b in limits if b is not None)
 

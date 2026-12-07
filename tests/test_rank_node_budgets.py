@@ -61,7 +61,7 @@ def test_memory_budget_takes_an_explicit_cap_for_ranks_that_share_a_node(monkeyp
     assert facts.memory_budget_bytes() == 57 * 1024**3
     monkeypatch.setenv("OMARCHY_MEMORY_BUDGET_BYTES", str(200 * 1024**3))
     assert facts.memory_budget_bytes() == 115 * 1024**3
-    monkeypatch.setenv("OMARCHY_MEMORY_BUDGET_BYTES", "lots")
+    monkeypatch.setenv("OMARCHY_MEMORY_BUDGET_BYTES", "\u00b2")
     assert facts.memory_budget_bytes() == 115 * 1024**3
 
 
