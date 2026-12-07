@@ -1159,3 +1159,38 @@ def test_raise_nofile_handles_negative_rlim_infinity(monkeypatch):
     monkeypatch.setitem(sys.modules, "resource", fake_resource(-1, -1))
     assert rank._raise_nofile() == 8192
     assert calls == []
+
+
+def _index(tmp_path, weight_map):
+    (tmp_path / "config.json").write_text('{"model_type": "ergo"}')
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+
+
+def test_rank_shard_files_selects_this_ranks_layers_and_tables():
+    wm = {"tok_embeddings.weight": "s1", "output.weight": "s1", "layers.0.w": "s2", "layers.1.w": "s3",
+          "layers.2.w": "s4", "layers.3.w": "s4", "layers.4.w": "s5"}
+    # rank order: rank 0 runs the last layers; counts (2, 2, 1) -> rank 1 holds layers 1-2
+    assert rank._rank_shard_files(wm, (2, 2, 1), 1, pruned=True) == {"s3", "s4"}
+    assert rank._rank_shard_files(wm, (2, 2, 1), 1, pruned=False) == {"s1", "s3", "s4"}
+    assert rank._rank_shard_files(wm, (2, 2, 1), 0, pruned=True) == {"s1", "s4", "s5"}  # head rank keeps the tables
+    assert rank._rank_shard_files(wm, (2, 2, 1), 2, pruned=True) == {"s1", "s2"}  # embed rank too
+
+
+def test_rank_files_dir_links_only_this_ranks_shards(tmp_path):
+    """The M5 Max, 2026-12-07: a rank with layers 27-36 staged locally and the other 42 shards as symlinks into an
+    unmounted NFS tree died in load_model opening shard 8 (the lazy load reads every file's header). The rank
+    loads from a directory that holds its json files and only the shards it needs."""
+    wm = {"tok_embeddings.weight": "s1", "layers.0.w": "s2", "layers.1.w": "s3", "layers.2.w": "s4"}
+    _index(tmp_path, wm)
+    for n in ("s1", "s3", "s4"):
+        (tmp_path / n).write_bytes(b"x")
+    (tmp_path / "s2").symlink_to(tmp_path / "gone" / "s2")  # dangling, like /mnt/qnap unmounted
+    out = rank._rank_files_dir(str(tmp_path), {"s3", "s4"})
+    try:
+        names = sorted(os.listdir(out))
+        assert names == ["config.json", "model.safetensors.index.json", "s3", "s4"]
+        assert os.path.isfile(os.path.join(out, "s3")) and os.path.islink(os.path.join(out, "s3"))
+    finally:
+        import shutil
+        shutil.rmtree(out)
+    assert (tmp_path / "s3").exists()  # the real shard is untouched
