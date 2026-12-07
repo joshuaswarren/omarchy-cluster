@@ -244,6 +244,52 @@ def test_agent_roce_send_sends_with_shim(kv_agent, monkeypatch, tmp_path):
     assert bytes(rx.wire[head:head + len(payload_bytes)]) == payload_bytes
 
 
+def test_agent_roce_go_never_sends_through_a_shim_the_reaper_closed(kv_agent, monkeypatch, tmp_path):
+    """The TTL reaper may run between any two acquisitions of roce_lock: a go must either send on a live link or
+    refuse, never write through the shim the reaper just closed."""
+    url, kv_dir = kv_agent
+    open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"payload")
+    tx, rx = _pair_links()
+    closed = []
+    sent_after_close = []
+    real_close, real_write = tx.close, tx.post_write_to
+    monkeypatch.setattr(tx, "close", lambda: (closed.append(True), real_close())[1])
+    monkeypatch.setattr(tx, "post_write_to",
+                        lambda *a, **k: (sent_after_close.append(True) if closed else None, real_write(*a, **k))[1])
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: tx)
+    rx_link = roce_transport.RoceLink(rx, "receiver", local_ip="169.254.162.106")
+    with _post_roce(url, {"name": "slot.bin", "sender_ip": "169.254.162.106", **rx_link.info}) as r:
+        rx_link.connect(json.loads(r.read()))
+
+    real_lock = agent.Handler.roce_lock
+
+    class ReapBeforeThirdEntry:
+        """Expires every armed link just before the go's third lock entry: the window a split lookup/send leaves."""
+        entries = 0
+
+        def __enter__(self):
+            ReapBeforeThirdEntry.entries += 1
+            if ReapBeforeThirdEntry.entries == 3:
+                for name in list(agent.Handler.roce_armed):
+                    agent.Handler.roce_armed.pop(name)[0].close()
+            return real_lock.__enter__()
+
+        def __exit__(self, *exc):
+            return real_lock.__exit__(*exc)
+
+    monkeypatch.setattr(agent.Handler, "roce_lock", ReapBeforeThirdEntry())
+    th = threading.Thread(target=rx_link.recv_file, args=(str(tmp_path / "out.bin"), 5.0), daemon=True)
+    th.start()
+    try:
+        with _post_roce(url, {"name": "slot.bin", "go": True, **rx_link.info}, path="/v1/roce-go") as r:
+            assert json.loads(r.read())["bytes"] == len(b"payload")
+    except urllib.error.HTTPError:
+        pass
+    th.join(6.0)
+    assert not sent_after_close
+    agent.Handler.roce_armed.clear()
+
+
 def test_agent_roce_send_bad_name_is_400(kv_agent):
     url, _kv = kv_agent
     with pytest.raises(urllib.error.HTTPError) as e:
