@@ -42,6 +42,19 @@ def test_a_range_outside_the_file_fails_by_name(blob):
     q.close()
 
 
+def test_a_load_with_no_command_buffer_fails_and_returns_its_buffer(blob, monkeypatch):
+    path, _ = blob
+    q = mtlio.MtlQueue(pool_bytes=1 << 20)
+    monkeypatch.setattr(q, "_lib", type("NoBuffers", (), {"__getattr__": lambda self, n: getattr(mtlio._lib(), n),
+                                                          "mtlio_load": staticmethod(lambda *a: None)})())
+    r = q.read(path, 0, 8192)
+    with pytest.raises(OSError):
+        r.result()
+    assert q._free_bytes == 8192
+    monkeypatch.undo()
+    q.close()
+
+
 def test_a_released_buffer_serves_the_next_read_of_its_size(blob):
     path, data = blob
     q = mtlio.MtlQueue(pool_bytes=1 << 20)

@@ -73,8 +73,12 @@ class MtlRead:
         self.queue, self.offset, self.length = queue, offset, length
         self.error = None
         self._buffer, self._contents = queue._take(length)
-        self._cb = queue._lib.mtlio_load(queue._ctx, file, self._buffer, length, offset)
+        self._cb = queue._lib.mtlio_load(ctypes.byref(queue._ctx), file, self._buffer, length, offset)
         self._released = False
+        if not self._cb:  # the queue gave no command buffer (device lost): nothing was loaded
+            self.error = "MTLIO returned no command buffer"
+            self._released = True
+            queue._give(self._buffer, self._contents, length)
 
     def done(self):
         return self._cb is None or bool(self.queue._lib.mtlio_done(self._cb))
