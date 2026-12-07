@@ -274,3 +274,33 @@ def test_pinned_experts_stay_held_under_lru_pressure():
     cache.get_many([6, 8])
     assert {7, 9} <= set(cache.held) and len(cache.held) == 3
     assert cache.take(7) == (bytes([7] * 4),) and src.calls.count(7) == 1
+
+
+def test_a_request_reports_this_rank_s_expert_read_wait():
+    """Each stage of the 2026-12-07 Ergo run took ~65 ms a layer, but nothing said how much of it was waiting on
+    expert reads. A timed request now reports the rank's reads, megabytes and wait for that request alone."""
+    from types import SimpleNamespace
+    from omarchy_cluster import experts, rank
+
+    class _FakeSource:
+        def _open(self):
+            return None
+
+        def read_bytes(self, e):
+            return bytes(1_000_000)
+
+        def to_array(self, raw):
+            return raw
+
+    cache = experts.ExpertCache({"weight": _FakeSource()}, capacity=2)
+    switch = SimpleNamespace(fc1=SimpleNamespace(cache=cache), fc2=SimpleNamespace(cache=None))
+    layer = SimpleNamespace(mlp=SimpleNamespace(switch_mlp=switch))
+    model = SimpleNamespace(model=SimpleNamespace(layers=[None, layer]))
+    cache.take(1)
+    before = rank._expert_totals(model)
+    cache.take(2)
+    cache.take(2)
+    cache.take(3)
+    got = rank._expert_io(model, before)
+    assert got["reads"] == 2 and got["mb"] == 2.0 and got["wait_ms"] >= 0
+    assert rank._expert_totals(SimpleNamespace(model=SimpleNamespace(layers=[None]))) is None

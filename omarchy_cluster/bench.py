@@ -14,6 +14,8 @@ import os
 import statistics
 import time
 
+from .experts import expert_caches, read_totals
+
 STAGE_KEYS = ("prompt", "decode")
 # Exchanges a served token makes per stage boundary: the activation to the next stage, the forward's all_gather of the
 # hidden state (the Ergo class), and rank 0 sharing the sampled token (rank._share_token).
@@ -45,22 +47,6 @@ def combine(stages, hop_ms=0.0):
             "decode_read_share": sum(s["decode_read_s_per_token"] for s in stages) / decode}
 
 
-def _expert_caches(layers):
-    from .experts import ExpertCache
-    out = []
-    for layer in layers:
-        switch = getattr(getattr(layer, "mlp", None), "switch_mlp", None)
-        for p in ("fc1", "fc2", "gate_proj", "up_proj", "down_proj"):
-            cache = getattr(getattr(switch, p, None), "cache", None)
-            if isinstance(cache, ExpertCache):
-                out.append(cache)
-    return out
-
-
-def _read_totals(caches):
-    return (sum(c.read_s for c in caches), sum(c.reads for c in caches), sum(c.read_bytes for c in caches))
-
-
 def run(layers, caches, hidden, prompt, decode, seed=0, mask="causal"):
     """Time `prompt` hidden states through the layers in one forward, then `decode` single-token steps; `caches` are the
     KV caches. Decode reports the median step and the median step's read time. The prefill includes first-call kernel
@@ -68,7 +54,7 @@ def run(layers, caches, hidden, prompt, decode, seed=0, mask="causal"):
     import mlx.core as mx
     if decode < 1 or prompt < 1:
         raise ValueError("prompt and decode need at least one token")
-    streamed = _expert_caches(layers)
+    streamed = expert_caches(layers)
     key = mx.random.key(seed)
     dtype = mx.float32
 
@@ -80,22 +66,22 @@ def run(layers, caches, hidden, prompt, decode, seed=0, mask="causal"):
 
     x = mx.random.normal((1, prompt, hidden), key=key).astype(dtype)
     mx.eval(x)
-    r0 = _read_totals(streamed)
+    r0 = read_totals(streamed)
     t = time.perf_counter()
     out = forward(x, mask if prompt > 1 else None)
     prefill_s = time.perf_counter() - t
-    r1 = _read_totals(streamed)
+    r1 = read_totals(streamed)
     steps, step_reads, checksum = [], [], float(mx.sum(out.astype(mx.float32)).item())
     for i in range(decode):
         x = mx.random.normal((1, 1, hidden), key=mx.random.key(seed + 1 + i)).astype(dtype)
         mx.eval(x)
-        before = _read_totals(streamed)[0]
+        before = read_totals(streamed)[0]
         t = time.perf_counter()
         out = forward(x, None)
         steps.append(time.perf_counter() - t)
-        step_reads.append(_read_totals(streamed)[0] - before)
+        step_reads.append(read_totals(streamed)[0] - before)
         checksum += float(mx.sum(out.astype(mx.float32)).item())
-    r2 = _read_totals(streamed)
+    r2 = read_totals(streamed)
     step = statistics.median(steps)
     return {"layers": len(layers), "prompt": prompt, "decode": decode, "prefill_s": prefill_s,
             "prefill_tok_s": prompt / prefill_s, "decode_s_per_token": step, "decode_tok_s": 1.0 / step,
@@ -228,6 +214,6 @@ def stage(model_dir, split, rank_index, prompt=64, decode=8, seed=0, free_gb=Non
     if len(caches) != len(layers):
         raise RuntimeError("make_cache gave %d caches for %d held layers" % (len(caches), len(layers)))
     if cold:
-        drop_page_cache(sorted({c.sources[k].path for c in _expert_caches(layers) for k in c.sources}))
+        drop_page_cache(sorted({c.sources[k].path for c in expert_caches(layers) for k in c.sources}))
     out = run(layers, caches, model.args.hidden_size, prompt, decode, seed)
     return dict(out, mode="model", rank=rank_index, split=list(split), load_s=load_s)
