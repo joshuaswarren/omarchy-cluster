@@ -220,7 +220,7 @@ def test_route_profile_counts_picks_per_layer_and_flushes(tmp_path, monkeypatch)
     """OMARCHY_ROUTE_PROFILE=FILE: every routing call adds its picks to a per-layer histogram; flush writes one
     JSON object per layer with the counts and the number of routed tokens, so a decode run yields the expert
     hit CDF that decides which experts stay resident (G3 speed plan, 2026-12-07)."""
-    import numpy as np
+    np = pytest.importorskip("numpy")
     from omarchy_cluster import experts
     out = tmp_path / "route.json"
     monkeypatch.setenv("OMARCHY_ROUTE_PROFILE", str(out))
