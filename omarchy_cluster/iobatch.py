@@ -1,0 +1,231 @@
+"""File reads on one io_uring: submit and return, finish when the bytes are needed.
+
+The shape follows MiniMax MFlashKV's IoBatch: one queue per link, a request names a byte range and the caller keeps the
+buffer, `submit` issues what fits in the queue and returns so other work can run, and finishing a read reaps its
+completions and issues the rest. Every read carries its own status. MFlashKV's accelerator rings a remote NVMe queue
+itself; here the CPU drives a kernel ring, because Apple's NVMe controller sits behind a coprocessor the GPU cannot
+reach, and on unified memory the page the kernel reads into is the page the GPU reads.
+
+Each read is split into chunks of at most `chunk` bytes so one expert keeps several commands in the device queue. With
+`direct` the file is opened O_DIRECT: the kernel reads the 4 KiB-aligned span around the range straight into the
+read's own page-aligned buffer, and the page cache is left alone. Needs liburing's FFI library (liburing 2.4 or
+newer); `available()` says whether it loaded.
+"""
+import ctypes
+import ctypes.util
+import errno
+import enum
+import mmap
+import os
+import threading
+from collections import deque
+
+ALIGN = 4096
+# A whole expert projection read as one command waits on one queue slot; 1 MiB is the Apple NVMe's max_sectors_kb.
+CHUNK = 1 << 20
+DEPTH = 64
+
+
+class Status(enum.Enum):
+    PENDING = "pending"
+    SUCCESS = "success"
+    IO_ERROR = "io_error"
+    NOT_COMPLETED = "not_completed"
+
+
+_lib_cache = []
+
+
+def _lib():
+    if not _lib_cache:
+        lib = None
+        for name in ("liburing-ffi.so.2", ctypes.util.find_library("uring-ffi")):
+            if not name:
+                continue
+            try:
+                lib = ctypes.CDLL(name, use_errno=True)
+                break
+            except OSError:
+                continue
+        if lib is not None:
+            p, i, u32, u64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_uint64
+            lib.io_uring_queue_init.argtypes = [u32, p, u32]
+            lib.io_uring_queue_exit.argtypes = [p]
+            lib.io_uring_get_sqe.argtypes = [p]
+            lib.io_uring_get_sqe.restype = p
+            lib.io_uring_prep_read.argtypes = [p, i, p, u32, u64]
+            lib.io_uring_sqe_set_data64.argtypes = [p, u64]
+            lib.io_uring_submit.argtypes = [p]
+            lib.io_uring_submit_and_wait.argtypes = [p, u32]
+            lib.io_uring_peek_cqe.argtypes = [p, ctypes.POINTER(p)]
+            lib.io_uring_cqe_seen.argtypes = [p, p]
+            lib.io_uring_cqe_get_data64.argtypes = [p]
+            lib.io_uring_cqe_get_data64.restype = u64
+        _lib_cache.append(lib)
+    return _lib_cache[0]
+
+
+def available():
+    return _lib() is not None
+
+
+class _Cqe(ctypes.Structure):
+    _fields_ = [("user_data", ctypes.c_uint64), ("res", ctypes.c_int32), ("flags", ctypes.c_uint32)]
+
+
+class Read:
+    """One byte range of one file. `view()` is the range once `status` is SUCCESS; `error` names a failure."""
+
+    def __init__(self, ring, fd, offset, length, direct):
+        self.ring, self.offset, self.length = ring, offset, length
+        start = offset & ~(ALIGN - 1) if direct else offset
+        end = (offset + length + ALIGN - 1) & ~(ALIGN - 1) if direct else offset + length
+        self._start, self._skip = start, offset - start
+        self._buf = mmap.mmap(-1, max(end - start, ALIGN))
+        self._addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
+        self._fd, self._direct = fd, direct
+        self._open = 0  # chunks issued or queued and not yet complete
+        self.status = Status.PENDING
+        self.error = None
+        self._chunks = [(o, min(ring.chunk, end - o)) for o in range(start, end, ring.chunk)]
+
+    def view(self):
+        return memoryview(self._buf)[self._skip:self._skip + self.length]
+
+    def result(self):
+        """The range's bytes as a memoryview; waits for this read only, issuing queued chunks meanwhile."""
+        self.ring.finish(self)
+        if self.status is not Status.SUCCESS:
+            raise OSError(self.error or "read of %d bytes at %d did not complete" % (self.length, self.offset))
+        return self.view()
+
+    def done(self):
+        return self.status is not Status.PENDING
+
+
+class IoRing:
+    """One io_uring and the reads queued on it. Thread-safe: one lock covers the ring and its bookkeeping."""
+
+    def __init__(self, depth=DEPTH, chunk=CHUNK, direct=True):
+        lib = _lib()
+        if lib is None:
+            raise OSError("liburing-ffi is not installed")
+        if chunk % ALIGN:
+            raise ValueError("chunk must be a multiple of %d" % ALIGN)
+        self.depth, self.chunk, self.direct = depth, chunk, direct
+        self._lib = lib
+        # struct io_uring is opaque here; 216 bytes in liburing 2.15 on LP64, so a page leaves room for growth.
+        self._ring = ctypes.create_string_buffer(4096)
+        rc = lib.io_uring_queue_init(depth, self._ring, 0)
+        if rc < 0:
+            raise OSError(-rc, "io_uring_queue_init: " + os.strerror(-rc))
+        self._fds = {}
+        self._queued = deque()  # (read, file offset, bytes) not yet in the ring
+        self._inflight = {}  # user_data -> (read, file offset, bytes)
+        self._next = 1
+        self._lock = threading.RLock()
+
+    def close(self):
+        with self._lock:
+            if self._ring is not None:
+                while self._inflight:  # the kernel still writes into those reads' buffers
+                    self._reap(True)
+                self._lib.io_uring_queue_exit(self._ring)
+                self._ring = None
+            for fd, _ in self._fds.values():
+                os.close(fd)
+            self._fds.clear()
+
+    def _fd(self, path):
+        """The file's descriptor and whether it is O_DIRECT: a filesystem that refuses O_DIRECT (tmpfs) reads buffered."""
+        got = self._fds.get(path)
+        if got is None:
+            try:
+                got = (os.open(path, os.O_RDONLY | os.O_DIRECT), True) if self.direct else None
+            except OSError as e:
+                if e.errno != errno.EINVAL:
+                    raise
+            got = self._fds[path] = got or (os.open(path, os.O_RDONLY), False)
+        return got
+
+    def read(self, path, offset, length):
+        """Queue one range and issue what fits; returns at once."""
+        with self._lock:
+            fd, direct = self._fd(path)
+            r = Read(self, fd, offset, length, direct)
+            r._open = len(r._chunks)
+            self._queued.extend((r, o, n) for o, n in r._chunks)
+            self._issue()
+            return r
+
+    def _issue(self):
+        lib, issued = self._lib, 0
+        while self._queued and len(self._inflight) < self.depth:
+            r, off, n = self._queued.popleft()
+            if r.status is not Status.PENDING:
+                continue
+            sqe = lib.io_uring_get_sqe(self._ring)
+            if not sqe:
+                self._queued.appendleft((r, off, n))
+                break
+            lib.io_uring_prep_read(sqe, r._fd, r._addr + (off - r._start), n, off)
+            tag = self._next
+            self._next += 1
+            lib.io_uring_sqe_set_data64(sqe, tag)
+            self._inflight[tag] = (r, off, n)
+            issued += 1
+        if issued:
+            rc = lib.io_uring_submit(self._ring)
+            if rc < 0:
+                raise OSError(-rc, "io_uring_submit: " + os.strerror(-rc))
+
+    def _reap(self, wait):
+        lib = self._lib
+        cqe = ctypes.c_void_p()
+        if wait:
+            # Submits whatever a failed io_uring_submit left in the SQ before waiting, so a tag in _inflight always
+            # has its command in the kernel; a submit the kernel keeps refusing raises here instead of waiting forever.
+            rc = -errno.EINTR
+            while rc == -errno.EINTR:
+                rc = lib.io_uring_submit_and_wait(self._ring, 1)
+            if rc < 0:
+                raise OSError(-rc, "io_uring_submit_and_wait: " + os.strerror(-rc))
+        rc = lib.io_uring_peek_cqe(self._ring, ctypes.byref(cqe))
+        while rc == 0 and cqe.value:
+            c = _Cqe.from_address(cqe.value)
+            tag, res = c.user_data, c.res
+            lib.io_uring_cqe_seen(self._ring, cqe)
+            r, off, n = self._inflight.pop(tag)
+            if r.status is Status.PENDING:
+                if res < 0:
+                    r.status, r.error = Status.IO_ERROR, "read at %d: %s" % (off, os.strerror(-res))
+                elif res < n and off + res < r.offset + r.length:
+                    # Zero bytes, or an O_DIRECT read stopping inside a block, is the end of the file.
+                    if res == 0 or (r._direct and (off + res) % ALIGN):
+                        r.status, r.error = Status.IO_ERROR, "end of file at %d" % (off + res)
+                    else:  # a short read on the block grid: issue the rest
+                        self._queued.appendleft((r, off + res, n - res))
+                        r._open += 1
+                r._open -= 1
+                if r.status is Status.PENDING and r._open == 0:
+                    r.status = Status.SUCCESS
+            rc = lib.io_uring_peek_cqe(self._ring, ctypes.byref(cqe))
+        if rc < 0 and rc != -errno.EAGAIN:  # EAGAIN: nothing more to reap
+            raise OSError(-rc, "io_uring cqe: " + os.strerror(-rc))
+        self._issue()
+
+    def poll(self):
+        """Reap whatever has completed without waiting, and issue queued chunks into the freed slots."""
+        with self._lock:
+            if self._inflight:
+                self._reap(False)
+
+    def finish(self, read):
+        with self._lock:
+            while read.status is Status.PENDING:
+                if not self._inflight:
+                    self._issue()
+                    if not self._inflight:
+                        read.status, read.error = Status.NOT_COMPLETED, "pending read with nothing queued or in flight"
+                        break
+                self._reap(True)
