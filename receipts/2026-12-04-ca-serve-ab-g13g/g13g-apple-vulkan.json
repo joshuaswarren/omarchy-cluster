@@ -10,7 +10,7 @@
     "model": "apple,j293",
     "uname": "Linux 7.3.0-6-1-ARCH #1 SMP PREEMPT_DYNAMIC Thu, 03 Dec 2026 05:01:00 +0000 aarch64"
   },
-  "label": "jwm1-g13g-apple-vulkan",
+  "label": "g13g-apple-vulkan",
   "llama_server": {
     "devices": [
       "Vulkan0: Apple M1 (G13G B1) (7730 MiB, 7730 MiB free)"
