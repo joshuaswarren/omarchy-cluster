@@ -436,6 +436,9 @@ def _streamed_linear_class():
                 h = self.activation(self.fc1(mx.expand_dims(x, (-2, -3)), indices))
                 return self.fc2(h, indices).squeeze(-2)
             # Decode (single chunk): interleave (fc1[e], fc2[e]) reads, overlap shared_experts, fuse fc1 -> act -> fc2.
+            plan = self.fc1.plan  # this path never calls plan.of, so the picks are recorded here
+            if plan.profile is not None:
+                plan.profile.add(plan.layer, picks, plan.n_experts)
             x_exp = mx.expand_dims(x, (-2, -3))
             rows = mx.broadcast_to(x_exp, picks.shape + tuple(x_exp.shape[-2:])).reshape(flat.size, *x_exp.shape[-2:])
             eids = [int(e) for e in uniq]
