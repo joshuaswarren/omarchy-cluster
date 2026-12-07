@@ -680,27 +680,26 @@ class Handler(BaseHTTPRequestHandler):
             self.roce_reap()
             if not req.get("name"):
                 return self._json(400, {"error": "missing name"})
-            with self.roce_lock:
-                armed = self.roce_armed.get(req["name"])
-                if armed is None:
-                    # a connected persistent link serves any name; the file
-                    # path comes from THIS request
-                    armed = next((e for e in self.roce_armed.values()
-                                  if getattr(e[1], "connected", False)), None)
-                    if armed is not None:
-                        armed = (armed[0], armed[1],
-                                 kv_file_path(req["name"]), armed[3])
-            if armed is None:
-                return self._json(404, {"error": "no armed link for %r"
-                                        % req["name"]})
-            shim, link, path, _armed_at = armed
             try:
-                recv_info = {k: req[k] for k in ("qp_num", "psn", "gid",
-                                                 "rkey", "vaddr", "buf_len",
-                                                 "path_mtu")}
-                # under roce_lock: send_file mutates the kept entry's link,
-                # so it must not race the TTL reaper or a concurrent go
+                # one critical section from lookup to send: the TTL reaper or a superseding arm closes the shim it
+                # pops, so a lookup released before the send would write through a closed shim
                 with self.roce_lock:
+                    armed = self.roce_armed.get(req["name"])
+                    if armed is None:
+                        # a connected persistent link serves any name; the file
+                        # path comes from THIS request
+                        armed = next((e for e in self.roce_armed.values()
+                                      if getattr(e[1], "connected", False)), None)
+                        if armed is not None:
+                            armed = (armed[0], armed[1],
+                                     kv_file_path(req["name"]), armed[3])
+                    if armed is None:
+                        return self._json(404, {"error": "no armed link for %r"
+                                                % req["name"]})
+                    _shim, link, path, _armed_at = armed
+                    recv_info = {k: req[k] for k in ("qp_num", "psn", "gid",
+                                                     "rkey", "vaddr", "buf_len",
+                                                     "path_mtu")}
                     if not getattr(link, "connected", False):
                         link.connect(recv_info)
                     n = link.send_file(path, recv_info)
