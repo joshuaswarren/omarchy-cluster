@@ -225,13 +225,27 @@ def _ring():
     return _rings[0]
 
 
+_turn = [0]
+
+
+def _copies(path):
+    """The shard itself and its copies on other volumes: OMARCHY_EXPERT_MIRRORS names directories (os.pathsep-separated)
+    holding the same shard files, so one layer's reads can draw on several drives at once."""
+    roots = [r for r in os.environ.get("OMARCHY_EXPERT_MIRRORS", "").split(os.pathsep) if r]
+    name = os.path.basename(path)
+    return [path] + [c for c in (os.path.join(r, name) for r in roots) if c != path and os.path.isfile(c)]
+
+
 def _queue(src, e):
-    """One expert part's read, started now; `.result()` returns its bytes."""
+    """One expert part's read, started now; `.result()` returns its bytes. With mirrors, reads rotate across the
+    copies, so the expert parts of one chunk spread over every drive that holds the shard."""
     if isinstance(src, ExpertSource) and not os.environ.get("OMARCHY_EXPERT_HTTP_URL"):
         ring = _ring()
         if ring is not None:
             start, per = src._extent(e)
-            return ring.read(src.path, start, per)
+            copies = _copies(src.path)
+            _turn[0] += 1
+            return ring.read(copies[_turn[0] % len(copies)], start, per)
     return _readers().submit(src.read_bytes, e)
 
 
