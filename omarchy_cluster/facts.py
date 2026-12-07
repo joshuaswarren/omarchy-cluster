@@ -202,9 +202,13 @@ def vulkan_heap_budget_bytes(fraction=0.85):
 
 def memory_budget_bytes():
     """Free memory a GPU allocation may actually use: MemAvailable, or less where the kernel caps one client's
-    GPU memory below it (gpu_client_budget_bytes) or the loaded device heap is smaller (vulkan_heap_budget_bytes).
+    GPU memory below it (gpu_client_budget_bytes), the loaded device heap is smaller (vulkan_heap_budget_bytes), or
+    OMARCHY_MEMORY_BUDGET_BYTES names this rank's share of a node it shares with another rank.
     The rank budgets layers and streamed experts against this."""
     limits = [memory_free_bytes(), gpu_client_budget_bytes(), vulkan_heap_budget_bytes()]
+    explicit = os.environ.get("OMARCHY_MEMORY_BUDGET_BYTES", "").strip()
+    if explicit.isdecimal():
+        limits.append(int(explicit))
     return min(b for b in limits if b is not None)
 
 

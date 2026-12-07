@@ -52,6 +52,20 @@ def test_memory_budget_caps_free_at_the_vulkan_device_heap(monkeypatch):
     assert facts.memory_budget_bytes() == 85_842_378_752
 
 
+def test_memory_budget_takes_an_explicit_cap_for_ranks_that_share_a_node(monkeypatch):
+    """Two streaming ranks on one node each saw the whole free memory, so the shorter one loaded its experts resident
+    and took 87 GB. OMARCHY_MEMORY_BUDGET_BYTES bounds each rank to its share."""
+    monkeypatch.setattr(facts, "memory_free_bytes", lambda: 115 * 1024**3)
+    monkeypatch.setattr(facts, "vulkan_heap_budget_bytes", lambda: None)
+    monkeypatch.setattr(facts, "gpu_client_budget_bytes", lambda: None)
+    monkeypatch.setenv("OMARCHY_MEMORY_BUDGET_BYTES", str(57 * 1024**3))
+    assert facts.memory_budget_bytes() == 57 * 1024**3
+    monkeypatch.setenv("OMARCHY_MEMORY_BUDGET_BYTES", str(200 * 1024**3))
+    assert facts.memory_budget_bytes() == 115 * 1024**3
+    monkeypatch.setenv("OMARCHY_MEMORY_BUDGET_BYTES", "\u00b2")
+    assert facts.memory_budget_bytes() == 115 * 1024**3
+
+
 def test_parameter_eval_chunks_group_layers_in_order():
     params = [("model.layers.10.mlp.up", "w10"), ("model.embed_tokens.weight", "emb"),
               ("model.layers.2.mlp.up", "w2"), ("lm_head.weight", "head")]

@@ -216,3 +216,14 @@ def test_one_rank_is_held_to_resident_memory(monkeypatch, cluster):
     monkeypatch.setattr(cli.discover, "discover_nodes", lambda *a, **k: make_nodes(free=12_000_000))
     with pytest.raises(SystemExit, match="studio: 8 layers do not fit"):
         cli._explicit_plan(serve_args("m", nodes="studio", split="8"))
+
+
+def test_two_streaming_ranks_on_one_node_need_the_override(monkeypatch, cluster, capsys):
+    from omarchy_cluster import planner
+    monkeypatch.setattr(planner, "model_info_or_hub", lambda ref: _streaming_info())
+    monkeypatch.setattr(cli.discover, "discover_nodes", lambda *a, **k: make_nodes(free=40_000_000))
+    with pytest.raises(SystemExit, match="m2: 6 layers on 2 ranks exceed what it holds resident"):
+        cli._explicit_plan(serve_args("m", nodes="m2,studio,m2", split="3,2,3"))
+    plan = cli._explicit_plan(serve_args("m", nodes="m2,studio,m2", split="3,2,3", no_fit_check=True))
+    assert len(plan["stages"]) == 3
+    assert "OVERRIDE: m2 streams experts on 2 ranks" in capsys.readouterr().out
