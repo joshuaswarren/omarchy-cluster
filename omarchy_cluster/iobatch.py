@@ -101,9 +101,9 @@ class Read:
         self._buf = ring._take(max(end - start, ALIGN))
         self._addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
         self._slot = ring._slots.get(self._addr, -1)  # its fixed-buffer index, or -1 when not registered
-        # A registered buffer outlives a Read dropped without release(): its mapping, and so its address, must not go
-        # back to the system while the kernel's slot points at it, so the Read's death hands it back to the ring.
-        self._finalizer = weakref.finalize(self, ring._give, self._buf) if self._slot >= 0 else None
+        # A Read dropped without release() takes its registration with it: the slot is cleared, so no later mapping at
+        # this address can inherit it. The buffer is not pooled: a view from result() may still be reading it.
+        self._finalizer = weakref.finalize(self, ring._retire, self._buf) if self._slot >= 0 else None
         if self._finalizer is not None:
             self._finalizer.atexit = False
         self._fd, self._direct = fd, direct
@@ -238,7 +238,13 @@ class IoRing:
             if self._free_bytes + len(buf) <= self.pool_bytes:
                 self._free.setdefault(len(buf), []).append(buf)
                 self._free_bytes += len(buf)
-            elif self._ring is not None:  # dropped: its pages stop counting against the lock limit
+            else:
+                self._retire(buf)
+
+    def _retire(self, buf):
+        """Unregister a buffer that leaves the ring; its pages stop counting against the lock limit."""
+        with self._lock:
+            if self._ring is not None:
                 self._unregister(buf)
 
     def _fd(self, path):

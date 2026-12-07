@@ -273,19 +273,17 @@ def test_a_slot_the_kernel_will_not_release_stays_charged(blob):
     ring.close()
 
 
-@pytest.mark.parametrize("pool_bytes", [0, 1 << 20])
-def test_a_read_dropped_without_release_hands_its_registered_buffer_back(blob, pool_bytes):
+def test_a_read_dropped_without_release_retires_its_buffer_and_its_view_keeps_its_bytes(blob):
     path, data = blob
-    ring = iobatch.IoRing(depth=4, chunk=8192, pool_bytes=pool_bytes, fixed_bytes=1 << 20)
+    ring = iobatch.IoRing(depth=4, chunk=8192, pool_bytes=1 << 20, fixed_bytes=1 << 20)
     r = ring.read(path, 0, 20000)
-    slot, buf_id = r._slot, id(r._buf)
-    assert slot >= 0 and bytes(r.result()) == data[:20000]
+    slot = r._slot
+    view = r.result()  # the caller keeps the bytes; the Read itself goes away
+    assert slot >= 0
     del r
     gc.collect()
-    if pool_bytes:  # pooled, still registered: the next read of its size takes it with its slot
-        again = ring.read(path, 4096, 20000)
-        assert (id(again._buf), again._slot) == (buf_id, slot)
-        assert bytes(again.result()) == data[4096:24096]
-    else:  # unregistered: no address in the table outlives its mapping
-        assert ring.registered_bytes == 0 and ring._slots == {} and slot in ring._free_slots
+    assert ring._free_bytes == 0 and ring.registered_bytes == 0 and slot in ring._free_slots
+    other = ring.read(path, 4096, 20000)  # same size: must not land in the dropped read's buffer
+    assert bytes(other.result()) == data[4096:24096]
+    assert bytes(view) == data[:20000]
     ring.close()
