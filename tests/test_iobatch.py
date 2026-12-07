@@ -1,0 +1,79 @@
+"""io_uring reads: every range comes back byte-exact, past the queue depth, and a range past the end fails by name."""
+import json
+import os
+import random
+import struct
+import tempfile
+
+import pytest
+
+from omarchy_cluster import experts, iobatch
+
+pytestmark = pytest.mark.skipif(not iobatch.available(), reason="liburing-ffi is not installed")
+
+
+@pytest.fixture(scope="module")
+def blob():
+    # O_DIRECT needs a real filesystem; tmpfs refuses it, so the file sits beside the tests.
+    d = tempfile.TemporaryDirectory(dir=os.path.dirname(__file__))
+    path = os.path.join(d.name, "blob.bin")
+    data = random.Random(7).randbytes(3 * (1 << 20) + 12345)
+    with open(path, "wb") as f:
+        f.write(data)
+    yield path, data
+    d.cleanup()
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_ranges_come_back_byte_exact_across_chunks_and_past_the_depth(blob, direct):
+    path, data = blob
+    ring = iobatch.IoRing(depth=4, chunk=8192, direct=direct)
+    rng = random.Random(3)
+    spans = [(rng.randrange(0, len(data) - 70000), rng.randrange(1, 70000)) for _ in range(24)]
+    spans.append((len(data) - 777, 777))  # ends at the file's end, mid-block
+    reads = [ring.read(path, o, n) for o, n in spans]
+    for (o, n), r in zip(reversed(spans), reversed(reads)):
+        assert bytes(r.result()) == data[o:o + n]
+        assert r.status is iobatch.Status.SUCCESS
+    ring.close()
+
+
+def test_a_range_past_the_end_fails_and_leaves_the_others_whole(blob):
+    path, data = blob
+    ring = iobatch.IoRing(depth=2, chunk=4096, direct=True)
+    bad = ring.read(path, len(data) + 8192, 100)
+    good = ring.read(path, 5000, 9000)
+    with pytest.raises(OSError):
+        bad.result()
+    assert bad.status is iobatch.Status.IO_ERROR
+    assert bytes(good.result()) == data[5000:14000]
+    ring.close()
+
+
+def test_a_filesystem_without_o_direct_reads_buffered(tmp_path):
+    path = tmp_path / "blob.bin"
+    data = random.Random(5).randbytes(50000)
+    path.write_bytes(data)
+    ring = iobatch.IoRing(depth=4, chunk=8192, direct=True)
+    assert bytes(ring.read(str(path), 123, 40000).result()) == data[123:40123]
+    ring.close()
+
+
+def test_the_expert_cache_reads_on_the_ring_what_pread_reads(monkeypatch):
+    # A safetensors data offset is 8 + header length, so expert slices start off the 4 KiB grid.
+    d = tempfile.TemporaryDirectory(dir=os.path.dirname(__file__))
+    path = os.path.join(d.name, "model.safetensors")
+    payload = random.Random(9).randbytes(16 * 3 * 5000)
+    header = json.dumps({"layers.0.mlp.switch_mlp.fc1.weight": {"dtype": "U8", "shape": [16, 3, 5000],
+                                                                 "data_offsets": [0, len(payload)]}}).encode()
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(header)) + header + payload)
+    monkeypatch.delenv("OMARCHY_EXPERT_HTTP_URL", raising=False)
+    src = experts.ExpertSource(path, "layers.0.mlp.switch_mlp.fc1.weight")
+    cache = experts.ExpertCache({"weight": src}, capacity=2)
+    picks = [3, 15, 0, 7]
+    cache.submit(picks)
+    assert all(isinstance(cache._inflight[(e, "weight")], iobatch.Read) for e in picks)
+    for e in picks:
+        assert bytes(cache._inflight.pop((e, "weight")).result()) == src.read_bytes(e)
+    d.cleanup()

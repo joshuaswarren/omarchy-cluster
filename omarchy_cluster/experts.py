@@ -2,8 +2,9 @@
 
 A mixture-of-experts stage whose routed experts do not fit its memory (Amazon Ergo: 573 GB of MXFP4 experts) keeps the
 dense part of its layers resident and replaces each quantized expert projection with `StreamedSwitchLinear`: the
-experts stay in the safetensors file, the router's picks are read with pread (the page cache keeps what the node has
-room for) and the most recently used ones stay as arrays, up to the layer's share of the planner's resident budget
+experts stay in the safetensors file, the router's picks are read on one io_uring with O_DIRECT where liburing is
+installed (else with pread, where the page cache keeps what the node has room for) and the most recently used ones
+stay as arrays, up to the layer's share of the planner's resident budget
 (`planner.resident_experts`). The projection computes what `QuantizedSwitchLinear` computes, with one
 `quantized_matmul` per picked expert, reading at most `chunk` experts of a call at a time (`planner.in_flight_bytes`
 reserves them).
@@ -164,15 +165,19 @@ class ExpertSource:
                 if attempt == 1:
                     raise
 
-    def read_bytes(self, e):
-        """One expert's bytes; safe from any thread (pread or keep-alive HTTP Range)."""
+    def _extent(self, e):
         _, shape, offset, per = self._open()
         if not 0 <= e < shape[0]:
             raise IndexError("expert %d of %d in %s" % (e, shape[0], self.name))
+        return offset + e * per, per
+
+    def read_bytes(self, e):
+        """One expert's bytes; safe from any thread (pread or keep-alive HTTP Range)."""
+        start, per = self._extent(e)
         http_base = os.environ.get("OMARCHY_EXPERT_HTTP_URL")
         if http_base:
-            return self._read_http(http_base, offset + e * per, per)
-        raw = os.pread(self._fd, per, offset + e * per)
+            return self._read_http(http_base, start, per)
+        raw = os.pread(self._fd, per, start)
         if len(raw) != per:
             raise OSError("short read of expert %d of %s in %s" % (e, self.name, self.path))
         return raw
@@ -192,8 +197,12 @@ class ExpertSource:
 
 # Parallel preads of one call's experts: 4 readers moved 477 -> 561 MB/s on the Spark's USB SSD and 1988 -> 2672 MB/s
 # on the 13-inch's NVMe; 8 gained nothing more (pread_threads_bench.py, 17.8 MB random reads, page cache dropped).
+# Where liburing is installed one io_uring replaces them: O_DIRECT reads in 1 MiB chunks, 64 in flight, moved
+# 2570 -> 3003 MB/s on the 13-inch and 5234 -> 6195 on the 16-inch (receipts/2026-12-07-uring-expert-reads). The pool
+# stays for HTTP Range reads and for hosts without io_uring (macOS).
 READERS = 4
 _pool = []
+_rings = []
 
 
 def _readers():
@@ -201,6 +210,29 @@ def _readers():
         from concurrent.futures import ThreadPoolExecutor
         _pool.append(ThreadPoolExecutor(READERS, thread_name_prefix="experts"))
     return _pool[0]
+
+
+def _ring():
+    if not _rings:
+        ring = None
+        try:
+            from . import iobatch
+            if iobatch.available():
+                ring = iobatch.IoRing()
+        except OSError:  # io_uring disabled by the kernel (io_uring_disabled) or out of locked memory
+            ring = None
+        _rings.append(ring)
+    return _rings[0]
+
+
+def _queue(src, e):
+    """One expert part's read, started now; `.result()` returns its bytes."""
+    if isinstance(src, ExpertSource) and not os.environ.get("OMARCHY_EXPERT_HTTP_URL"):
+        ring = _ring()
+        if ring is not None:
+            start, per = src._extent(e)
+            return ring.read(src.path, start, per)
+    return _readers().submit(src.read_bytes, e)
 
 
 class ExpertCache:
@@ -225,17 +257,16 @@ class ExpertCache:
                 self.held.move_to_end(e)
 
     def submit(self, experts):
-        """Queue background preads for uncached experts without blocking the calling thread."""
+        """Start the reads of uncached experts without blocking the calling thread."""
         keys = self._keys()
         for k in keys:
             self.sources[k]._open()  # on this thread: the readers only pread
-        pool = _readers()
         for e in dict.fromkeys(experts):
             if e in self.held:
                 continue
             for k in keys:
                 if (e, k) not in self._inflight:
-                    self._inflight[(e, k)] = pool.submit(self.sources[k].read_bytes, e)
+                    self._inflight[(e, k)] = _queue(self.sources[k], e)
 
     def take(self, e):
         """Return one expert's parts, waiting only on its own in-flight future (or submitting if absent)."""

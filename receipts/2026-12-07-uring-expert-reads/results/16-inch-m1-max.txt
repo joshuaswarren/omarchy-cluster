@@ -1,0 +1,42 @@
+host: 16-inch M1 Max, 7.3.0-2-20261110.1-lab-ARCH, APPLE SSD AP4096R, btrfs compress=zstd:1, nr_requests=126 max_sectors_kb=1024 liburing 2.15-1 python 3.14.10
+ 08:31:27 up 14:18,  5 users,  load average: 7.06, 9.71, 6.06
+round 0 pread x4        1140 MB in 0.442 s = 2582 MB/s, 354 CPU ms/GB
+round 0 uring direct    1140 MB in 0.184 s = 6201 MB/s, 510 CPU ms/GB
+round 0 uring buffered  1140 MB in 0.406 s = 2809 MB/s, 321 CPU ms/GB
+round 0 uring buffered  1140 MB in 0.406 s = 2812 MB/s, 318 CPU ms/GB
+round 0 uring direct    1140 MB in 0.165 s = 6926 MB/s, 489 CPU ms/GB
+round 0 pread x4        1140 MB in 0.209 s = 5449 MB/s, 380 CPU ms/GB
+round 1 uring buffered  1140 MB in 0.428 s = 2668 MB/s, 326 CPU ms/GB
+round 1 uring direct    1140 MB in 0.187 s = 6096 MB/s, 495 CPU ms/GB
+round 1 pread x4        1140 MB in 0.222 s = 5150 MB/s, 358 CPU ms/GB
+round 1 pread x4        1140 MB in 0.226 s = 5041 MB/s, 373 CPU ms/GB
+round 1 uring direct    1140 MB in 0.186 s = 6132 MB/s, 492 CPU ms/GB
+round 1 uring buffered  1140 MB in 0.425 s = 2683 MB/s, 328 CPU ms/GB
+round 2 pread x4        1140 MB in 0.192 s = 5935 MB/s, 360 CPU ms/GB
+round 2 uring direct    1140 MB in 0.166 s = 6891 MB/s, 493 CPU ms/GB
+round 2 uring buffered  1140 MB in 0.396 s = 2879 MB/s, 320 CPU ms/GB
+round 2 uring buffered  1140 MB in 0.397 s = 2873 MB/s, 320 CPU ms/GB
+round 2 uring direct    1140 MB in 0.170 s = 6728 MB/s, 467 CPU ms/GB
+round 2 pread x4        1140 MB in 0.208 s = 5492 MB/s, 392 CPU ms/GB
+round 3 uring buffered  1140 MB in 0.442 s = 2584 MB/s, 342 CPU ms/GB
+round 3 uring direct    1140 MB in 0.189 s = 6043 MB/s, 482 CPU ms/GB
+round 3 pread x4        1140 MB in 0.211 s = 5399 MB/s, 371 CPU ms/GB
+round 3 pread x4        1140 MB in 0.215 s = 5317 MB/s, 364 CPU ms/GB
+round 3 uring direct    1140 MB in 0.180 s = 6338 MB/s, 471 CPU ms/GB
+round 3 uring buffered  1140 MB in 0.422 s = 2701 MB/s, 330 CPU ms/GB
+round 4 pread x4        1140 MB in 0.226 s = 5053 MB/s, 384 CPU ms/GB
+round 4 uring direct    1140 MB in 0.182 s = 6281 MB/s, 522 CPU ms/GB
+round 4 uring buffered  1140 MB in 0.414 s = 2757 MB/s, 322 CPU ms/GB
+round 4 uring buffered  1140 MB in 0.406 s = 2808 MB/s, 314 CPU ms/GB
+round 4 uring direct    1140 MB in 0.184 s = 6189 MB/s, 518 CPU ms/GB
+round 4 pread x4        1140 MB in 0.212 s = 5372 MB/s, 369 CPU ms/GB
+round 5 uring buffered  1140 MB in 0.439 s = 2597 MB/s, 333 CPU ms/GB
+round 5 uring direct    1140 MB in 0.194 s = 5896 MB/s, 520 CPU ms/GB
+round 5 pread x4        1140 MB in 0.238 s = 4791 MB/s, 361 CPU ms/GB
+round 5 pread x4        1140 MB in 0.233 s = 4888 MB/s, 372 CPU ms/GB
+round 5 uring direct    1140 MB in 0.200 s = 5715 MB/s, 524 CPU ms/GB
+round 5 uring buffered  1140 MB in 0.436 s = 2619 MB/s, 332 CPU ms/GB
+MEDIAN pread x4        n=12 5234 MB/s (min 2582 max 5935), 370 CPU ms/GB
+MEDIAN uring direct    n=12 6195 MB/s (min 5715 max 6926), 494 CPU ms/GB
+MEDIAN uring buffered  n=12 2729 MB/s (min 2584 max 2879), 324 CPU ms/GB
+ 08:31:38 up 14:18,  5 users,  load average: 6.13, 9.43, 6.01
