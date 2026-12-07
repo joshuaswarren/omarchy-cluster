@@ -1158,6 +1158,21 @@ _PIPELINED_INNER_CACHE = {}
 _PIPELINED_OUTER_CACHE = {}
 
 
+def _mlx_lm_mask_helper(name):
+    """``create_attention_mask`` / ``create_ssm_mask`` from whichever module
+    this mlx_lm keeps them in: ``models.base`` through 0.32.2,
+    ``models.cache`` from 0.32.3.dev (the M5 overlay venv, 2026-12-07)."""
+    import importlib
+    for mod in ("mlx_lm.models.base", "mlx_lm.models.cache"):
+        try:
+            fn = getattr(importlib.import_module(mod), name, None)
+        except ImportError:
+            continue
+        if fn is not None:
+            return fn
+    raise ImportError("no %s in mlx_lm.models.base or mlx_lm.models.cache" % name)
+
+
 def enable_pipeline_layers(model):
     """Ensure ``model`` supports ``PipelineMixin`` layer splitting.
 
@@ -1182,12 +1197,12 @@ def enable_pipeline_layers(model):
         return model
 
     import mlx.core as mx
-    from mlx_lm.models.base import create_attention_mask
     from mlx_lm.models.pipeline import PipelineMixin
+    create_attention_mask = _mlx_lm_mask_helper("create_attention_mask")
 
     inner_cls = type(inner)
     if is_hc:
-        from mlx_lm.models.base import create_ssm_mask
+        create_ssm_mask = _mlx_lm_mask_helper("create_ssm_mask")
         if inner_cls not in _PIPELINED_INNER_CACHE:
             class _PipelinedHCInner(PipelineMixin, inner_cls):
                 def __call__(self, ids, cache=None, input_embeddings=None):
