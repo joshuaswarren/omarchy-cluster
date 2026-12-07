@@ -122,3 +122,66 @@ def test_a_refused_submit_neither_loses_its_reads_nor_wedges_the_ring(blob):
     closer.start()
     closer.join(10)
     assert not closer.is_alive()
+
+
+def test_a_released_buffer_serves_the_next_read_of_its_size(blob):
+    path, data = blob
+    ring = iobatch.IoRing(depth=4, chunk=8192, direct=True, pool_bytes=1 << 20)
+    first = ring.read(path, 4096, 20000)
+    assert bytes(first.result()) == data[4096:24096]
+    buf = first._buf
+    first.release()
+    with pytest.raises(TypeError):
+        first.view()
+    second = ring.read(path, 8192, 20000)
+    assert second._buf is buf
+    assert bytes(second.result()) == data[8192:28192]
+    other = ring.read(path, 0, 5000)  # another size: a fresh buffer
+    assert other._buf is not buf
+    assert bytes(other.result()) == data[:5000]
+    pending = ring.read(path, 0, 4096)  # not reaped until someone waits on it
+    with pytest.raises(RuntimeError):
+        pending.release()
+    ring.close()
+
+
+def test_expert_arrays_keep_their_bytes_after_the_buffer_is_reused(monkeypatch):
+    mx = pytest.importorskip("mlx.core")
+    d = tempfile.TemporaryDirectory(dir=os.path.dirname(__file__))
+    path = os.path.join(d.name, "model.safetensors")
+    payload = random.Random(11).randbytes(8 * 4 * 2048)
+    header = json.dumps({"layers.0.mlp.switch_mlp.fc1.weight": {"dtype": "U32", "shape": [8, 4, 512],
+                                                                 "data_offsets": [0, len(payload)]}}).encode()
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(header)) + header + payload)
+    monkeypatch.delenv("OMARCHY_EXPERT_HTTP_URL", raising=False)
+    src = experts.ExpertSource(path, "layers.0.mlp.switch_mlp.fc1.weight", as_uint32=True)
+    want = {e: src.read(e) for e in range(8)}
+    ring = experts._ring()
+    taken = []
+    take = ring._take
+    monkeypatch.setattr(ring, "_take", lambda size: taken.append(take(size)) or taken[-1])
+    cache = experts.ExpertCache({"weight": src}, capacity=8)
+    got = [cache.take(e) for e in range(8)]  # one at a time: each read reuses the buffer the last one released
+    assert len({id(b) for b in taken}) == 1
+    for e in range(8):
+        assert mx.array_equal(got[e][0], want[e]).item()
+    d.cleanup()
+
+
+def test_a_failed_read_keeps_its_buffer_until_the_kernel_lets_go(blob):
+    path, data = blob
+    ring = iobatch.IoRing(depth=4, chunk=8192, direct=True, pool_bytes=1 << 20)
+    r = ring.read(path, 0, 16384)  # two chunks, both handed to the kernel, neither reaped yet
+    assert r._kernel == 2
+    r.status = iobatch.Status.IO_ERROR  # as _reap marks it when its first chunk fails
+    r.release()
+    assert ring._free_bytes == 0  # the second chunk may still be writing into it
+    other = ring.read(path, 0, 16384)
+    assert other._buf is not r._buf
+    assert bytes(other.result()) == data[:16384]
+    ring.poll()
+    while r._kernel:
+        ring._reap(True)
+    assert ring._free_bytes == 16384  # handed back once both chunks were reaped
+    ring.close()

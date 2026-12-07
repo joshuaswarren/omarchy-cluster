@@ -1,0 +1,29 @@
+host: 13-inch M1, 7.3.0-6-1-ARCH, APPLE SSD AP2048Q, btrfs compress=zstd:1
+ 08:59:48 up 17:16,  9 users,  load average: 0.93, 1.03, 1.36
+round 0 window fresh    1140 MB in 0.362 s = 3150 MB/s, 697 CPU ms/GB
+round 0 window pooled   1140 MB in 0.338 s = 3378 MB/s, 150 CPU ms/GB
+round 0 window pooled   1140 MB in 0.335 s = 3405 MB/s, 94 CPU ms/GB
+round 0 window fresh    1140 MB in 0.381 s = 2991 MB/s, 758 CPU ms/GB
+round 1 window pooled   1140 MB in 0.327 s = 3488 MB/s, 79 CPU ms/GB
+round 1 window fresh    1140 MB in 0.383 s = 2979 MB/s, 799 CPU ms/GB
+round 1 window fresh    1140 MB in 0.369 s = 3092 MB/s, 730 CPU ms/GB
+round 1 window pooled   1140 MB in 0.327 s = 3494 MB/s, 85 CPU ms/GB
+round 2 window fresh    1140 MB in 0.369 s = 3089 MB/s, 709 CPU ms/GB
+round 2 window pooled   1140 MB in 0.328 s = 3476 MB/s, 77 CPU ms/GB
+round 2 window pooled   1140 MB in 0.326 s = 3494 MB/s, 81 CPU ms/GB
+round 2 window fresh    1140 MB in 0.375 s = 3039 MB/s, 705 CPU ms/GB
+round 3 window pooled   1140 MB in 0.327 s = 3491 MB/s, 83 CPU ms/GB
+round 3 window fresh    1140 MB in 0.366 s = 3118 MB/s, 673 CPU ms/GB
+round 3 window fresh    1140 MB in 0.361 s = 3159 MB/s, 608 CPU ms/GB
+round 3 window pooled   1140 MB in 0.329 s = 3467 MB/s, 86 CPU ms/GB
+round 4 window fresh    1140 MB in 0.358 s = 3187 MB/s, 758 CPU ms/GB
+round 4 window pooled   1140 MB in 0.330 s = 3459 MB/s, 79 CPU ms/GB
+round 4 window pooled   1140 MB in 0.326 s = 3499 MB/s, 88 CPU ms/GB
+round 4 window fresh    1140 MB in 0.361 s = 3164 MB/s, 721 CPU ms/GB
+round 5 window pooled   1140 MB in 0.334 s = 3418 MB/s, 84 CPU ms/GB
+round 5 window fresh    1140 MB in 0.354 s = 3221 MB/s, 672 CPU ms/GB
+round 5 window fresh    1140 MB in 0.362 s = 3153 MB/s, 665 CPU ms/GB
+round 5 window pooled   1140 MB in 0.334 s = 3411 MB/s, 79 CPU ms/GB
+MEDIAN window fresh    n=12 3134 MB/s (min 2979 max 3221), 707 CPU ms/GB
+MEDIAN window pooled   n=12 3471 MB/s (min 3378 max 3499), 84 CPU ms/GB
+ 08:59:57 up 17:17, 10 users,  load average: 6.18, 2.15, 1.72

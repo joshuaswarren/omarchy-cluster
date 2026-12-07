@@ -53,7 +53,46 @@ def uring(direct, depth=64, chunk=1 << 20):
     return run
 
 
+_pooled = []
+
+
+def uring_pooled(window=8):
+    """One ring for the whole session, `window` experts in flight, each buffer released after its bytes are read: the
+    steady state of a stream-mode layer, where the same part sizes come round again."""
+    def run(work):
+        if not _pooled:
+            _pooled.append(iobatch.IoRing())
+        ring, got, live = _pooled[0], 0, []
+        for p, o in work:
+            live.append(ring.read(p, o, EXPERT))
+            if len(live) == window:
+                r = live.pop(0)
+                got += len(r.result())
+                r.release()
+        for r in live:
+            got += len(r.result())
+            r.release()
+        return got
+    return run
+
+
+def uring_fresh(window=8):
+    """The same window, with a new buffer for every read (no release)."""
+    def run(work):
+        ring, got, live = iobatch.IoRing(pool_bytes=0), 0, []
+        for p, o in work:
+            live.append(ring.read(p, o, EXPERT))
+            if len(live) == window:
+                got += len(live.pop(0).result())
+        got += sum(len(r.result()) for r in live)
+        ring.close()
+        return got
+    return run
+
+
 arms = {"pread x4": pread4, "uring direct": uring(True), "uring buffered": uring(False)}
+if os.environ.get("POOL"):
+    arms = {"window fresh": uring_fresh(), "window pooled": uring_pooled()}
 if os.environ.get("SWEEP"):
     arms = {"d%d c%dK" % (d, c >> 10): uring(True, d, c) for d in (16, 32, 64, 120) for c in (256 << 10, 1 << 20)}
 mbps = {k: [] for k in arms}
