@@ -65,3 +65,33 @@ before every arm, 8 experts in flight, A B B A, 8 samples per arm:
 
 A 5% edge on the internal drive and parity on USB (the link is the bound) do not justify a compile step by default,
 so the pread pool stays the macOS default. `tests/test_mtlio.py` 4/4 on the Studio.
+
+## Registered buffers
+
+A pooled buffer is now registered with the ring once, in a sparse fixed-buffer table, and read with `read_fixed`. The
+kernel stops pinning and unpinning its pages for every 1 MiB chunk. A buffer the pool drops is unregistered. The rank
+lets the ring register up to `planner.in_flight_bytes` (`experts.reserve_read_buffers`).
+
+`FIXED=1` runs two pooled rings, one with registration off (`fixed_bytes=0`) and one with it on, window 8, the same
+extents per round, page cache dropped before every arm, 6 rounds (12 samples each). The file is 8 GiB of random bytes,
+so btrfs stores every extent uncompressed (`filefrag` shows no encoded extent). Run 2026-12-07 at load 1.6-2.7.
+
+| Host | registration off | registration on | rounds with less CPU |
+|---|---:|---:|---:|
+| 13-inch M1 | 3496 MB/s, 88 CPU ms/GB | 3494 MB/s, **74 CPU ms/GB** | 6 of 6 |
+| 16-inch M1 Max | 9410 MB/s, 30 CPU ms/GB | 9416 MB/s, **24 CPU ms/GB** | 6 of 6 |
+
+`results/fixed-*.txt`; each run ends with the bytes each ring registered (142,639,104 = the 8 buffers of the window).
+Every arm of a round reads the same extents, so the SSD controller may serve some repeats from its cache; the
+16-inch numbers are compared between the two arms only.
+
+Registered pages count against RLIMIT_MEMLOCK. The lab Macs allow 8 MiB, less than one 17.8 MB expert buffer, so with
+the default limit every expert read stays unregistered and nothing changes. The runs above raised the limit for the
+bench process only (`sudo prlimit --memlock=unlimited:unlimited`, then `setpriv` back to the user). A rank gets the
+gain only where its user's limit covers `planner.in_flight_bytes`; the agent is a user unit, so that limit comes from
+the user manager (`/etc/systemd/system/user@.service.d/`, `LimitMEMLOCK=`), not from the agent unit.
+
+Tests: registered reads come back byte-exact across chunks and past the depth, direct and buffered, and a reused
+buffer keeps its slot; a buffer past the budget, or refused by the lock limit, reads unregistered and byte-exact; a
+dropped buffer frees its slot. With `read_fixed` given the buffer start instead of each chunk's address, 3 of these
+fail. `test_experts_mlx` fails the same 3 cases on main and on this branch on the 13-inch.

@@ -235,6 +235,14 @@ def _ring():
     return _rings[0]
 
 
+def reserve_read_buffers(nbytes):
+    """Let the read ring keep up to `nbytes` of read buffers registered: what `planner.in_flight_bytes` budgets for the
+    experts one call reads at a time. Only the io_uring ring registers buffers; MTLIO and the pread pool ignore it."""
+    ring = _ring()
+    if ring is not None and hasattr(ring, "fixed_bytes"):
+        ring.fixed_bytes = max(ring.fixed_bytes, int(nbytes))
+
+
 def _queue(src, e):
     """One expert part's read, started now; `.result()` returns its bytes."""
     if isinstance(src, ExpertSource) and not os.environ.get("OMARCHY_EXPERT_HTTP_URL"):

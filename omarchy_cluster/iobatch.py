@@ -10,6 +10,10 @@ Each read is split into chunks of at most `chunk` bytes so one expert keeps seve
 `direct` the file is opened O_DIRECT: the kernel reads the 4 KiB-aligned span around the range straight into the
 read's own page-aligned buffer, and the page cache is left alone. Needs liburing's FFI library (liburing 2.4 or
 newer); `available()` says whether it loaded.
+
+Read buffers are registered with the ring once (a sparse fixed-buffer table, `fixed_bytes` of them at most) and read
+with `read_fixed`, so the kernel does not pin and unpin a buffer's pages for every chunk. Registered pages count
+against RLIMIT_MEMLOCK; a buffer the limit refuses is read the plain way.
 """
 import ctypes
 import ctypes.util
@@ -18,12 +22,14 @@ import enum
 import mmap
 import os
 import threading
+import weakref
 from collections import deque
 
 ALIGN = 4096
 # A whole expert projection read as one command waits on one queue slot; 1 MiB is the Apple NVMe's max_sectors_kb.
 CHUNK = 1 << 20
 DEPTH = 64
+SLOTS = 1024  # fixed-buffer table entries; a buffer past them is read unregistered
 
 
 class Status(enum.Enum):
@@ -61,6 +67,13 @@ def _lib():
             lib.io_uring_cqe_seen.argtypes = [p, p]
             lib.io_uring_cqe_get_data64.argtypes = [p]
             lib.io_uring_cqe_get_data64.restype = u64
+            try:  # liburing 2.2+: a sparse table filled and emptied one buffer at a time
+                lib.io_uring_register_buffers_sparse.argtypes = [p, u32]
+                lib.io_uring_register_buffers_update_tag.argtypes = [p, u32, p, p, u32]
+                lib.io_uring_prep_read_fixed.argtypes = [p, i, p, u32, u64, i]
+                lib.fixed = True
+            except AttributeError:
+                lib.fixed = False
         _lib_cache.append(lib)
     return _lib_cache[0]
 
@@ -73,6 +86,10 @@ class _Cqe(ctypes.Structure):
     _fields_ = [("user_data", ctypes.c_uint64), ("res", ctypes.c_int32), ("flags", ctypes.c_uint32)]
 
 
+class _Iovec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+
 class Read:
     """One byte range of one file. `view()` is the range once `status` is SUCCESS; `error` names a failure."""
 
@@ -83,6 +100,12 @@ class Read:
         self._start, self._skip = start, offset - start
         self._buf = ring._take(max(end - start, ALIGN))
         self._addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
+        self._slot = ring._slots.get(self._addr, -1)  # its fixed-buffer index, or -1 when not registered
+        # A Read dropped without release() takes its registration with it: the slot is cleared, so no later mapping at
+        # this address can inherit it. The buffer is not pooled: a view from result() may still be reading it.
+        self._finalizer = weakref.finalize(self, ring._retire, self._buf) if self._slot >= 0 else None
+        if self._finalizer is not None:
+            self._finalizer.atexit = False
         self._fd, self._direct = fd, direct
         self._open = 0  # chunks issued or queued and not yet complete
         self._kernel = 0  # chunks the kernel holds: the buffer is not ours to reuse until they are reaped
@@ -126,13 +149,14 @@ POOL_BYTES = 512 << 20
 class IoRing:
     """One io_uring and the reads queued on it. Thread-safe: one lock covers the ring and its bookkeeping."""
 
-    def __init__(self, depth=DEPTH, chunk=CHUNK, direct=True, pool_bytes=POOL_BYTES):
+    def __init__(self, depth=DEPTH, chunk=CHUNK, direct=True, pool_bytes=POOL_BYTES, fixed_bytes=POOL_BYTES):
         lib = _lib()
         if lib is None:
             raise OSError("liburing-ffi is not installed")
         if chunk % ALIGN:
             raise ValueError("chunk must be a multiple of %d" % ALIGN)
         self.depth, self.chunk, self.direct, self.pool_bytes = depth, chunk, direct, pool_bytes
+        self.fixed_bytes, self.registered_bytes = fixed_bytes, 0
         self._lib = lib
         # struct io_uring is opaque here; 216 bytes in liburing 2.15 on LP64, so a page leaves room for growth.
         self._ring = ctypes.create_string_buffer(4096)
@@ -146,14 +170,22 @@ class IoRing:
         self._free = {}  # size -> [mmap]
         self._free_bytes = 0
         self._lock = threading.RLock()
+        self._slots = {}  # buffer address -> fixed-buffer index
+        self._free_slots = []
+        self._stuck = []  # buffers the kernel refused to unregister: kept mapped so no new buffer takes their address
+        if fixed_bytes > 0 and lib.fixed and lib.io_uring_register_buffers_sparse(self._ring, SLOTS) == 0:
+            self._free_slots = list(range(SLOTS - 1, -1, -1))
 
     def close(self):
         with self._lock:
             if self._ring is not None:
                 while self._inflight:  # the kernel still writes into those reads' buffers
                     self._reap(True)
-                self._lib.io_uring_queue_exit(self._ring)
+                self._lib.io_uring_queue_exit(self._ring)  # unregisters every fixed buffer
                 self._ring = None
+                self._slots.clear()
+                self._free_slots = []
+                self._stuck = []
             for fd, _ in self._fds.values():
                 os.close(fd)
             self._fds.clear()
@@ -164,10 +196,41 @@ class IoRing:
             if free:
                 self._free_bytes -= size
                 return free.pop()
-        return mmap.mmap(-1, size)
+            buf = mmap.mmap(-1, size)
+            self._register(buf)
+            return buf
+
+    def _set_slot(self, slot, addr, size):
+        iov, tag = _Iovec(addr, size), ctypes.c_uint64(0)
+        return self._lib.io_uring_register_buffers_update_tag(self._ring, slot, ctypes.byref(iov), ctypes.byref(tag), 1)
+
+    def _register(self, buf):
+        """Pin `buf` once for every later read into it; a full table or budget, or a refusal, leaves it unregistered."""
+        if not self._free_slots or self.registered_bytes + len(buf) > self.fixed_bytes:
+            return
+        addr, slot = ctypes.addressof(ctypes.c_char.from_buffer(buf)), self._free_slots.pop()
+        if self._set_slot(slot, addr, len(buf)) < 0:  # ENOMEM is this buffer against the lock limit: a smaller may fit
+            self._free_slots.append(slot)
+            return
+        self._slots[addr] = slot
+        self.registered_bytes += len(buf)
+
+    def _unregister(self, buf):
+        addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+        slot = self._slots.get(addr)
+        if slot is None:
+            return
+        if self._set_slot(slot, None, 0) < 0:  # the kernel still holds it: keep it charged, mapped and out of reuse
+            self._stuck.append(buf)
+            return
+        del self._slots[addr]
+        self._free_slots.append(slot)
+        self.registered_bytes -= len(buf)
 
     def _give_back(self, read):
         buf, read._buf = read._buf, None
+        if read._finalizer is not None:
+            read._finalizer.detach()
         self._give(buf)
 
     def _give(self, buf):
@@ -175,6 +238,14 @@ class IoRing:
             if self._free_bytes + len(buf) <= self.pool_bytes:
                 self._free.setdefault(len(buf), []).append(buf)
                 self._free_bytes += len(buf)
+            else:
+                self._retire(buf)
+
+    def _retire(self, buf):
+        """Unregister a buffer that leaves the ring; its pages stop counting against the lock limit."""
+        with self._lock:
+            if self._ring is not None:
+                self._unregister(buf)
 
     def _fd(self, path):
         """The file's descriptor and whether it is O_DIRECT: a filesystem that refuses O_DIRECT (tmpfs) reads buffered."""
@@ -208,7 +279,10 @@ class IoRing:
             if not sqe:
                 self._queued.appendleft((r, off, n))
                 break
-            lib.io_uring_prep_read(sqe, r._fd, r._addr + (off - r._start), n, off)
+            if r._slot >= 0:
+                lib.io_uring_prep_read_fixed(sqe, r._fd, r._addr + (off - r._start), n, off, r._slot)
+            else:
+                lib.io_uring_prep_read(sqe, r._fd, r._addr + (off - r._start), n, off)
             tag = self._next
             self._next += 1
             lib.io_uring_sqe_set_data64(sqe, tag)

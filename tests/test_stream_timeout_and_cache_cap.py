@@ -43,6 +43,7 @@ def test_stream_short_layers_respects_max_per_layer_and_cache_limit(monkeypatch)
         "weight_map": {"layers.0.feed_forward.up_proj": "s.safetensors"},
         "path": "/tmp/model",
         "top_k": 8,
+        "expert_bytes": 1 << 20,
     })
     monkeypatch.setattr(facts, "memory_free_bytes", lambda: 64 * 1024**3)
     monkeypatch.setattr(planner, "max_layers", lambda _f, _i: 1)

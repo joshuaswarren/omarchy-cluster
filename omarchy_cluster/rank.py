@@ -290,6 +290,7 @@ def _stream_short_layers(inner, model_ref):
                                rank=inner.pipeline_rank)
     object.__setattr__(inner, "omarchy_streamed_layers", int(n))
     if n:
+        experts.reserve_read_buffers(planner.in_flight_bytes(info))
         # Cap MLX's allocator cache when streaming experts so transient buffers do not push the rank into swap.
         import mlx.core as mx
         raw_mb = os.environ.get("OMARCHY_STREAM_CACHE_LIMIT_MB", "1024").strip()
