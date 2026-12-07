@@ -3,6 +3,7 @@ import errno
 import json
 import os
 import random
+import resource
 import struct
 import tempfile
 import threading
@@ -184,4 +185,62 @@ def test_a_failed_read_keeps_its_buffer_until_the_kernel_lets_go(blob):
     while r._kernel:
         ring._reap(True)
     assert ring._free_bytes == 16384  # handed back once both chunks were reaped
+    ring.close()
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_registered_buffers_read_byte_exact_and_stay_registered_across_reuse(blob, direct):
+    path, data = blob
+    ring = iobatch.IoRing(depth=4, chunk=8192, direct=direct, pool_bytes=1 << 20, fixed_bytes=1 << 20)
+    rng = random.Random(5)
+    for _ in range(12):  # several chunks per read and more chunks than the depth
+        off, n = rng.randrange(0, 4 * 8192), rng.randrange(1, 6 * 8192)
+        r = ring.read(path, off, n)
+        assert r._slot >= 0
+        assert bytes(r.result()) == data[off:off + n]
+        r.release()
+    first = ring.read(path, 4096, 20000)
+    slot, buf = first._slot, first._buf
+    assert bytes(first.result()) == data[4096:24096]
+    first.release()
+    second = ring.read(path, 8192, 20000)  # the pooled buffer, still registered under the same slot
+    assert (second._buf, second._slot) == (buf, slot)
+    assert bytes(second.result()) == data[8192:28192]
+    ring.close()
+
+
+def test_a_buffer_past_the_budget_reads_unregistered(blob):
+    path, data = blob
+    ring = iobatch.IoRing(depth=4, chunk=8192, fixed_bytes=8192)
+    small, big = ring.read(path, 0, 4096), ring.read(path, 100, 20000)
+    assert small._slot >= 0 and big._slot == -1
+    assert bytes(small.result()) == data[:4096] and bytes(big.result()) == data[100:20100]
+    assert ring.registered_bytes == 4096
+    ring.close()
+
+
+def test_a_lock_limit_that_refuses_registration_reads_unregistered(blob):
+    path, data = blob
+    soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    resource.setrlimit(resource.RLIMIT_MEMLOCK, (0, hard))
+    try:
+        ring = iobatch.IoRing(depth=4, chunk=8192, fixed_bytes=1 << 20)
+        r = ring.read(path, 0, 20000)
+        assert r._slot == -1 and ring._free_slots == []  # ENOMEM: no later buffer is tried either
+        assert bytes(r.result()) == data[:20000]
+        ring.close()
+    finally:
+        resource.setrlimit(resource.RLIMIT_MEMLOCK, (soft, hard))
+
+
+def test_a_buffer_the_pool_drops_is_unregistered(blob):
+    path, data = blob
+    ring = iobatch.IoRing(depth=4, chunk=8192, pool_bytes=0, fixed_bytes=1 << 20)
+    r = ring.read(path, 0, 20000)
+    slot = r._slot
+    assert slot >= 0 and bytes(r.result()) == data[:20000]
+    r.release()
+    assert ring.registered_bytes == 0 and ring._free_slots[-1] == slot
+    again = ring.read(path, 4096, 20000)
+    assert again._slot == slot and bytes(again.result()) == data[4096:24096]
     ring.close()

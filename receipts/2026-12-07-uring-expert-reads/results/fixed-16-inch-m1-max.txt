@@ -1,0 +1,31 @@
+host: 16-inch M1 Max, 7.3.0-2-20261110.1-lab-ARCH, APPLE SSD AP4096R, memlock for the bench: unlimited (sudo prlimit, run as joshuawarren)
+ 14:52:42 up 20:39,  8 users,  load average: 1.75, 2.73, 2.65
+round 0 pooled plain    1140 MB in 0.135 s = 8478 MB/s, 97 CPU ms/GB
+round 0 pooled fixed    1140 MB in 0.127 s = 8992 MB/s, 35 CPU ms/GB
+round 0 pooled fixed    1140 MB in 0.122 s = 9334 MB/s, 24 CPU ms/GB
+round 0 pooled plain    1140 MB in 0.121 s = 9443 MB/s, 31 CPU ms/GB
+round 1 pooled fixed    1140 MB in 0.124 s = 9198 MB/s, 25 CPU ms/GB
+round 1 pooled plain    1140 MB in 0.124 s = 9235 MB/s, 30 CPU ms/GB
+round 1 pooled plain    1140 MB in 0.121 s = 9458 MB/s, 30 CPU ms/GB
+round 1 pooled fixed    1140 MB in 0.121 s = 9450 MB/s, 24 CPU ms/GB
+round 2 pooled plain    1140 MB in 0.121 s = 9437 MB/s, 29 CPU ms/GB
+round 2 pooled fixed    1140 MB in 0.125 s = 9140 MB/s, 23 CPU ms/GB
+round 2 pooled fixed    1140 MB in 0.121 s = 9422 MB/s, 23 CPU ms/GB
+round 2 pooled plain    1140 MB in 0.121 s = 9429 MB/s, 30 CPU ms/GB
+round 3 pooled fixed    1140 MB in 0.121 s = 9434 MB/s, 23 CPU ms/GB
+round 3 pooled plain    1140 MB in 0.124 s = 9236 MB/s, 29 CPU ms/GB
+round 3 pooled plain    1140 MB in 0.120 s = 9468 MB/s, 28 CPU ms/GB
+round 3 pooled fixed    1140 MB in 0.121 s = 9409 MB/s, 24 CPU ms/GB
+round 4 pooled plain    1140 MB in 0.122 s = 9381 MB/s, 29 CPU ms/GB
+round 4 pooled fixed    1140 MB in 0.127 s = 8950 MB/s, 23 CPU ms/GB
+round 4 pooled fixed    1140 MB in 0.121 s = 9436 MB/s, 24 CPU ms/GB
+round 4 pooled plain    1140 MB in 0.121 s = 9454 MB/s, 29 CPU ms/GB
+round 5 pooled fixed    1140 MB in 0.121 s = 9438 MB/s, 24 CPU ms/GB
+round 5 pooled plain    1140 MB in 0.126 s = 9090 MB/s, 29 CPU ms/GB
+round 5 pooled plain    1140 MB in 0.121 s = 9390 MB/s, 31 CPU ms/GB
+round 5 pooled fixed    1140 MB in 0.121 s = 9461 MB/s, 28 CPU ms/GB
+MEDIAN pooled plain    n=12 9410 MB/s (min 8478 max 9468), 30 CPU ms/GB
+MEDIAN pooled fixed    n=12 9416 MB/s (min 8950 max 9461), 24 CPU ms/GB
+ring fixed_bytes=0 registered_bytes=0
+ring fixed_bytes=536870912 registered_bytes=142639104
+ 14:52:45 up 20:39, 11 users,  load average: 1.77, 2.72, 2.65

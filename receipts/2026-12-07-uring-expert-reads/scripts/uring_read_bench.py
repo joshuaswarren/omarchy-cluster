@@ -53,16 +53,17 @@ def uring(direct, depth=64, chunk=1 << 20):
     return run
 
 
-_pooled = []
+_pooled = {}  # fixed_bytes -> the session's ring
 
 
-def uring_pooled(window=8):
+def uring_pooled(window=8, fixed_bytes=iobatch.POOL_BYTES):
     """One ring for the whole session, `window` experts in flight, each buffer released after its bytes are read: the
-    steady state of a stream-mode layer, where the same part sizes come round again."""
+    steady state of a stream-mode layer, where the same part sizes come round again. `fixed_bytes=0` reads into
+    unregistered buffers."""
     def run(work):
-        if not _pooled:
-            _pooled.append(iobatch.IoRing())
-        ring, got, live = _pooled[0], 0, []
+        if fixed_bytes not in _pooled:
+            _pooled[fixed_bytes] = iobatch.IoRing(fixed_bytes=fixed_bytes)
+        ring, got, live = _pooled[fixed_bytes], 0, []
         for p, o in work:
             live.append(ring.read(p, o, EXPERT))
             if len(live) == window:
@@ -93,6 +94,8 @@ def uring_fresh(window=8):
 arms = {"pread x4": pread4, "uring direct": uring(True), "uring buffered": uring(False)}
 if os.environ.get("POOL"):
     arms = {"window fresh": uring_fresh(), "window pooled": uring_pooled()}
+if os.environ.get("FIXED"):  # needs RLIMIT_MEMLOCK above the window's buffers, or every buffer reads unregistered
+    arms = {"pooled plain": uring_pooled(fixed_bytes=0), "pooled fixed": uring_pooled()}
 if os.environ.get("SWEEP"):
     arms = {"d%d c%dK" % (d, c >> 10): uring(True, d, c) for d in (16, 32, 64, 120) for c in (256 << 10, 1 << 20)}
 mbps = {k: [] for k in arms}
@@ -112,3 +115,5 @@ for r in range(rounds):
 for name in names:
     v = mbps[name]
     print("MEDIAN %-15s n=%d %.0f MB/s (min %.0f max %.0f), %.0f CPU ms/GB" % (name, len(v), statistics.median(v), min(v), max(v), statistics.median(cpu[name])))
+for budget, ring in _pooled.items():
+    print("ring fixed_bytes=%d registered_bytes=%d" % (budget, ring.registered_bytes))
