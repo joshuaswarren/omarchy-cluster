@@ -251,3 +251,25 @@ def test_a_held_expert_is_not_read_again_when_its_call_brings_more_than_the_cach
     cache.get_many([4])
     cache.get_many([4, 5, 6])
     assert cache.reads == 3 and list(cache.held) == [6]
+
+
+def test_a_route_profile_pins_each_layer_s_hottest_experts_at_load(tmp_path, monkeypatch):
+    """OMARCHY_EXPERT_PIN=FILE (a route profile): stream_experts reads each layer's most picked experts at load and
+    keeps them, so decode and prefill never miss on them."""
+    import json
+    switch = quantized_switch()
+    weight_map = ergo_checkpoint(tmp_path, switch)
+    counts = [0] * 8
+    counts[5], counts[2], counts[7], counts[0] = 40, 30, 20, 1
+    prof = tmp_path / "route.json"
+    prof.write_text(json.dumps({"calls": 1, "layers": {"1": {"tokens": 10, "counts": counts}}}))
+    monkeypatch.setenv("OMARCHY_EXPERT_PIN", str(prof))
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=4, chunk=2)
+    assert switch.fc1.cache.pinned == {5, 2, 7} and switch.fc1.cache.reads == 3
+    x, _ = routed(1)
+    for pick in ([[[1, 4]]], [[[3, 6]]], [[[5, 2]]]):
+        switch(x, mx.array(pick))
+    assert switch.fc1.cache.reads == 7  # 1, 4, 3, 6 missed; 5 and 2 were held from load
