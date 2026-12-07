@@ -1,5 +1,6 @@
 """io_uring reads: every range comes back byte-exact, past the queue depth, and a range past the end fails by name."""
 import errno
+import gc
 import json
 import os
 import random
@@ -226,7 +227,7 @@ def test_a_lock_limit_that_refuses_registration_reads_unregistered(blob):
     try:
         ring = iobatch.IoRing(depth=4, chunk=8192, fixed_bytes=1 << 20)
         r = ring.read(path, 0, 20000)
-        assert r._slot == -1 and ring._free_slots == []  # ENOMEM: no later buffer is tried either
+        assert r._slot == -1
         assert bytes(r.result()) == data[:20000]
         ring.close()
     finally:
@@ -243,4 +244,48 @@ def test_a_buffer_the_pool_drops_is_unregistered(blob):
     assert ring.registered_bytes == 0 and ring._free_slots[-1] == slot
     again = ring.read(path, 4096, 20000)
     assert again._slot == slot and bytes(again.result()) == data[4096:24096]
+    ring.close()
+
+
+def test_a_buffer_the_lock_limit_refuses_leaves_room_for_a_smaller_one(blob):
+    path, data = blob
+    ring = iobatch.IoRing(depth=4, chunk=8192, fixed_bytes=1 << 20)
+    real = ring._set_slot
+    ring._set_slot = lambda slot, addr, size: -errno.ENOMEM if addr and size > 8192 else real(slot, addr, size)
+    big, small = ring.read(path, 0, 20000), ring.read(path, 0, 4096)
+    assert big._slot == -1 and small._slot >= 0
+    assert bytes(big.result()) == data[:20000] and bytes(small.result()) == data[:4096]
+    assert ring.registered_bytes == 4096
+    ring.close()
+
+
+def test_a_slot_the_kernel_will_not_release_stays_charged(blob):
+    path, data = blob
+    ring = iobatch.IoRing(depth=4, chunk=8192, pool_bytes=0, fixed_bytes=1 << 20)
+    r = ring.read(path, 0, 20000)
+    slot, size = r._slot, len(r._buf)
+    assert slot >= 0 and bytes(r.result()) == data[:20000]
+    real = ring._set_slot
+    ring._set_slot = lambda s, addr, n: -errno.EBUSY if addr is None else real(s, addr, n)
+    r.release()
+    assert ring.registered_bytes == size and slot not in ring._free_slots
+    assert len(ring._stuck) == 1  # its mapping stays, so no new buffer can take the slot's address
+    ring.close()
+
+
+@pytest.mark.parametrize("pool_bytes", [0, 1 << 20])
+def test_a_read_dropped_without_release_hands_its_registered_buffer_back(blob, pool_bytes):
+    path, data = blob
+    ring = iobatch.IoRing(depth=4, chunk=8192, pool_bytes=pool_bytes, fixed_bytes=1 << 20)
+    r = ring.read(path, 0, 20000)
+    slot, buf_id = r._slot, id(r._buf)
+    assert slot >= 0 and bytes(r.result()) == data[:20000]
+    del r
+    gc.collect()
+    if pool_bytes:  # pooled, still registered: the next read of its size takes it with its slot
+        again = ring.read(path, 4096, 20000)
+        assert (id(again._buf), again._slot) == (buf_id, slot)
+        assert bytes(again.result()) == data[4096:24096]
+    else:  # unregistered: no address in the table outlives its mapping
+        assert ring.registered_bytes == 0 and ring._slots == {} and slot in ring._free_slots
     ring.close()

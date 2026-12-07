@@ -22,6 +22,7 @@ import enum
 import mmap
 import os
 import threading
+import weakref
 from collections import deque
 
 ALIGN = 4096
@@ -100,6 +101,11 @@ class Read:
         self._buf = ring._take(max(end - start, ALIGN))
         self._addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
         self._slot = ring._slots.get(self._addr, -1)  # its fixed-buffer index, or -1 when not registered
+        # A registered buffer outlives a Read dropped without release(): its mapping, and so its address, must not go
+        # back to the system while the kernel's slot points at it, so the Read's death hands it back to the ring.
+        self._finalizer = weakref.finalize(self, ring._give, self._buf) if self._slot >= 0 else None
+        if self._finalizer is not None:
+            self._finalizer.atexit = False
         self._fd, self._direct = fd, direct
         self._open = 0  # chunks issued or queued and not yet complete
         self._kernel = 0  # chunks the kernel holds: the buffer is not ours to reuse until they are reaped
@@ -166,6 +172,7 @@ class IoRing:
         self._lock = threading.RLock()
         self._slots = {}  # buffer address -> fixed-buffer index
         self._free_slots = []
+        self._stuck = []  # buffers the kernel refused to unregister: kept mapped so no new buffer takes their address
         if fixed_bytes > 0 and lib.fixed and lib.io_uring_register_buffers_sparse(self._ring, SLOTS) == 0:
             self._free_slots = list(range(SLOTS - 1, -1, -1))
 
@@ -178,6 +185,7 @@ class IoRing:
                 self._ring = None
                 self._slots.clear()
                 self._free_slots = []
+                self._stuck = []
             for fd, _ in self._fds.values():
                 os.close(fd)
             self._fds.clear()
@@ -201,25 +209,28 @@ class IoRing:
         if not self._free_slots or self.registered_bytes + len(buf) > self.fixed_bytes:
             return
         addr, slot = ctypes.addressof(ctypes.c_char.from_buffer(buf)), self._free_slots.pop()
-        rc = self._set_slot(slot, addr, len(buf))
-        if rc < 0:
+        if self._set_slot(slot, addr, len(buf)) < 0:  # ENOMEM is this buffer against the lock limit: a smaller may fit
             self._free_slots.append(slot)
-            if rc == -errno.ENOMEM:  # RLIMIT_MEMLOCK: later buffers would be refused as well
-                self._free_slots = []
             return
         self._slots[addr] = slot
         self.registered_bytes += len(buf)
 
     def _unregister(self, buf):
         addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
-        slot = self._slots.pop(addr, None)
-        if slot is not None:
-            self._set_slot(slot, None, 0)
-            self._free_slots.append(slot)
-            self.registered_bytes -= len(buf)
+        slot = self._slots.get(addr)
+        if slot is None:
+            return
+        if self._set_slot(slot, None, 0) < 0:  # the kernel still holds it: keep it charged, mapped and out of reuse
+            self._stuck.append(buf)
+            return
+        del self._slots[addr]
+        self._free_slots.append(slot)
+        self.registered_bytes -= len(buf)
 
     def _give_back(self, read):
         buf, read._buf = read._buf, None
+        if read._finalizer is not None:
+            read._finalizer.detach()
         self._give(buf)
 
     def _give(self, buf):
