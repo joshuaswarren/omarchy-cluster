@@ -183,12 +183,29 @@ def gpu_client_budget_bytes(drm_root="/sys/class/drm"):
     return None
 
 
+def vulkan_heap_budget_bytes(fraction=0.85):
+    """Bytes the loaded MLX device heap can hold, or None. A Vulkan ICD may expose a heap well below MemAvailable
+    (the M2 Max system ICD: 62 GiB of 94 GB; the allocator refused at ~91 percent of it, 2026-12-07), and
+    HK_SYSMEM does not move that ICD's heap. Read only when mlx.core is already loaded: the rank has it, the
+    agent must never import it."""
+    import sys
+    mx = sys.modules.get("mlx.core")
+    info = getattr(mx, "device_info", None)
+    if info is None:
+        return None
+    try:
+        total = int(info().get("total_memory") or 0)
+    except Exception:  # noqa: BLE001 - a backend without device_info keeps the other limits
+        return None
+    return int(total * fraction) if total > 0 else None
+
+
 def memory_budget_bytes():
     """Free memory a GPU allocation may actually use: MemAvailable, or less where the kernel caps one client's
-    GPU memory below it (gpu_client_budget_bytes). The rank budgets layers and streamed experts against this."""
-    free = memory_free_bytes()
-    client = gpu_client_budget_bytes()
-    return min(free, client) if client is not None else free
+    GPU memory below it (gpu_client_budget_bytes) or the loaded device heap is smaller (vulkan_heap_budget_bytes).
+    The rank budgets layers and streamed experts against this."""
+    limits = [memory_free_bytes(), gpu_client_budget_bytes(), vulkan_heap_budget_bytes()]
+    return min(b for b in limits if b is not None)
 
 
 def gpu_backend():

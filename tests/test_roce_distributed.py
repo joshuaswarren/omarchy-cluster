@@ -1483,6 +1483,60 @@ def test_pipeline_inner_broadcast_branch_uses_send_recv(monkeypatch):
     assert not any(c[0] == "all_gather" for c in calls)
 
 
+def test_enable_pipeline_layers_finds_mask_helpers_in_cache_module(monkeypatch):
+    """mlx_lm 0.32.3.dev moved create_attention_mask / create_ssm_mask from
+    models.base to models.cache (the M5's overlay venv, 2026-12-07: rank 0
+    died with ImportError at boot). Either home must work."""
+    class _FakeArr:
+        def __init__(self, shape, dtype="bf16"):
+            self.shape, self.dtype = shape, dtype
+
+        def __getitem__(self, sl):
+            return self
+
+    class _FakePipelineMixin:
+        def pipeline(self, g):
+            self.pipeline_size = 1
+
+    used = []
+    fake_mx = types.SimpleNamespace(zeros=lambda shape, dtype=None: _FakeArr(shape, dtype),
+                                    distributed=types.SimpleNamespace())
+    fake_cache = types.SimpleNamespace(
+        create_attention_mask=lambda h, cache=None: used.append("cache-mask") or "mask")
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setitem(sys.modules, "mlx_lm", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mlx_lm.models", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.base", types.SimpleNamespace(BaseModelArgs=object))
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.cache", fake_cache)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.pipeline",
+                        types.SimpleNamespace(PipelineMixin=_FakePipelineMixin))
+    monkeypatch.setattr(roce_distributed, "_PIPELINED_INNER_CACHE", {})
+
+    def _emb(ids):
+        return _FakeArr((ids.shape[0], ids.shape[1], 16))
+    _emb.weight = _FakeArr((100, 16))
+
+    class _Inner:
+        def __init__(self):
+            self.embed_tokens = _emb
+            self.layers = [lambda h, mask=None, cache=None: h]
+            self.norm = lambda h: h
+
+        @property
+        def pipeline_layers(self):
+            return [l for l in self.layers if l is not None]
+
+    class _Outer:
+        def __init__(self):
+            self.args = types.SimpleNamespace(hidden_size=16)
+            self.model = _Inner()
+
+    m = roce_distributed.enable_pipeline_layers(_Outer())
+    m.model(_FakeArr((1, 3), "i32"), cache=[None])
+    assert used == ["cache-mask"]
+
+
 def test_pipeline_inner_broadcast_relay_nrank(monkeypatch):
     """size-4 ring: the boundary broadcast relays 0 -> 1 -> 2 -> 3 in
     size-1 chunks - each middle hop recv_likes then forwards - and no rank

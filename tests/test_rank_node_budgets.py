@@ -37,6 +37,21 @@ def test_memory_budget_caps_free_at_client_limit(monkeypatch):
     assert facts.memory_budget_bytes() == 64 * 1024**3
 
 
+def test_memory_budget_caps_free_at_the_vulkan_device_heap(monkeypatch):
+    """M2 Max, 2026-12-07: MemAvailable 85.8 GB and client_limit 87.5 GB, but the system Vulkan ICD exposes a
+    62 GiB heap and the allocator refused at ~91 percent of it, so the planner kept 70 GB of layers resident and
+    the rank died loading. The heap only exists once mlx.core is loaded (the rank), never in the agent."""
+    import sys
+    monkeypatch.setattr(facts, "memory_free_bytes", lambda: 85_842_378_752)
+    monkeypatch.setattr(facts, "gpu_client_budget_bytes", lambda: 87_571_061_328)
+    monkeypatch.setitem(sys.modules, "mlx.core", SimpleNamespace(device_info=lambda: {"total_memory": 66_571_993_088}))
+    assert facts.memory_budget_bytes() == int(66_571_993_088 * 0.85)
+    monkeypatch.setitem(sys.modules, "mlx.core", SimpleNamespace(device_info=lambda: {}))
+    assert facts.memory_budget_bytes() == 85_842_378_752
+    monkeypatch.delitem(sys.modules, "mlx.core", raising=False)
+    assert facts.memory_budget_bytes() == 85_842_378_752
+
+
 def test_parameter_eval_chunks_group_layers_in_order():
     params = [("model.layers.10.mlp.up", "w10"), ("model.embed_tokens.weight", "emb"),
               ("model.layers.2.mlp.up", "w2"), ("lm_head.weight", "head")]
