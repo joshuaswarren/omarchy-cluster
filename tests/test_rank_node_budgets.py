@@ -56,6 +56,7 @@ def test_memory_budget_takes_an_explicit_cap_for_ranks_that_share_a_node(monkeyp
     """Two streaming ranks on one node each saw the whole free memory, so the shorter one loaded its experts resident
     and took 87 GB. OMARCHY_MEMORY_BUDGET_BYTES bounds each rank to its share."""
     monkeypatch.setattr(facts, "memory_free_bytes", lambda: 115 * 1024**3)
+    monkeypatch.setattr(facts, "vulkan_heap_budget_bytes", lambda: None)
     monkeypatch.setattr(facts, "gpu_client_budget_bytes", lambda: None)
     monkeypatch.setenv("OMARCHY_MEMORY_BUDGET_BYTES", str(57 * 1024**3))
     assert facts.memory_budget_bytes() == 57 * 1024**3
