@@ -50,7 +50,7 @@ def test_stream_short_layers_respects_max_per_layer_and_cache_limit(monkeypatch)
     monkeypatch.setattr(planner, "stream_layers", lambda _f, _i: 10)
     monkeypatch.setattr(planner, "resident_experts", lambda _f, _n, _i: 14)
 
-    def fake_stream(layers, path, weight_map, per_layer, top_k):
+    def fake_stream(layers, path, weight_map, per_layer, top_k, rank=None):
         seen["per_layer"] = per_layer
         return len(layers)
 

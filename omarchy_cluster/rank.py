@@ -286,7 +286,8 @@ def _stream_short_layers(inner, model_ref):
     cap_env = os.environ.get("OMARCHY_STREAM_MAX_PER_LAYER")
     if cap_env is not None and cap_env.strip().isdecimal():
         per_layer = min(per_layer, int(cap_env.strip()))
-    n = experts.stream_experts(inner.layers, info["path"], info["weight_map"], per_layer, info["top_k"])
+    n = experts.stream_experts(inner.layers, info["path"], info["weight_map"], per_layer, info["top_k"],
+                               rank=inner.pipeline_rank)
     object.__setattr__(inner, "omarchy_streamed_layers", int(n))
     if n:
         # Cap MLX's allocator cache when streaming experts so transient buffers do not push the rank into swap.

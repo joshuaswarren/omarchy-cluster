@@ -235,3 +235,12 @@ def test_route_profile_counts_picks_per_layer_and_flushes(tmp_path, monkeypatch)
     assert data["layers"]["63"]["counts"][7] == 1 and data["layers"]["63"]["tokens"] == 1
     monkeypatch.delenv("OMARCHY_ROUTE_PROFILE")
     assert experts.RouteProfile.from_env() is None
+
+
+def test_route_profile_path_carries_the_rank(tmp_path, monkeypatch):
+    """Two ranks on one host wrote OMARCHY_ROUTE_PROFILE to the same file and rank 0 overwrote rank 2's layers
+    0-15 (zero-NFS Ergo, 2026-12-07); a rank's profile goes to FILE.rank<N>.json."""
+    from omarchy_cluster import experts
+    monkeypatch.setenv("OMARCHY_ROUTE_PROFILE", str(tmp_path / "route.json"))
+    assert experts.RouteProfile.from_env(rank=2).path == str(tmp_path / "route.rank2.json")
+    assert experts.RouteProfile.from_env().path == str(tmp_path / "route.json")

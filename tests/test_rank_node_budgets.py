@@ -104,7 +104,7 @@ def test_stream_short_layers_budgets_against_client_limit(monkeypatch):
 
     monkeypatch.setattr(planner, "resident_experts", fake_resident)
 
-    def fake_stream(layers, path, weight_map, per_layer, top_k):
+    def fake_stream(layers, path, weight_map, per_layer, top_k, rank=None):
         seen["per_layer"] = per_layer
         return len(layers)
 
