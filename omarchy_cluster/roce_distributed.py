@@ -18,7 +18,6 @@ Two group shapes share one hop negotiation:
 from __future__ import annotations
 
 import array
-import errno
 import json
 import os
 import socket
@@ -574,21 +573,6 @@ def _accept(srv, wait_s):
     return conn
 
 
-def _connect_retry(host, port, wait_s):
-    deadline = time.monotonic() + float(wait_s)
-    while True:
-        try:
-            conn = socket.create_connection((host, int(port)), timeout=5.0)
-            conn.settimeout(None)
-            return conn
-        except OSError as e:
-            if time.monotonic() >= deadline or e.errno not in (
-                    errno.ECONNREFUSED, errno.ETIMEDOUT, errno.EHOSTUNREACH,
-                    None):
-                raise
-            time.sleep(0.25)
-
-
 def _open_bootstrap_socket(rank, host, port, wait_s=60.0):
     """Establish the paired bootstrap TCP socket between rank 0 and rank 1.
     Either rank may start first."""
@@ -598,7 +582,7 @@ def _open_bootstrap_socket(rank, host, port, wait_s=60.0):
             return _accept(srv, wait_s)
         finally:
             srv.close()
-    return _connect_retry(host, port, wait_s)
+    return roce_bench.connect_retry(host, port, wait_s)
 
 
 def _mx_alloc(shape, dtype):
@@ -1084,7 +1068,7 @@ def connect_pipeline_group(
             srv = _listen(bind_host, _split_addr(hosts[rank])[1])
         if rank > 0:
             host, port = _split_addr(hosts[rank - 1])
-            sock = _connect_retry(host, port, connect_wait_s)
+            sock = roce_bench.connect_retry(host, port, connect_wait_s)
             hops[rank - 1] = _negotiate_hop(sock, 1, **neg)
         if srv is not None:
             hops[rank + 1] = _negotiate_hop(_accept(srv, connect_wait_s), 0, **neg)
