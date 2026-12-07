@@ -207,3 +207,23 @@ def test_fused_switch_mlp_and_prefetched_shared_bit_exact(tmp_path, monkeypatch,
     # shared_experts must be evaluated exactly once (prefetched during switch_mlp, returned from cache)
     assert calls[0] == 1
 
+
+def test_route_profile_counts_picks_per_layer_and_flushes(tmp_path, monkeypatch):
+    """OMARCHY_ROUTE_PROFILE=FILE: every routing call adds its picks to a per-layer histogram; flush writes one
+    JSON object per layer with the counts and the number of routed tokens, so a decode run yields the expert
+    hit CDF that decides which experts stay resident (G3 speed plan, 2026-12-07)."""
+    import numpy as np
+    from omarchy_cluster import experts
+    out = tmp_path / "route.json"
+    monkeypatch.setenv("OMARCHY_ROUTE_PROFILE", str(out))
+    prof = experts.RouteProfile.from_env()
+    assert prof is not None
+    prof.add(1, np.array([[3, 5], [3, 7]]), 8)   # 2 tokens, top-2
+    prof.add(1, np.array([[3, 0]]), 8)            # 1 token
+    prof.add(63, np.array([[7]]), 8)
+    prof.flush()
+    data = json.loads(out.read_text())
+    assert data["layers"]["1"] == {"tokens": 3, "counts": [1, 0, 0, 3, 0, 1, 0, 1]}
+    assert data["layers"]["63"]["counts"][7] == 1 and data["layers"]["63"]["tokens"] == 1
+    monkeypatch.delenv("OMARCHY_ROUTE_PROFILE")
+    assert experts.RouteProfile.from_env() is None
