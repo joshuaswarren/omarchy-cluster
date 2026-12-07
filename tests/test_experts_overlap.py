@@ -196,6 +196,8 @@ def test_fused_switch_mlp_and_prefetched_shared_bit_exact(tmp_path, monkeypatch,
     layer.mlp = nn.Module()
     layer.mlp.switch_mlp = switch
     layer.mlp.shared_experts = CountingShared(shared_w)
+    profile_path = tmp_path / "route.json"
+    monkeypatch.setenv("OMARCHY_ROUTE_PROFILE", str(profile_path))
     experts.stream_experts([None, layer], str(tmp_path), {k: shard.name for k in tensors}, capacity=2, chunk=2)
 
     monkeypatch.setenv("OMARCHY_EXPERT_OVERLAP", "1")
@@ -206,4 +208,30 @@ def test_fused_switch_mlp_and_prefetched_shared_bit_exact(tmp_path, monkeypatch,
     assert mx.array_equal(got_shared, want_shared).item()
     # shared_experts must be evaluated exactly once (prefetched during switch_mlp, returned from cache)
     assert calls[0] == 1
+    # the profile saw this call exactly once on both the fused decode (seq_len 1) and the chunked prefill
+    # (seq_len 6, which routes through plan.of) path: one call, seq_len tokens, 2 picks per token
+    layer.mlp.switch_mlp.fc1.plan.profile.flush()
+    rec = json.loads(profile_path.read_text())
+    assert rec["calls"] == 1 and rec["layers"]["1"]["tokens"] == seq_len
+    assert sum(rec["layers"]["1"]["counts"]) == 2 * seq_len
 
+
+def test_route_profile_counts_picks_per_layer_and_flushes(tmp_path, monkeypatch):
+    """OMARCHY_ROUTE_PROFILE=FILE: every routing call adds its picks to a per-layer histogram; flush writes one
+    JSON object per layer with the counts and the number of routed tokens, so a decode run yields the expert
+    hit CDF that decides which experts stay resident (G3 speed plan, 2026-12-07)."""
+    np = pytest.importorskip("numpy")
+    from omarchy_cluster import experts
+    out = tmp_path / "route.json"
+    monkeypatch.setenv("OMARCHY_ROUTE_PROFILE", str(out))
+    prof = experts.RouteProfile.from_env()
+    assert prof is not None
+    prof.add(1, np.array([[3, 5], [3, 7]]), 8)   # 2 tokens, top-2
+    prof.add(1, np.array([[3, 0]]), 8)            # 1 token
+    prof.add(63, np.array([[7]]), 8)
+    prof.flush()
+    data = json.loads(out.read_text())
+    assert data["layers"]["1"] == {"tokens": 3, "counts": [1, 0, 0, 3, 0, 1, 0, 1]}
+    assert data["layers"]["63"]["counts"][7] == 1 and data["layers"]["63"]["tokens"] == 1
+    monkeypatch.delenv("OMARCHY_ROUTE_PROFILE")
+    assert experts.RouteProfile.from_env() is None

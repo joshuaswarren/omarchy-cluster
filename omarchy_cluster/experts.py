@@ -24,6 +24,50 @@ _ERGO = re.compile(r"(?:^|\.)layers\.(\d+)\.feed_forward\.(up|down)_proj(_scale)
 _CONVERTED = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.switch_mlp\.(%s)\.(weight|scales|biases)$" % "|".join(PROJECTIONS))
 
 
+class RouteProfile:
+    """Per-layer histogram of the router's expert picks, written as JSON to ``OMARCHY_ROUTE_PROFILE`` at every
+    ``flush_every`` routing calls and at exit. The hit CDF it yields decides which experts are worth keeping
+    resident when the checkpoint does not fit in RAM; nobody had measured real routing before 2026-12-07."""
+
+    def __init__(self, path, flush_every=256):
+        self.path = path
+        self.flush_every = flush_every
+        self.layers = {}  # layer -> {"tokens": n, "counts": numpy array}
+        self.calls = 0
+
+    @classmethod
+    def from_env(cls):
+        path = os.environ.get("OMARCHY_ROUTE_PROFILE", "").strip()
+        if not path:
+            return None
+        prof = cls(path)
+        import atexit
+        atexit.register(prof.flush)
+        return prof
+
+    def add(self, layer, picks, n_experts):
+        """picks: an integer array [..., top_k] of expert ids from one routing call of `layer`."""
+        import numpy as np
+        picks = np.asarray(picks)
+        row = self.layers.get(layer)
+        if row is None:
+            row = self.layers[layer] = {"tokens": 0, "counts": np.zeros(n_experts, dtype=np.int64)}
+        row["counts"] += np.bincount(picks.reshape(-1), minlength=n_experts)[:n_experts]
+        row["tokens"] += int(picks.size // (picks.shape[-1] or 1))
+        self.calls += 1
+        if self.calls % self.flush_every == 0:
+            self.flush()
+
+    def flush(self):
+        data = {"calls": self.calls, "layers": {
+            str(layer): {"tokens": row["tokens"], "counts": row["counts"].tolist()}
+            for layer, row in sorted(self.layers.items())}}
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, self.path)
+
+
 def expert_index(weight_map):
     """{(layer, projection, part): checkpoint name} of every expert tensor the streamer knows how to read."""
     out = {}
@@ -256,16 +300,19 @@ def _streamed_linear_class():
         host-to-device copies are done once per layer instead of three times. The key is the array object:
         the caller holds it through the call, so a held key cannot alias a new array."""
 
-        __slots__ = ("key", "value")
+        __slots__ = ("key", "value", "layer", "profile", "n_experts")
 
-        def __init__(self):
+        def __init__(self, layer=None, profile=None, n_experts=0):
             self.key = None
             self.value = None
+            self.layer, self.profile, self.n_experts = layer, profile, n_experts
 
         def of(self, indices, chunk):
             if indices is self.key:
                 return self.value
             picks = np.array(indices)
+            if self.profile is not None:
+                self.profile.add(self.layer, picks, self.n_experts)
             flat = picks.reshape(-1)
             order = np.argsort(flat, kind="stable")
             by_expert = flat[order]
@@ -389,6 +436,9 @@ def _streamed_linear_class():
                 h = self.activation(self.fc1(mx.expand_dims(x, (-2, -3)), indices))
                 return self.fc2(h, indices).squeeze(-2)
             # Decode (single chunk): interleave (fc1[e], fc2[e]) reads, overlap shared_experts, fuse fc1 -> act -> fc2.
+            plan = self.fc1.plan  # this path never calls plan.of, so the picks are recorded here
+            if plan.profile is not None:
+                plan.profile.add(plan.layer, picks, plan.n_experts)
             x_exp = mx.expand_dims(x, (-2, -3))
             rows = mx.broadcast_to(x_exp, picks.shape + tuple(x_exp.shape[-2:])).reshape(flat.size, *x_exp.shape[-2:])
             eids = [int(e) for e in uniq]
@@ -434,6 +484,7 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk):
     quantized routed experts are left as they are. Returns how many layers stream. Their resident expert arrays are
     dropped unread, so a lazy load never reads them."""
     cls, plan_cls, prefetched_shared_cls, fused_mlp_cls = _streamed_linear_class()
+    profile = RouteProfile.from_env()
     index = expert_index(weight_map)
     count = 0
     for i, layer in enumerate(layers):
@@ -455,7 +506,8 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk):
                        for part, name in parts.items()}
             caches[p] = ExpertCache(sources, capacity)
         ordered = [p for p in PROJECTIONS if p in caches]
-        plan = plan_cls()  # the projections of this switch route the same picks: build the tables once
+        # the projections of this switch route the same picks: build the tables once
+        plan = plan_cls(layer=i, profile=profile, n_experts=int(getattr(switch, ordered[0]).scales.shape[0]))
         for idx, p in enumerate(ordered):
             nxt = caches[ordered[idx + 1]] if idx + 1 < len(ordered) else None
             setattr(switch, p, cls(getattr(switch, p), caches[p], chunk, plan, next_cache=nxt))
