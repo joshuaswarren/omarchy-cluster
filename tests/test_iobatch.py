@@ -50,6 +50,22 @@ def test_a_range_past_the_end_fails_and_leaves_the_others_whole(blob):
     ring.close()
 
 
+@pytest.mark.parametrize("direct", [True, False])
+def test_a_file_ending_inside_a_block_fails_the_range_past_it(direct):
+    d = tempfile.TemporaryDirectory(dir=os.path.dirname(__file__))
+    path = os.path.join(d.name, "short.bin")
+    with open(path, "wb") as f:
+        f.write(b"x" * 123)
+    ring = iobatch.IoRing(depth=2, chunk=4096, direct=direct)
+    r = ring.read(path, 0, 200)
+    with pytest.raises(OSError):
+        r.result()
+    assert r.status is iobatch.Status.IO_ERROR
+    assert bytes(ring.read(path, 100, 23).result()) == b"x" * 23
+    ring.close()
+    d.cleanup()
+
+
 def test_a_filesystem_without_o_direct_reads_buffered(tmp_path):
     path = tmp_path / "blob.bin"
     data = random.Random(5).randbytes(50000)

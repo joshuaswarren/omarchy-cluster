@@ -114,7 +114,8 @@ class IoRing:
             raise ValueError("chunk must be a multiple of %d" % ALIGN)
         self.depth, self.chunk, self.direct = depth, chunk, direct
         self._lib = lib
-        self._ring = ctypes.create_string_buffer(1024)  # struct io_uring is opaque here and far smaller
+        # struct io_uring is opaque here; 216 bytes in liburing 2.15 on LP64, so a page leaves room for growth.
+        self._ring = ctypes.create_string_buffer(4096)
         rc = lib.io_uring_queue_init(depth, self._ring, 0)
         if rc < 0:
             raise OSError(-rc, "io_uring_queue_init: " + os.strerror(-rc))
@@ -193,11 +194,11 @@ class IoRing:
                 if res < 0:
                     r.status, r.error = Status.IO_ERROR, "read at %d: %s" % (off, os.strerror(-res))
                 elif res < n and off + res < r.offset + r.length:
-                    if res == 0:
-                        r.status, r.error = Status.IO_ERROR, "end of file at %d" % off
-                    else:  # a short read that stops before the range ends: issue the rest, on the block grid
-                        at = (off + res) & ~(ALIGN - 1) if r._direct else off + res
-                        self._queued.appendleft((r, at, off + n - at))
+                    # Zero bytes, or an O_DIRECT read stopping inside a block, is the end of the file.
+                    if res == 0 or (r._direct and (off + res) % ALIGN):
+                        r.status, r.error = Status.IO_ERROR, "end of file at %d" % (off + res)
+                    else:  # a short read on the block grid: issue the rest
+                        self._queued.appendleft((r, off + res, n - res))
                         r._open += 1
                 r._open -= 1
                 if r.status is Status.PENDING and r._open == 0:
@@ -219,6 +220,6 @@ class IoRing:
                 if not self._inflight:
                     self._issue()
                     if not self._inflight:
-                        read.status = Status.NOT_COMPLETED
+                        read.status, read.error = Status.NOT_COMPLETED, "pending read with nothing queued or in flight"
                         break
                 self._reap(True)

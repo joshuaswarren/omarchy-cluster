@@ -236,7 +236,8 @@ def _queue(src, e):
 
 
 class ExpertCache:
-    """The experts of one projection: the `capacity` most recently used as arrays, the rest read on demand."""
+    """The experts of one projection: the `capacity` most recently used as arrays, the rest read on demand. Used from
+    the inference thread only: `_inflight` has no lock."""
 
     def __init__(self, sources, capacity):
         self.sources = sources  # {"weight": ExpertSource, "scales": ..., optional "biases": ...}

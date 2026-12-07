@@ -24,9 +24,9 @@ quiet (load 2-5).
 
 ## Tests
 
-`tests/test_iobatch.py` (5 cases: byte-exact ranges across chunks and past the queue depth, direct and buffered; a
-range past the end fails by name; tmpfs falls back to buffered; the expert cache reads on the ring what pread reads)
-passes on both hosts. With every chunk read into the start of its buffer, 4 of the 5 fail. `tests/test_experts_overlap.py`
+`tests/test_iobatch.py` (7 cases: byte-exact ranges across chunks and past the queue depth, direct and buffered; a
+range past the end fails by name; a file ending inside a block fails the range past it, direct and buffered; tmpfs falls back to buffered; the expert cache reads on the ring what pread reads)
+passes on both hosts. With every chunk read into the start of its buffer, 4 of the first 5 fail; on the pre-fix short-read logic the end-of-file case hangs. `tests/test_experts_overlap.py`
 and `tests/test_experts_mlx.py` give the same result with and without this change on the 16-inch (21 pass; the same
 2 `test_experts_mlx` cases fail on main by one bfloat16 ulp).
 
