@@ -56,7 +56,7 @@ def _lib():
             lib.io_uring_prep_read.argtypes = [p, i, p, u32, u64]
             lib.io_uring_sqe_set_data64.argtypes = [p, u64]
             lib.io_uring_submit.argtypes = [p]
-            lib.io_uring_wait_cqe.argtypes = [p, ctypes.POINTER(p)]
+            lib.io_uring_submit_and_wait.argtypes = [p, u32]
             lib.io_uring_peek_cqe.argtypes = [p, ctypes.POINTER(p)]
             lib.io_uring_cqe_seen.argtypes = [p, p]
             lib.io_uring_cqe_get_data64.argtypes = [p]
@@ -182,9 +182,15 @@ class IoRing:
     def _reap(self, wait):
         lib = self._lib
         cqe = ctypes.c_void_p()
-        rc = -errno.EINTR
-        while rc == -errno.EINTR:
-            rc = (lib.io_uring_wait_cqe if wait else lib.io_uring_peek_cqe)(self._ring, ctypes.byref(cqe))
+        if wait:
+            # Submits whatever a failed io_uring_submit left in the SQ before waiting, so a tag in _inflight always
+            # has its command in the kernel; a submit the kernel keeps refusing raises here instead of waiting forever.
+            rc = -errno.EINTR
+            while rc == -errno.EINTR:
+                rc = lib.io_uring_submit_and_wait(self._ring, 1)
+            if rc < 0:
+                raise OSError(-rc, "io_uring_submit_and_wait: " + os.strerror(-rc))
+        rc = lib.io_uring_peek_cqe(self._ring, ctypes.byref(cqe))
         while rc == 0 and cqe.value:
             c = _Cqe.from_address(cqe.value)
             tag, res = c.user_data, c.res

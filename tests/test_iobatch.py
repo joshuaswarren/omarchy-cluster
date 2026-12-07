@@ -1,9 +1,11 @@
 """io_uring reads: every range comes back byte-exact, past the queue depth, and a range past the end fails by name."""
+import errno
 import json
 import os
 import random
 import struct
 import tempfile
+import threading
 
 import pytest
 
@@ -93,3 +95,30 @@ def test_the_expert_cache_reads_on_the_ring_what_pread_reads(monkeypatch):
     for e in picks:
         assert bytes(cache._inflight.pop((e, "weight")).result()) == src.read_bytes(e)
     d.cleanup()
+
+
+def test_a_refused_submit_neither_loses_its_reads_nor_wedges_the_ring(blob):
+    path, data = blob
+
+    class RefuseOnce:
+        def __init__(self, lib):
+            self._lib, self.left = lib, 1
+
+        def __getattr__(self, name):
+            return getattr(self._lib, name)
+
+        def io_uring_submit(self, ring):
+            if self.left:
+                self.left -= 1
+                return -errno.EBUSY
+            return self._lib.io_uring_submit(ring)
+
+    ring = iobatch.IoRing(depth=4, chunk=8192, direct=True)
+    ring._lib = RefuseOnce(ring._lib)
+    with pytest.raises(OSError):
+        ring.read(path, 0, 20000)
+    # The refused commands are still staged; waiting submits them, so close() drains instead of blocking forever.
+    closer = threading.Thread(target=ring.close)
+    closer.start()
+    closer.join(10)
+    assert not closer.is_alive()
