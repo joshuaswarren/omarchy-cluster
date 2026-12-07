@@ -1,0 +1,20 @@
+4 passed in 0.11s
+purge available: 1; 26.6.2 Apple M1 Ultra
+round 0 pread x4      1140 MB in 1.435 s = 795 MB/s, 225 CPU ms/GB
+round 0 mtlio pooled  1140 MB in 1.723 s = 662 MB/s, 321 CPU ms/GB
+round 0 mtlio pooled  1140 MB in 1.409 s = 810 MB/s, 230 CPU ms/GB
+round 0 pread x4      1140 MB in 1.422 s = 802 MB/s, 238 CPU ms/GB
+round 1 mtlio pooled  1140 MB in 1.401 s = 815 MB/s, 208 CPU ms/GB
+round 1 pread x4      1140 MB in 1.399 s = 816 MB/s, 221 CPU ms/GB
+round 1 pread x4      1140 MB in 1.393 s = 819 MB/s, 241 CPU ms/GB
+round 1 mtlio pooled  1140 MB in 1.394 s = 819 MB/s, 219 CPU ms/GB
+round 2 pread x4      1140 MB in 1.400 s = 815 MB/s, 200 CPU ms/GB
+round 2 mtlio pooled  1140 MB in 1.402 s = 813 MB/s, 228 CPU ms/GB
+round 2 mtlio pooled  1140 MB in 1.400 s = 815 MB/s, 222 CPU ms/GB
+round 2 pread x4      1140 MB in 1.426 s = 800 MB/s, 213 CPU ms/GB
+round 3 mtlio pooled  1140 MB in 1.414 s = 807 MB/s, 226 CPU ms/GB
+round 3 pread x4      1140 MB in 1.395 s = 818 MB/s, 198 CPU ms/GB
+round 3 pread x4      1140 MB in 1.397 s = 816 MB/s, 233 CPU ms/GB
+round 3 mtlio pooled  1140 MB in 1.388 s = 822 MB/s, 213 CPU ms/GB
+MEDIAN pread x4      n=8 815 MB/s (min 795 max 819), 223 CPU ms/GB
+MEDIAN mtlio pooled  n=8 814 MB/s (min 662 max 822), 224 CPU ms/GB
