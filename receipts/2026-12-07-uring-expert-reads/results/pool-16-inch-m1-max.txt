@@ -1,0 +1,29 @@
+host: 16-inch M1 Max, 7.3.0-2-20261110.1-lab-ARCH, APPLE SSD AP4096R, btrfs compress=zstd:1
+ 08:59:58 up 14:46,  8 users,  load average: 0.76, 3.43, 7.05
+round 0 window fresh    1140 MB in 0.411 s = 2774 MB/s, 544 CPU ms/GB
+round 0 window pooled   1140 MB in 0.163 s = 7020 MB/s, 139 CPU ms/GB
+round 0 window pooled   1140 MB in 0.136 s = 8380 MB/s, 96 CPU ms/GB
+round 0 window fresh    1140 MB in 0.154 s = 7414 MB/s, 505 CPU ms/GB
+round 1 window pooled   1140 MB in 0.155 s = 7370 MB/s, 110 CPU ms/GB
+round 1 window fresh    1140 MB in 0.175 s = 6524 MB/s, 514 CPU ms/GB
+round 1 window fresh    1140 MB in 0.175 s = 6523 MB/s, 523 CPU ms/GB
+round 1 window pooled   1140 MB in 0.158 s = 7201 MB/s, 108 CPU ms/GB
+round 2 window fresh    1140 MB in 0.159 s = 7174 MB/s, 511 CPU ms/GB
+round 2 window pooled   1140 MB in 0.135 s = 8466 MB/s, 110 CPU ms/GB
+round 2 window pooled   1140 MB in 0.135 s = 8421 MB/s, 102 CPU ms/GB
+round 2 window fresh    1140 MB in 0.154 s = 7424 MB/s, 510 CPU ms/GB
+round 3 window pooled   1140 MB in 0.150 s = 7612 MB/s, 107 CPU ms/GB
+round 3 window fresh    1140 MB in 0.171 s = 6656 MB/s, 503 CPU ms/GB
+round 3 window fresh    1140 MB in 0.172 s = 6639 MB/s, 518 CPU ms/GB
+round 3 window pooled   1140 MB in 0.139 s = 8196 MB/s, 112 CPU ms/GB
+round 4 window fresh    1140 MB in 0.180 s = 6334 MB/s, 533 CPU ms/GB
+round 4 window pooled   1140 MB in 0.150 s = 7581 MB/s, 168 CPU ms/GB
+round 4 window pooled   1140 MB in 0.152 s = 7508 MB/s, 155 CPU ms/GB
+round 4 window fresh    1140 MB in 0.172 s = 6630 MB/s, 515 CPU ms/GB
+round 5 window pooled   1140 MB in 0.159 s = 7197 MB/s, 125 CPU ms/GB
+round 5 window fresh    1140 MB in 0.180 s = 6353 MB/s, 500 CPU ms/GB
+round 5 window fresh    1140 MB in 0.188 s = 6073 MB/s, 499 CPU ms/GB
+round 5 window pooled   1140 MB in 0.157 s = 7255 MB/s, 110 CPU ms/GB
+MEDIAN window fresh    n=12 6577 MB/s (min 2774 max 7424), 512 CPU ms/GB
+MEDIAN window pooled   n=12 7544 MB/s (min 7020 max 8466), 110 CPU ms/GB
+ 09:00:03 up 14:46, 12 users,  load average: 4.14, 4.09, 7.25

@@ -34,3 +34,19 @@ and `tests/test_experts_mlx.py` give the same result with and without this chang
 
 Ergo end to end on a lab Mac (626 GB does not fit their disks). O_DIRECT also stops the page cache from keeping
 experts the LRU dropped; on a node with RAM to spare beyond the planner's resident budget that cache no longer helps.
+
+## Buffer reuse (M2)
+
+A read's buffer goes back to the ring once `ExpertCache` has copied it into an MLX array (`Read.release`), and the
+next read of the same size takes it (up to 512 MiB kept free). A fresh 17.8 MB buffer cost a page fault per page for
+the kernel to read into. `POOL=1` runs one ring per session with 8 experts in flight, each buffer released after its
+bytes are read, against the same window with a new buffer per read; same extents per round, 6 rounds, 12 samples:
+
+| Host | fresh buffers | reused buffers |
+|---|---:|---:|
+| 13-inch M1 | 3134 MB/s, 707 CPU ms/GB | **3471 MB/s, 84 CPU ms/GB** |
+| 16-inch M1 Max | 6577 MB/s, 512 CPU ms/GB | **7544 MB/s, 110 CPU ms/GB** |
+
+`results/pool-*.txt`. Tests: a released buffer serves the next read of its size and refuses release while in flight;
+expert arrays keep their bytes after their buffer is reused (eight `take`s share one buffer; with the release removed
+from `take`, eight buffers are taken and the test fails).

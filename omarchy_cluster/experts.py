@@ -235,6 +235,13 @@ def _queue(src, e):
     return _readers().submit(src.read_bytes, e)
 
 
+def _release(read):
+    """An io_uring read's buffer goes back to the ring once `to_array` has copied it into an MLX array."""
+    release = getattr(read, "release", None)
+    if release is not None:
+        release()
+
+
 class ExpertCache:
     """The experts of one projection: the `capacity` most recently used as arrays, the rest read on demand. Used from
     the inference thread only: `_inflight` has no lock."""
@@ -281,9 +288,11 @@ class ExpertCache:
         self.submit([e])
         arrs = []
         for k in keys:
-            raw = self._inflight.pop((e, k)).result()
+            read = self._inflight.pop((e, k))
+            raw = read.result()
             self.read_bytes += len(raw)
             arrs.append(self.sources[k].to_array(raw))
+            _release(read)
         self.read_s += time.perf_counter() - t
         parts = tuple(arrs)
         self.reads += 1
@@ -310,9 +319,11 @@ class ExpertCache:
                 continue
             arrs = []
             for k in keys:
-                raw = self._inflight.pop((e, k)).result()
+                read = self._inflight.pop((e, k))
+                raw = read.result()
                 self.read_bytes += len(raw)
                 arrs.append(self.sources[k].to_array(raw))
+                _release(read)
             fresh[e] = tuple(arrs)
         self.read_s += time.perf_counter() - t
         parts = {e: fresh[e] if e in fresh else self.held[e] for e in experts}

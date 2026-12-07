@@ -81,7 +81,7 @@ class Read:
         start = offset & ~(ALIGN - 1) if direct else offset
         end = (offset + length + ALIGN - 1) & ~(ALIGN - 1) if direct else offset + length
         self._start, self._skip = start, offset - start
-        self._buf = mmap.mmap(-1, max(end - start, ALIGN))
+        self._buf = ring._take(max(end - start, ALIGN))
         self._addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
         self._fd, self._direct = fd, direct
         self._open = 0  # chunks issued or queued and not yet complete
@@ -102,17 +102,30 @@ class Read:
     def done(self):
         return self.status is not Status.PENDING
 
+    def release(self):
+        """Hand the buffer back for the next read of the same size; the bytes from `view()` are gone after this."""
+        if self.status is Status.PENDING:
+            raise RuntimeError("release of a read still in flight")
+        buf, self._buf = self._buf, None
+        if buf is not None:
+            self.ring._give(buf)
+
+
+# Free read buffers kept for reuse, by size: a stream-mode layer reads the same few expert part sizes again and again,
+# and a fresh buffer costs a page fault per page for the kernel to read into.
+POOL_BYTES = 512 << 20
+
 
 class IoRing:
     """One io_uring and the reads queued on it. Thread-safe: one lock covers the ring and its bookkeeping."""
 
-    def __init__(self, depth=DEPTH, chunk=CHUNK, direct=True):
+    def __init__(self, depth=DEPTH, chunk=CHUNK, direct=True, pool_bytes=POOL_BYTES):
         lib = _lib()
         if lib is None:
             raise OSError("liburing-ffi is not installed")
         if chunk % ALIGN:
             raise ValueError("chunk must be a multiple of %d" % ALIGN)
-        self.depth, self.chunk, self.direct = depth, chunk, direct
+        self.depth, self.chunk, self.direct, self.pool_bytes = depth, chunk, direct, pool_bytes
         self._lib = lib
         # struct io_uring is opaque here; 216 bytes in liburing 2.15 on LP64, so a page leaves room for growth.
         self._ring = ctypes.create_string_buffer(4096)
@@ -123,6 +136,8 @@ class IoRing:
         self._queued = deque()  # (read, file offset, bytes) not yet in the ring
         self._inflight = {}  # user_data -> (read, file offset, bytes)
         self._next = 1
+        self._free = {}  # size -> [mmap]
+        self._free_bytes = 0
         self._lock = threading.RLock()
 
     def close(self):
@@ -135,6 +150,20 @@ class IoRing:
             for fd, _ in self._fds.values():
                 os.close(fd)
             self._fds.clear()
+
+    def _take(self, size):
+        with self._lock:
+            free = self._free.get(size)
+            if free:
+                self._free_bytes -= size
+                return free.pop()
+        return mmap.mmap(-1, size)
+
+    def _give(self, buf):
+        with self._lock:
+            if self._free_bytes + len(buf) <= self.pool_bytes:
+                self._free.setdefault(len(buf), []).append(buf)
+                self._free_bytes += len(buf)
 
     def _fd(self, path):
         """The file's descriptor and whether it is O_DIRECT: a filesystem that refuses O_DIRECT (tmpfs) reads buffered."""
