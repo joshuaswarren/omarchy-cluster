@@ -65,8 +65,8 @@ before every arm, 8 experts in flight, A B B A, 8 samples per arm:
 
 A 5% edge on the internal drive and parity on USB (the link is the bound) do not justify a compile step by default,
 so the pread pool stays the macOS default. `tests/test_mtlio.py` 4/4 on the Studio.
-## Registered buffers
 
+## Registered buffers
 
 A pooled buffer is now registered with the ring once, in a sparse fixed-buffer table, and read with `read_fixed`. The
 kernel stops pinning and unpinning its pages for every 1 MiB chunk. A buffer the pool drops is unregistered. The rank

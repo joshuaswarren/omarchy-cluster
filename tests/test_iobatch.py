@@ -287,3 +287,16 @@ def test_a_read_dropped_without_release_retires_its_buffer_and_its_view_keeps_it
     assert bytes(other.result()) == data[4096:24096]
     assert bytes(view) == data[:20000]
     ring.close()
+
+
+def test_reserving_read_buffers_leaves_a_ring_without_registration_alone(monkeypatch):
+    class Mtl:  # the macOS MTLIO queue has no fixed-buffer table
+        pass
+
+    monkeypatch.setattr(experts, "_rings", [Mtl()])
+    experts.reserve_read_buffers(1 << 30)  # a streaming rank on macOS must not fail here
+    ring = iobatch.IoRing(fixed_bytes=1 << 20)
+    monkeypatch.setattr(experts, "_rings", [ring])
+    experts.reserve_read_buffers(64 << 20)
+    assert ring.fixed_bytes == 64 << 20
+    ring.close()
