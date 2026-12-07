@@ -1,0 +1,260 @@
+{
+  "card": "C-a",
+  "device": "vulkan",
+  "gguf": {
+    "path": "~/scratch/serve-ab/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+    "sha256": "8cdb57cbb880d313736a9bc4e3d3d2485f145b5e19cf33783746e753e82641fc"
+  },
+  "host": {
+    "chip": "apple,t8103",
+    "model": "apple,j293",
+    "uname": "Linux 7.3.0-6-1-ARCH #1 SMP PREEMPT_DYNAMIC Thu, 03 Dec 2026 05:01:00 +0000 aarch64"
+  },
+  "label": "g13g-apple-vulkan",
+  "llama_server": {
+    "devices": [
+      "Vulkan0: Apple M1 (G13G B1) (7730 MiB, 7730 MiB free)"
+    ],
+    "path": "~/src/llama.cpp-muse/build-muse/bin/llama-server",
+    "pinned_dev": "Vulkan0",
+    "sha256": "26e3814d8f6bb61b7cc8ccf8975815d7cbdb138e0a9b52a510334e7271c499ad",
+    "version": "version: 0.7.0-dev (build 230, commit 335916a) built with GNU 16.1.1 for Linux aarch64"
+  },
+  "medians": {
+    "p1-short": {
+      "tokps_median": 15.21,
+      "ttft_ms_median": 544.29
+    },
+    "p2-switch": {
+      "tokps_median": 15.24,
+      "ttft_ms_median": 547.89
+    },
+    "p3-long": {
+      "tokps_median": 15.13,
+      "ttft_ms_median": 1122.39
+    }
+  },
+  "run_digest": "66ce5ed30680e97e95a8e20574c713f053bed730554e006e700d93e6576c1b9c",
+  "runs": [
+    {
+      "completion_tokens": 128,
+      "decode_ms": 8323.513,
+      "digest": "2f71b45b215e793fb42aeb9e1bcf17c96b027b4a622159d6f00a1d14f46a2b46",
+      "finish_reason": "length",
+      "prefill_ms": 559.384,
+      "prompt": "p1-short",
+      "prompt_tokens": 10,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 8323.513,
+        "predicted_n": 128,
+        "predicted_per_second": 15.257980614675557,
+        "predicted_per_token_ms": 65.53947244094489,
+        "prompt_ms": 559.384,
+        "prompt_n": 10,
+        "prompt_per_second": 17.876807345222602,
+        "prompt_per_token_ms": 55.9384
+      },
+      "round": 1,
+      "tokps": 15.26
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 8332.988,
+      "digest": "9d6af60834ae54bc6afeaaf0364b6c2f441c77fac08e88832ee96fa8e4784b91",
+      "finish_reason": "length",
+      "prefill_ms": 547.895,
+      "prompt": "p2-switch",
+      "prompt_tokens": 15,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 8332.988,
+        "predicted_n": 128,
+        "predicted_per_second": 15.240631571772337,
+        "predicted_per_token_ms": 65.61407874015748,
+        "prompt_ms": 547.895,
+        "prompt_n": 15,
+        "prompt_per_second": 27.377508464213033,
+        "prompt_per_token_ms": 36.52633333333333
+      },
+      "round": 1,
+      "tokps": 15.24
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 8412.103,
+      "digest": "7c5c585963ad9ed0684b158a8241291eab989c26413d9a0b12aff4143abfb465",
+      "finish_reason": "length",
+      "prefill_ms": 1122.39,
+      "prompt": "p3-long",
+      "prompt_tokens": 89,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 8412.103,
+        "predicted_n": 128,
+        "predicted_per_second": 15.097294933264608,
+        "predicted_per_token_ms": 66.23703149606298,
+        "prompt_ms": 1122.39,
+        "prompt_n": 89,
+        "prompt_per_second": 79.29507568670427,
+        "prompt_per_token_ms": 12.61112359550562
+      },
+      "round": 1,
+      "tokps": 15.1
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 8347.684,
+      "digest": "2f71b45b215e793fb42aeb9e1bcf17c96b027b4a622159d6f00a1d14f46a2b46",
+      "finish_reason": "length",
+      "prefill_ms": 544.295,
+      "prompt": "p1-short",
+      "prompt_tokens": 10,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 8347.684,
+        "predicted_n": 128,
+        "predicted_per_second": 15.213800618231357,
+        "predicted_per_token_ms": 65.72979527559055,
+        "prompt_ms": 544.295,
+        "prompt_n": 10,
+        "prompt_per_second": 18.372389972349556,
+        "prompt_per_token_ms": 54.4295
+      },
+      "round": 2,
+      "tokps": 15.21
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 8364.52,
+      "digest": "9d6af60834ae54bc6afeaaf0364b6c2f441c77fac08e88832ee96fa8e4784b91",
+      "finish_reason": "length",
+      "prefill_ms": 550.768,
+      "prompt": "p2-switch",
+      "prompt_tokens": 15,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 8364.52,
+        "predicted_n": 128,
+        "predicted_per_second": 15.18317847288308,
+        "predicted_per_token_ms": 65.86236220472442,
+        "prompt_ms": 550.768,
+        "prompt_n": 15,
+        "prompt_per_second": 27.234697731168115,
+        "prompt_per_token_ms": 36.717866666666666
+      },
+      "round": 2,
+      "tokps": 15.18
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 8394.058,
+      "digest": "7c5c585963ad9ed0684b158a8241291eab989c26413d9a0b12aff4143abfb465",
+      "finish_reason": "length",
+      "prefill_ms": 1130.55,
+      "prompt": "p3-long",
+      "prompt_tokens": 89,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 8394.058,
+        "predicted_n": 128,
+        "predicted_per_second": 15.129750116094026,
+        "predicted_per_token_ms": 66.09494488188977,
+        "prompt_ms": 1130.55,
+        "prompt_n": 89,
+        "prompt_per_second": 78.72274556631729,
+        "prompt_per_token_ms": 12.702808988764044
+      },
+      "round": 2,
+      "tokps": 15.13
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 8352.573,
+      "digest": "2f71b45b215e793fb42aeb9e1bcf17c96b027b4a622159d6f00a1d14f46a2b46",
+      "finish_reason": "length",
+      "prefill_ms": 542.762,
+      "prompt": "p1-short",
+      "prompt_tokens": 10,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 8352.573,
+        "predicted_n": 128,
+        "predicted_per_second": 15.204895545360692,
+        "predicted_per_token_ms": 65.76829133858269,
+        "prompt_ms": 542.762,
+        "prompt_n": 10,
+        "prompt_per_second": 18.42428172937678,
+        "prompt_per_token_ms": 54.276199999999996
+      },
+      "round": 3,
+      "tokps": 15.2
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 8325.943,
+      "digest": "9d6af60834ae54bc6afeaaf0364b6c2f441c77fac08e88832ee96fa8e4784b91",
+      "finish_reason": "length",
+      "prefill_ms": 542.015,
+      "prompt": "p2-switch",
+      "prompt_tokens": 15,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 8325.943,
+        "predicted_n": 128,
+        "predicted_per_second": 15.25352743827336,
+        "predicted_per_token_ms": 65.5586062992126,
+        "prompt_ms": 542.015,
+        "prompt_n": 15,
+        "prompt_per_second": 27.674510853020674,
+        "prompt_per_token_ms": 36.13433333333333
+      },
+      "round": 3,
+      "tokps": 15.25
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 8376.654,
+      "digest": "7c5c585963ad9ed0684b158a8241291eab989c26413d9a0b12aff4143abfb465",
+      "finish_reason": "length",
+      "prefill_ms": 1119.825,
+      "prompt": "p3-long",
+      "prompt_tokens": 89,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 8376.654,
+        "predicted_n": 128,
+        "predicted_per_second": 15.16118488360627,
+        "predicted_per_token_ms": 65.95790551181102,
+        "prompt_ms": 1119.825,
+        "prompt_n": 89,
+        "prompt_per_second": 79.47670394927779,
+        "prompt_per_token_ms": 12.582303370786518
+      },
+      "round": 3,
+      "tokps": 15.16
+    }
+  ],
+  "schema": "omarchy-cluster-serve-ab-v1",
+  "settings": {
+    "cache_prompt": false,
+    "ctx": 4096,
+    "n_predict": 128,
+    "prompts": [
+      "p1-short",
+      "p2-switch",
+      "p3-long"
+    ],
+    "rounds": 3,
+    "sampling": "greedy",
+    "threads": 8
+  },
+  "spec": {
+    "bytes": 2497280448,
+    "file": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+    "repo": "lmstudio-community/Qwen3-4B-Instruct-2507-GGUF",
+    "revision": "4edb920b6f14e3b9284d4502a6485103d72cde05",
+    "sha256": "8cdb57cbb880d313736a9bc4e3d3d2485f145b5e19cf33783746e753e82641fc"
+  },
+  "utc": "2026-12-07T19:08:18.956880+00:00"
+}
