@@ -83,7 +83,7 @@ class Read:
         self._start, self._skip = start, offset - start
         self._buf = mmap.mmap(-1, max(end - start, ALIGN))
         self._addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
-        self._fd = fd
+        self._fd, self._direct = fd, direct
         self._open = 0  # chunks issued or queued and not yet complete
         self.status = Status.PENDING
         self.error = None
@@ -127,6 +127,8 @@ class IoRing:
     def close(self):
         with self._lock:
             if self._ring is not None:
+                while self._inflight:  # the kernel still writes into those reads' buffers
+                    self._reap(True)
                 self._lib.io_uring_queue_exit(self._ring)
                 self._ring = None
             for fd, _ in self._fds.values():
@@ -179,7 +181,9 @@ class IoRing:
     def _reap(self, wait):
         lib = self._lib
         cqe = ctypes.c_void_p()
-        rc = (lib.io_uring_wait_cqe if wait else lib.io_uring_peek_cqe)(self._ring, ctypes.byref(cqe))
+        rc = -errno.EINTR
+        while rc == -errno.EINTR:
+            rc = (lib.io_uring_wait_cqe if wait else lib.io_uring_peek_cqe)(self._ring, ctypes.byref(cqe))
         while rc == 0 and cqe.value:
             c = _Cqe.from_address(cqe.value)
             tag, res = c.user_data, c.res
@@ -191,14 +195,15 @@ class IoRing:
                 elif res < n and off + res < r.offset + r.length:
                     if res == 0:
                         r.status, r.error = Status.IO_ERROR, "end of file at %d" % off
-                    else:  # a short read that stops before the range ends: issue the rest
-                        self._queued.appendleft((r, off + res, n - res))
+                    else:  # a short read that stops before the range ends: issue the rest, on the block grid
+                        at = (off + res) & ~(ALIGN - 1) if r._direct else off + res
+                        self._queued.appendleft((r, at, off + n - at))
                         r._open += 1
                 r._open -= 1
                 if r.status is Status.PENDING and r._open == 0:
                     r.status = Status.SUCCESS
             rc = lib.io_uring_peek_cqe(self._ring, ctypes.byref(cqe))
-        if rc < 0 and rc != -11:  # -EAGAIN: nothing more to reap
+        if rc < 0 and rc != -errno.EAGAIN:  # EAGAIN: nothing more to reap
             raise OSError(-rc, "io_uring cqe: " + os.strerror(-rc))
         self._issue()
 

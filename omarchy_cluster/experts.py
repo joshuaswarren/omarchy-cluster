@@ -245,7 +245,7 @@ class ExpertCache:
         self.reads = 0
         self.read_bytes = 0
         self.read_s = 0.0  # wall time the caller waited on reads and copies (omarchy-cluster bench reports it)
-        self._inflight = {}  # (e, k) -> Future[bytes]
+        self._inflight = {}  # (e, k) -> iobatch.Read or Future[bytes]: both answer .result()
 
     def _keys(self):
         return [k for k in ("weight", "scales", "biases") if k in self.sources]
