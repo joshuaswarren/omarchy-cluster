@@ -582,8 +582,8 @@ def _explicit_plan(args):
                 found[name]["memory_free_bytes"], info, args.ctx):
             # each streaming rank sizes its expert cache from the node's whole free memory
             if getattr(args, "no_fit_check", False):
-                print("OVERRIDE: %s streams experts on %d ranks; bound each rank's cache "
-                      "(--rank-env OMARCHY_STREAM_MAX_PER_LAYER) yourself" % (name, names.count(name)))
+                print("OVERRIDE: %s streams experts on %d ranks; bound each rank's cache yourself (--rank-env "
+                      "OMARCHY_STREAM_MAX_PER_LAYER, OMARCHY_MEMORY_BUDGET_BYTES)" % (name, names.count(name)))
             else:
                 sys.exit("%s: %d layers on %d ranks exceed what it holds resident, and ranks that stream experts "
                          "need a node each" % (name, held, names.count(name)))
@@ -1462,7 +1462,8 @@ def main(argv=None):
                         "address than its first interface, for example a Wi-Fi address; repeat)")
     p.add_argument("--no-fit-check", action="store_true",
                    help="mlx engine, --nodes: print instead of refusing when a node holds more layers than the planner's "
-                        "90 percent free-memory rule allows; state the headroom yourself")
+                        "90 percent free-memory rule allows, or when two streaming ranks share a node; state the "
+                        "headroom yourself (--rank-env OMARCHY_MEMORY_BUDGET_BYTES bounds each rank's share)")
     p.add_argument("--stages", type=int, default=None)
     p.add_argument("--port", type=int, default=8020)
     p.add_argument("--max-concurrent", type=_at_least_one, default=4, metavar="N",
