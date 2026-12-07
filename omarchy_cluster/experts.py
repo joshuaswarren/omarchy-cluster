@@ -13,6 +13,7 @@ import json
 import os
 import re
 import struct
+import sys
 import time
 from collections import OrderedDict
 
@@ -213,6 +214,7 @@ def _readers():
 
 
 def _ring():
+    """The read queue experts load through: io_uring on Linux, MTLIO on macOS, or None for the pread pool."""
     if not _rings:
         ring = None
         try:
@@ -221,6 +223,13 @@ def _ring():
                 ring = iobatch.IoRing()
         except OSError:  # io_uring disabled by the kernel (io_uring_disabled) or out of locked memory
             ring = None
+        if ring is None and sys.platform == "darwin" and not os.environ.get("OMARCHY_EXPERT_NO_MTLIO"):
+            try:
+                from . import mtlio
+                if mtlio.available():
+                    ring = mtlio.MtlQueue()
+            except OSError:
+                ring = None
         _rings.append(ring)
     return _rings[0]
 
