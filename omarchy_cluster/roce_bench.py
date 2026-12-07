@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import array
 import ctypes
+import errno
 import json
 import socket
 import struct
@@ -28,6 +29,22 @@ from . import roce_transport
 
 DEFAULT_SIZES = (16 * 1024, 64 * 1024, 1024 * 1024, 16 * 1024 * 1024)
 _U64 = struct.Struct("<Q")
+
+
+def connect_retry(host, port, wait_s):
+    """A blocking TCP connection to host:port, retried until `wait_s` while the peer is not listening yet: either side
+    of a pair may start first."""
+    deadline = time.monotonic() + float(wait_s)
+    while True:
+        try:
+            conn = socket.create_connection((host, int(port)), timeout=5.0)
+            conn.settimeout(None)
+            return conn
+        except OSError as e:
+            if time.monotonic() >= deadline or e.errno not in (
+                    errno.ECONNREFUSED, errno.ETIMEDOUT, errno.EHOSTUNREACH, None):
+                raise
+            time.sleep(0.25)
 
 
 def _default_iters(nbytes):
@@ -437,10 +454,11 @@ def run_ab(role, host="127.0.0.1", port=19485, local_ip=None, gid_index=None,
             _send_json_line(ctrl, roce_ch.info)
             roce_ch.connect(peer_info)
         else:
-            ctrl = socket.create_connection((host, port), timeout=15.0)
+            ctrl = connect_retry(host, port, 15.0)
+            ctrl.settimeout(15.0)
             ctrl.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            data = socket.create_connection((tcp_host or host, port + 1),
-                                            timeout=15.0)
+            data = connect_retry(tcp_host or host, port + 1, 15.0)
+            data.settimeout(15.0)
             _send_json_line(ctrl, roce_ch.info)
             peer_info = _recv_json_line(ctrl)
             roce_ch.connect(peer_info)

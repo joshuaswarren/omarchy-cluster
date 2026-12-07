@@ -1138,24 +1138,27 @@ def test_roce_bench_ab_loopback_fakeshim_and_tcp():
     s_srv.peer = s_cli
     s_cli.peer = s_srv
 
-    srv_err = []
+    # The client starts first and must wait for the server: CI failed with ECONNREFUSED when a loaded runner had
+    # not bound the server 50 ms after its thread started (2026-12-07, ubuntu 3.13).
+    out, cli_err = {}, []
 
-    def run_srv():
+    def run_cli():
         try:
-            roce_bench.run_ab(
-                "server", host="127.0.0.1", port=base_port,
-                sizes=(256, 1024), shim_loader=lambda: s_srv)
+            out["rep"] = roce_bench.run_ab(
+                "client", host="127.0.0.1", port=base_port,
+                sizes=(256, 1024), shim_loader=lambda: s_cli)
         except BaseException as e:
-            srv_err.append(e)
+            cli_err.append(e)
 
-    t = threading.Thread(target=run_srv, daemon=True)
+    t = threading.Thread(target=run_cli, daemon=True)
     t.start()
-    _time.sleep(0.05)
-    rep = roce_bench.run_ab(
-        "client", host="127.0.0.1", port=base_port,
-        sizes=(256, 1024), shim_loader=lambda: s_cli)
+    _time.sleep(0.5)
+    roce_bench.run_ab(
+        "server", host="127.0.0.1", port=base_port,
+        sizes=(256, 1024), shim_loader=lambda: s_srv)
     t.join(timeout=10.0)
-    assert not srv_err, srv_err
+    assert not cli_err, cli_err
+    rep = out["rep"]
     for sz in ("256", "1024"):
         for tr in ("roce", "tcp"):
             for m in ("uni_c2s", "uni_s2c", "bidir", "ring_allreduce_f32"):
