@@ -132,7 +132,7 @@ def test_a_released_buffer_serves_the_next_read_of_its_size(blob):
     buf = first._buf
     first.release()
     with pytest.raises(TypeError):
-        bytes(first.view())
+        first.view()
     second = ring.read(path, 8192, 20000)
     assert second._buf is buf
     assert bytes(second.result()) == data[8192:28192]
@@ -167,3 +167,21 @@ def test_expert_arrays_keep_their_bytes_after_the_buffer_is_reused(monkeypatch):
     for e in range(8):
         assert mx.array_equal(got[e][0], want[e]).item()
     d.cleanup()
+
+
+def test_a_failed_read_keeps_its_buffer_until_the_kernel_lets_go(blob):
+    path, data = blob
+    ring = iobatch.IoRing(depth=4, chunk=8192, direct=True, pool_bytes=1 << 20)
+    r = ring.read(path, 0, 16384)  # two chunks, both handed to the kernel, neither reaped yet
+    assert r._kernel == 2
+    r.status = iobatch.Status.IO_ERROR  # as _reap marks it when its first chunk fails
+    r.release()
+    assert ring._free_bytes == 0  # the second chunk may still be writing into it
+    other = ring.read(path, 0, 16384)
+    assert other._buf is not r._buf
+    assert bytes(other.result()) == data[:16384]
+    ring.poll()
+    while r._kernel:
+        ring._reap(True)
+    assert ring._free_bytes == 16384  # handed back once both chunks were reaped
+    ring.close()

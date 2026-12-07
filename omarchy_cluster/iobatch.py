@@ -85,11 +85,15 @@ class Read:
         self._addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
         self._fd, self._direct = fd, direct
         self._open = 0  # chunks issued or queued and not yet complete
+        self._kernel = 0  # chunks the kernel holds: the buffer is not ours to reuse until they are reaped
+        self._give_back = False
         self.status = Status.PENDING
         self.error = None
         self._chunks = [(o, min(ring.chunk, end - o)) for o in range(start, end, ring.chunk)]
 
     def view(self):
+        if self._give_back:
+            raise TypeError("read was released")
         return memoryview(self._buf)[self._skip:self._skip + self.length]
 
     def result(self):
@@ -106,9 +110,12 @@ class Read:
         """Hand the buffer back for the next read of the same size; the bytes from `view()` are gone after this."""
         if self.status is Status.PENDING:
             raise RuntimeError("release of a read still in flight")
-        buf, self._buf = self._buf, None
-        if buf is not None:
-            self.ring._give(buf)
+        with self.ring._lock:
+            if self._buf is None or self._give_back:
+                return
+            self._give_back = True
+            if self._kernel == 0:  # else the last of a failed read's chunks to be reaped hands it back
+                self.ring._give_back(self)
 
 
 # Free read buffers kept for reuse, by size: a stream-mode layer reads the same few expert part sizes again and again,
@@ -159,6 +166,10 @@ class IoRing:
                 return free.pop()
         return mmap.mmap(-1, size)
 
+    def _give_back(self, read):
+        buf, read._buf = read._buf, None
+        self._give(buf)
+
     def _give(self, buf):
         with self._lock:
             if self._free_bytes + len(buf) <= self.pool_bytes:
@@ -202,6 +213,7 @@ class IoRing:
             self._next += 1
             lib.io_uring_sqe_set_data64(sqe, tag)
             self._inflight[tag] = (r, off, n)
+            r._kernel += 1
             issued += 1
         if issued:
             rc = lib.io_uring_submit(self._ring)
@@ -225,6 +237,7 @@ class IoRing:
             tag, res = c.user_data, c.res
             lib.io_uring_cqe_seen(self._ring, cqe)
             r, off, n = self._inflight.pop(tag)
+            r._kernel -= 1
             if r.status is Status.PENDING:
                 if res < 0:
                     r.status, r.error = Status.IO_ERROR, "read at %d: %s" % (off, os.strerror(-res))
@@ -238,6 +251,8 @@ class IoRing:
                 r._open -= 1
                 if r.status is Status.PENDING and r._open == 0:
                     r.status = Status.SUCCESS
+            if r._kernel == 0 and r._give_back and r._buf is not None:
+                self._give_back(r)
             rc = lib.io_uring_peek_cqe(self._ring, ctypes.byref(cqe))
         if rc < 0 and rc != -errno.EAGAIN:  # EAGAIN: nothing more to reap
             raise OSError(-rc, "io_uring cqe: " + os.strerror(-rc))
