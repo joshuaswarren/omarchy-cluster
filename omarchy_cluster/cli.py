@@ -581,8 +581,12 @@ def _explicit_plan(args):
         if info.get("stream") and names.count(name) > 1 and held > planner.max_layers(
                 found[name]["memory_free_bytes"], info, args.ctx):
             # each streaming rank sizes its expert cache from the node's whole free memory
-            sys.exit("%s: %d layers on %d ranks exceed what it holds resident, and ranks that stream experts need a "
-                     "node each" % (name, held, names.count(name)))
+            if getattr(args, "no_fit_check", False):
+                print("OVERRIDE: %s streams experts on %d ranks; bound each rank's cache "
+                      "(--rank-env OMARCHY_STREAM_MAX_PER_LAYER) yourself" % (name, names.count(name)))
+            else:
+                sys.exit("%s: %d layers on %d ranks exceed what it holds resident, and ranks that stream experts "
+                         "need a node each" % (name, held, names.count(name)))
     return {"mode": "pipeline" if len(stages) > 1 else "replica", "model": info["ref"], "layers": info["layers"],
             "ctx_tokens": args.ctx, "stages": stages, "boundaries": [], "decode_tail": names[0]}
 
