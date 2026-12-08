@@ -939,7 +939,7 @@ def _init_group(mx, dist_cfg=None, world=2):
         raise ValueError("transport=%s with world=%d needs the hostfile addresses"
                          % (transport, world))
 
-    from .roce_distributed import (connect_distributed_group,
+    from .roce_distributed import (_split_addr, connect_distributed_group,
                                    connect_pipeline_group, install_mx_distributed)
     rank = int(cfg.get("rank", os.environ.get("MLX_RANK", 0)))
     parallel = _parallel_mode(cfg)
@@ -952,9 +952,11 @@ def _init_group(mx, dist_cfg=None, world=2):
         "local_ip": cfg.get("local_ip"),
     }
     if world == 2:
+        # serve hands each rank the ring hostfile: rank 1 dials rank 0 there, not its own loopback
+        addr0 = _split_addr(hosts[0]) if hosts else ("127.0.0.1", 19490)
         host = cfg.get("host") or os.environ.get("OMARCHY_DIST_HOST") or (
-            "0.0.0.0" if rank == 0 else "127.0.0.1")
-        port = int(cfg.get("port") or os.environ.get("OMARCHY_DIST_PORT", 19490))
+            "0.0.0.0" if rank == 0 else addr0[0])
+        port = int(cfg.get("port") or os.environ.get("OMARCHY_DIST_PORT", addr0[1]))
         group = connect_distributed_group(rank=rank, host=host, port=port, **common)
     else:
         if parallel == "tensor":

@@ -1,6 +1,7 @@
 """A laptop has Wi-Fi and wired addresses at once, and one of them may not be reachable from the machine running serve. With no probe
 pinning a route, the address picked for a node must be one that answers, not just the first one its facts list. Real sockets on
 loopback: 127.0.0.2 refuses the connection, 127.0.0.1 has the listener."""
+import json
 import os
 import socket
 import sys
@@ -109,3 +110,29 @@ def test_a_server_that_cannot_be_stopped_is_named_and_the_state_file_stays_for_o
     assert code == ("no address of beta answers on port 8025 (tried: 10.0.0.2); "
                     "the rpc-server(s) still running: 10.0.0.1 (pid 4001); run omarchy-cluster stop")
     assert state.exists()
+
+
+def test_serve_never_gives_a_remote_rank_the_local_loopback_address(tmp_path, monkeypatch):
+    """Discovery lists the machine running serve at 127.0.0.1, its control address. A rank on another node cannot dial that, so
+    the ring address of the local node comes from its interfaces."""
+    import argparse
+    nodes = {
+        "here": {"name": "here", "ip": "127.0.0.1", "port": 8025, "source": "local",
+                 "facts": {"os": "Linux", "interfaces": [{"ips": [{"ip": "10.0.0.1"}]}]}},
+        "far": {"name": "far", "ip": "10.0.0.2", "port": 8025,
+                "facts": {"os": "Linux", "interfaces": [{"ips": [{"ip": "10.0.0.2"}]}]}},
+    }
+    plan = {"mode": "pipeline", "stages": [{"node": "here", "max_layers": 9}, {"node": "far", "max_layers": 9}]}
+    hostfiles = []
+    monkeypatch.setattr(cli.os.path, "expanduser", lambda p: p.replace("~", str(tmp_path)))
+    monkeypatch.setattr(cli, "cmd_place", lambda a: plan)
+    monkeypatch.setattr(cli.discover, "discover_nodes", lambda *a, **k: nodes)
+    monkeypatch.setattr(probe, "load_links", lambda path=None: None)
+    monkeypatch.setattr(cli, "_answers", lambda ip, port: True)
+    monkeypatch.setattr(cli, "_launch_rank_via_agent",
+                        lambda n, rank, model, layers, hf, args, facts_os: hostfiles.append(hf) or {"pid": 1})
+    monkeypatch.setattr(cli, "_start_gateway", lambda *a, **k: None)
+    args = argparse.Namespace(model="m", engine="mlx", port=18020, max_concurrent=4, engine_port=18031, ctx=2048,
+                              links=None, split=None, ring_ip=[])
+    cli.cmd_serve(args)
+    assert [entry[0].split(":")[0] for entry in json.loads(hostfiles[0])] == ["10.0.0.1", "10.0.0.2"]
