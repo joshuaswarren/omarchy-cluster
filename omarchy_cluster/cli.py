@@ -641,8 +641,11 @@ def cmd_serve(args):
     unknown = sorted(set(ring_ip) - {s["node"] for s in stages})
     if unknown:
         sys.exit("--ring-ip names no node in this serve: %s" % ", ".join(unknown))
+    multi_node = len({s["node"] for s in stages}) > 1
     for s in stages:
         node = nodes[s["node"]]
+        if multi_node and node.get("ip", "").startswith("127."):
+            node = dict(node, ip=None)  # discovery's control address for this machine; other nodes cannot dial it
         if s["node"] in ring_ip:
             cand = ring_ip[s["node"]]
         elif len(stages) == 1:

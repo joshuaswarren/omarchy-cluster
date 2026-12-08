@@ -1660,3 +1660,21 @@ def test_wire_send_preserves_logical_dtype_for_gather_fallback():
     h = roce_distributed._wire_send(h, 1, fake_mx)
     assert h.dtype == "f32"     # the boundary gather sees uniform f32
     assert sent == ["bf16"]     # while the wire carried half the bytes
+
+
+def test_rank_init_group_world2_dials_rank0_at_its_hostfile_address(monkeypatch):
+    """serve hands every rank the ring hostfile. With two ranks and no OMARCHY_DIST_HOST, rank 1 dialled its own 127.0.0.1, so a
+    rank on another node never met rank 0."""
+    import omarchy_cluster.roce_distributed as rd
+    calls = []
+    monkeypatch.setattr(rd, "connect_distributed_group", lambda **k: calls.append((k["rank"], k["host"], k["port"])) or "G")
+    monkeypatch.setattr(rd, "install_mx_distributed", lambda group, mx_mod: types.SimpleNamespace(restore=lambda: None))
+    monkeypatch.delenv("OMARCHY_DIST_HOST", raising=False)
+    monkeypatch.delenv("OMARCHY_DIST_PORT", raising=False)
+    hosts = [["10.0.0.5:52100"], ["10.0.0.6:52100"]]
+    for r in (0, 1):
+        rank_mod._init_group(None, {"transport": "tcp", "rank": r, "hosts": hosts}, world=2)
+    monkeypatch.setenv("OMARCHY_DIST_HOST", "10.9.9.9")
+    monkeypatch.setenv("OMARCHY_DIST_PORT", "52405")
+    rank_mod._init_group(None, {"transport": "tcp", "rank": 1, "hosts": hosts}, world=2)
+    assert calls == [(0, "0.0.0.0", 52100), (1, "10.0.0.5", 52100), (1, "10.9.9.9", 52405)]
