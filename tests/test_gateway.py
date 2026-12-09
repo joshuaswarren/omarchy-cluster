@@ -182,6 +182,7 @@ def status_engine(status):
     ("mlx-community/other", "mlx-community/mini"),
     ("mlx-community/mini", "mlx-community/other"),
     ("xmini", "mlx-community/mini"),
+    ("mlx-community/other", "/home/u/models/mlx-community/mini/mini-Q4_K_M.gguf"),
 ])
 def test_a_request_for_another_model_is_refused_with_both_names(asked, loaded, monkeypatch, http_server):
     engine = http_server(status_engine({"ok": True, "model": loaded}))
@@ -201,6 +202,8 @@ def test_a_request_for_another_model_is_refused_with_both_names(asked, loaded, m
     ("omarchy-cluster", "mlx-community/mini"),
     ("mlx-community/mini", "mlx-community/mini"),
     ("mini", "mlx-community/mini"),
+    # a GGUF kept under its repo id, as Darkhorse stores it: the catalog names the repo, the gateway loaded the file
+    ("mlx-community/mini", "/home/u/models/mlx-community/mini/mini-Q4_K_M.gguf"),
 ])
 def test_a_matching_or_absent_model_reaches_the_engine(asked, loaded, monkeypatch, http_server):
     engine = http_server(status_engine({"ok": True, "model": loaded}))
