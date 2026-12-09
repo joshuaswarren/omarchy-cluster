@@ -1,0 +1,1 @@
+{"layers": 12, "prompt": 16, "decode": 8, "prefill_s": 1.312518171966076, "prefill_tok_s": 12.190307411921719, "decode_s_per_token": 0.029158841469325125, "decode_tok_s": 34.29491535361555, "prefill_read_s": 0, "decode_read_s_per_token": 0.0, "reads": 0, "read_bytes": 0, "checksum": -24287.428955078125, "mode": "model", "rank": 1, "split": [52, 12], "load_s": 172.29564556991681}
