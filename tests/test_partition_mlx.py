@@ -2,11 +2,11 @@
 import os
 import sys
 
-import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+np = pytest.importorskip("numpy")
 mx = pytest.importorskip("mlx.core")
 pytest.importorskip("mlx_lm")
 import mlx.nn as nn  # noqa: E402
