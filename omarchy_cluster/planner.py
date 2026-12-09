@@ -184,9 +184,12 @@ def _with_map(info, index):
     wm = index.get("weight_map") if isinstance(index, dict) else None
     if not isinstance(wm, dict):
         return info
-    from . import experts
-    # stream only experts the streamer can find in the checkpoint
-    return dict(info, weight_map=wm, stream=bool(info.get("stream") and experts.expert_index(wm)))
+    from . import experts, partition
+    # stream only experts the streamer can find in the checkpoint; a hot/cold partitioned checkpoint's
+    # cold stack is not the full expert set, so it must load whole instead of streaming the wrong rows
+    return dict(info, weight_map=wm,
+                stream=bool(info.get("stream") and not partition.is_partitioned(wm)
+                            and experts.expert_index(wm)))
 
 
 HUB = "https://huggingface.co"
