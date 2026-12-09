@@ -322,6 +322,7 @@ def _check_rank_files(path, n_layers, start, end, tables=True):
     absent = sorted(n for n in files if not os.path.isfile(os.path.join(path, n)))
     if absent:
         raise FileNotFoundError("this rank's shard files are not on disk: %s" % absent)
+    return weight_map
 
 
 def _parameter_eval_chunks(params):
@@ -446,9 +447,15 @@ def _pipeline_load(model_ref, group, counts=None):
     from .roce_distributed import enable_pipeline_layers
     enable_pipeline_layers(model)
     model.model.pipeline(group)
-    _check_rank_files(path, len(model.model.layers), model.model.start_idx, model.model.end_idx,
-                      tables=not (os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") == "1"
-                                  and 0 < group.rank() < group.size() - 1))
+    weight_map = _check_rank_files(path, len(model.model.layers), model.model.start_idx,
+                                   model.model.end_idx,
+                                   tables=not (os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") == "1"
+                                               and 0 < group.rank() < group.size() - 1))
+    from . import partition
+    if partition.is_partitioned(weight_map):
+        n = partition.patch(model.model.layers, path, weight_map, config.get("quantization"))
+        print("rank %d: %d expert projections run hot/cold partitioned" % (group.rank(), n),
+              flush=True)
     if _mtp_draft_tokens() > 0 and hasattr(model, "load_mtp"):
         # Every rank arms its hidden-state taps (the packed all_sum is lockstep)
         # and gets an mtp_draft shim; the draft head weights load on rank 0 only.
