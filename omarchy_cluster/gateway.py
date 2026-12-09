@@ -266,7 +266,7 @@ class Gateway(BaseHTTPRequestHandler):
                         loaded = (json.loads(r.read()) or {}).get("model")
                 except Exception:  # noqa: BLE001 - an unreachable engine stays the engine's 502 path
                     loaded = None
-                if loaded and not (asked == loaded or str(loaded).rsplit("/", 1)[-1] == str(asked)):
+                if loaded and str(asked) not in _names(loaded):
                     return self._json(400, {"error": "gateway has %s loaded; refusing request for %s"
                                              % (loaded, asked)})
         except (ValueError, TypeError, OverflowError) as e:
@@ -430,6 +430,17 @@ def _number(req, key, lo, hi, lo_open=False):
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not (lo < v if lo_open else lo <= v) or v > hi:
         raise ValueError("%s must be a number in %s%s, %s]" % (key, "(" if lo_open else "[", lo, hi))
     return v
+
+
+def _names(loaded):
+    """Every name a request may use for the loaded model: the name itself, its last path part, and for a GGUF file kept
+    under its repo id (Darkhorse's models/<org>/<repo>/<file>.gguf) that <org>/<repo>: the catalog asks by repo id."""
+    loaded = str(loaded)
+    names = {loaded, loaded.rsplit("/", 1)[-1]}
+    parts = loaded.split("/")
+    if loaded.endswith(".gguf") and len(parts) >= 3:
+        names.add("/".join(parts[-3:-1]))
+    return names
 
 
 def _sampling(req):
