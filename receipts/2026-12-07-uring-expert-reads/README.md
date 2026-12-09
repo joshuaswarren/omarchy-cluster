@@ -80,7 +80,7 @@ the pread pool; MTLIO's edge shows up only where the queue absorbs the first-tou
 ## Cross-OS summary
 
 Same 17.8 MB expert reads, matched cold-cache arms, batched reader against the 4-thread pread pool on each host.
-Linux numbers are io_uring with reused buffers (the merged default); macOS is the opt-in MTLIO reader.
+Linux numbers are the non-pooled io_uring O_DIRECT baseline matched against pread x4; with reused buffers the same reads stack to 3471/7544 MB/s. macOS is the opt-in MTLIO reader.
 
 | Host | OS | pread x4 | batched reader | throughput | CPU/GB |
 |---|---|---:|---:|---:|---:|
