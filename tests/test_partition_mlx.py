@@ -104,6 +104,37 @@ def test_partitioned_experts_match_the_scattered_stacks(tmp_path, n_tokens):
     assert mx.array_equal(cold(x, inds), reference(cold_fc, hot, x, inds)).item()
 
 
+@pytest.mark.parametrize("n_tokens", [1, 40])
+def test_streamed_cold_matches_resident(tmp_path, n_tokens):
+    """OMARCHY_PARTITION_STREAM_COLD mode: cold picks read from the checkpoint per-call and still
+    compute what the resident cold stack computes."""
+    weight_map, cold, hot = partitioned_checkpoint(tmp_path)
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = cold
+    cold_fc = {fc: getattr(cold, fc) for fc in ("fc1", "fc2")}  # before patch swaps them
+    assert partition.patch([None, layer], str(tmp_path), weight_map,
+                           {"model.layers.1.mlp.switch_mlp.%s.hot" % fc:
+                            {"group_size": 32, "bits": 3, "mode": "affine"}
+                            for fc in ("fc1", "fc2")},
+                           stream_cold=True) == 2
+    x, inds = routed(n_tokens)
+    assert mx.array_equal(cold(x, inds), reference(cold_fc, hot, x, inds)).item()
+
+
+def test_patch_refuses_an_uncovered_expert(tmp_path):
+    weight_map, cold, _ = partitioned_checkpoint(tmp_path)
+    tensors = mx.load(str(tmp_path / "quant-model.safetensors"))
+    # expert 6 lands on neither stack: a duplicate where 6's id should be
+    tensors["model.layers.1.mlp.switch_mlp.fc1.cold_idx"] = mx.array([1, 2, 4, 5, 1], mx.uint32)
+    mx.save_safetensors(str(tmp_path / "quant-model.safetensors"), tensors)
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = cold
+    with pytest.raises(ValueError, match="cover every expert"):
+        partition.patch([None, layer], str(tmp_path), weight_map, {})
+
+
 def test_partitioned_checkpoints_do_not_stream(tmp_path):
     from omarchy_cluster import planner
     weight_map, _, _ = partitioned_checkpoint(tmp_path)

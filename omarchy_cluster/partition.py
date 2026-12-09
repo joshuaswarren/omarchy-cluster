@@ -15,7 +15,7 @@ import os
 import re
 
 PROJECTIONS = ("fc1", "fc2", "gate_proj", "up_proj", "down_proj")
-_HOT = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.switch_mlp\.(%s)\.hot\.(weight|scales|biases)$"
+_HOT = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.switch_mlp\.(%s)\.hot\.(weight|scales|biases|global_scale)$"
                   % "|".join(PROJECTIONS))
 _IDX = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.switch_mlp\.(%s)\.((?:hot|cold)_idx)$"
                   % "|".join(PROJECTIONS))
@@ -178,6 +178,11 @@ def patch(layers, model_dir, weight_map, quantization=None, stream_cold=None):
             cold_lut = np.full(num_experts, -1, np.int32)
             hot_lut[hot_idx] = np.arange(hot_idx.size)
             cold_lut[cold_idx] = np.arange(cold_idx.size)
+            if int(hot_idx.min(initial=0)) < 0 or int(cold_idx.min(initial=0)) < 0 \
+                    or ((hot_lut < 0) & (cold_lut < 0)).any():
+                raise ValueError("layer %d %s: index maps do not cover every expert" % (i, p))
+            if "global_scale" in entry["hot"]:
+                raise ValueError("layer %d %s: hot global_scale is not supported" % (i, p))
             if cold["weight"].shape[0] != cold_idx.size or tensors["weight"].shape[0] != hot_idx.size:
                 raise ValueError("layer %d %s: index maps disagree with stack sizes" % (i, p))
             q = qmap.get(entry["hot"]["weight"][: -len(".weight")], {})
