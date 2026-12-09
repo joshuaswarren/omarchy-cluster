@@ -26,6 +26,8 @@ expert-read throughput (`2026-12-07-uring-expert-reads`); neither ran the whole 
 | Arm | layers | resident/layer | decode tok/s | s/token | read s/token | bytes read/token |
 |---|---:|---:|---:|---:|---:|---:|
 | e2e stream, `[64]` rank 0, 80 GiB budget | 63 MoE + 1 dense | 30 / 256 | **0.225** | 4.450 | 4.132 (93%) | 10.0 GB |
+| e2e stream, `[64]` rank 0, repeat | 63 MoE + 1 dense | 30 / 256 | 0.214 | 4.680 | 4.236 | 10.0 GB |
+| e2e stream, `[64]` rank 0, **io_uring** | 63 MoE + 1 dense | 30 / 256 | 0.220 | 4.555 | 4.090 | 10.0 GB |
 | low layers `[12,52]` rank 0, 40 GiB | 12 (0-11, mixed quant) | 80 / 256 | 0.624 | 1.602 | 1.554 (97%) | 3.55 GB |
 | reference: stage, 159 resident | 12 (52-63) | 159 / 256 | 0.815 | 1.227 | 1.171 | 2.64 GB |
 | reference: stage, all resident | 12 (52-63) | 256 / 256 | 34.3 | 0.029 | 0 | 0 |
@@ -47,6 +49,13 @@ would run.
   the routing-level figure).
 - Compute per layer on GB10 is ~2.4 ms (the all-resident arm). A 64-layer serial pipeline therefore
   has a **compute ceiling of ~6.4 tok/s on this host even at infinite memory**.
+- **io_uring does not move this host's e2e number.** The repeat arm (pread pool, 0.214) and the
+  io_uring arm (0.220) bracket the first run (0.225): ±5% noise, identical 5476 reads / 80.2 GB —
+  the read count is deterministic for a fixed seed and resident set. On the M1 Macs io_uring gained
+  17-18% because four pread threads could not reach the drive's ceiling; this host's storage
+  (btrfs `compress=zstd:1` over its NVMe) already saturates under the pool at ~2.2 GB/s effective,
+  so the drive, not the reader, is the bound. `liburing2` was installed for arm B only; arms 1-2
+  prove the pool is not the constraint.
 - Ring transport is not in play here (single rank); the Dec-02 receipt measured 1.48 ms per 16 KB
   hop on the pinned route — noise against a 50 ms/token budget.
 
