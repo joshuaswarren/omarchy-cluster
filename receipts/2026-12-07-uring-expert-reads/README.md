@@ -66,6 +66,34 @@ before every arm, 8 experts in flight, A B B A, 8 samples per arm:
 A 5% edge on the internal drive and parity on USB (the link is the bound) do not justify a compile step by default,
 so the pread pool stays the macOS default. `tests/test_mtlio.py` 4/4 on the Studio.
 
+Repeat on 2026-12-08 at `175e39d`, internal SSD, `mtlio_read_bench.py 64 6`, same purge and arm alternation (raw:
+`results/mtlio-studio-internal-ssd-2026-12-08.txt`; `tests/test_mtlio.py` 5/5):
+
+| Drive | pread x4 (F_NOCACHE) | MTLIO, reused buffers |
+|---|---:|---:|
+| internal SSD | 7298 MB/s, 140 CPU ms/GB | 7418 MB/s (+1.6%), 159 CPU ms/GB |
+
+The margin narrowed from +5% to +1.6% because both readers got faster between runs and the pread pool gained more:
+pread 6489 -> 7298 MB/s (+12%), MTLIO 6817 -> 7418 MB/s (+9%).
+The internal drive is close to its ceiling under either reader, so the macOS default stays the pread pool; MTLIO's edge shows up only where the queue absorbs the first-touch cost that pread pays per read.
+
+## Cross-OS summary
+
+Same 17.8 MB expert reads, matched cold-cache arms, batched reader against the 4-thread pread pool on each host.
+Linux numbers are the non-pooled io_uring O_DIRECT baseline matched against pread x4; with reused buffers the same reads stack to 3471/7544 MB/s. macOS is the opt-in MTLIO reader.
+
+| Host | OS | pread x4 | batched reader | throughput | CPU/GB |
+|---|---|---:|---:|---:|---:|
+| 13-inch M1, AP2048Q | Linux, btrfs zstd | 2570 MB/s | io_uring O_DIRECT 3003 MB/s | **+17%** | — |
+| 16-inch M1 Max, AP4096R | Linux, btrfs zstd | 5234 MB/s | io_uring O_DIRECT 6195 MB/s | **+18%** | — |
+| Mac Studio M1 Ultra, internal SSD | macOS 26.6.2 | 7298 MB/s | MTLIO pooled 7418 MB/s | +1.6% | 140 -> 159 ms |
+| Mac Studio M1 Ultra, external USB SSD | macOS 26.6.2 | 815 MB/s | MTLIO pooled 814 MB/s | parity | 223 -> 224 ms |
+
+The Linux wins stack on top of buffer reuse (3471/7544 MB/s, CPU 707->84 and 512->110 ms/GB, sections below) and
+registered fixed buffers — neither was measured against pread, so the table pairs only direct comparisons. io_uring
+pays where the drive is faster than the threads' syscall overhead (the Linux hosts are CPU-bound at their SSD
+ceilings); MTLIO pays almost nothing on a drive that already saturates under four pread threads.
+
 ## Registered buffers
 
 A pooled buffer is now registered with the ring once, in a sparse fixed-buffer table, and read with `read_fixed`. The

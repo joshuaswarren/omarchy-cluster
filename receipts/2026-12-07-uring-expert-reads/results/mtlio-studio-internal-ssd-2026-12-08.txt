@@ -1,0 +1,30 @@
+host: Mac Studio M1 Ultra, macOS 26.6.2, internal SSD, page cache purged before every arm (sudo -n purge)
+files: two Hugging Face blobs (5.3 GB Qwen3.5-9B-MLX-4bit, 1.6 GB whisper-large-v3-turbo) on the internal SSD
+checkout: 175e39d, tests/test_mtlio.py 5 passed
+round 0 pread x4      1140 MB in 0.154 s = 7405 MB/s, 134 CPU ms/GB
+round 0 mtlio pooled  1140 MB in 0.592 s = 1928 MB/s, 296 CPU ms/GB
+round 0 mtlio pooled  1140 MB in 0.152 s = 7527 MB/s, 159 CPU ms/GB
+round 0 pread x4      1140 MB in 0.157 s = 7252 MB/s, 159 CPU ms/GB
+round 1 mtlio pooled  1140 MB in 0.149 s = 7637 MB/s, 159 CPU ms/GB
+round 1 pread x4      1140 MB in 0.153 s = 7478 MB/s, 149 CPU ms/GB
+round 1 pread x4      1140 MB in 0.156 s = 7310 MB/s, 146 CPU ms/GB
+round 1 mtlio pooled  1140 MB in 0.150 s = 7614 MB/s, 158 CPU ms/GB
+round 2 pread x4      1140 MB in 0.157 s = 7288 MB/s, 136 CPU ms/GB
+round 2 mtlio pooled  1140 MB in 0.154 s = 7398 MB/s, 159 CPU ms/GB
+round 2 mtlio pooled  1140 MB in 0.151 s = 7564 MB/s, 157 CPU ms/GB
+round 2 pread x4      1140 MB in 0.156 s = 7308 MB/s, 137 CPU ms/GB
+round 3 mtlio pooled  1140 MB in 0.150 s = 7608 MB/s, 164 CPU ms/GB
+round 3 pread x4      1140 MB in 0.154 s = 7403 MB/s, 141 CPU ms/GB
+round 3 pread x4      1140 MB in 0.156 s = 7309 MB/s, 142 CPU ms/GB
+round 3 mtlio pooled  1140 MB in 0.153 s = 7438 MB/s, 185 CPU ms/GB
+round 4 pread x4      1140 MB in 0.162 s = 7027 MB/s, 137 CPU ms/GB
+round 4 mtlio pooled  1140 MB in 0.155 s = 7338 MB/s, 169 CPU ms/GB
+round 4 mtlio pooled  1140 MB in 0.158 s = 7241 MB/s, 154 CPU ms/GB
+round 4 pread x4      1140 MB in 0.162 s = 7031 MB/s, 140 CPU ms/GB
+round 5 mtlio pooled  1140 MB in 0.161 s = 7103 MB/s, 160 CPU ms/GB
+round 5 pread x4      1140 MB in 0.165 s = 6901 MB/s, 140 CPU ms/GB
+round 5 pread x4      1140 MB in 0.163 s = 6984 MB/s, 137 CPU ms/GB
+round 5 mtlio pooled  1140 MB in 0.162 s = 7022 MB/s, 160 CPU ms/GB
+MEDIAN pread x4      n=12 7298 MB/s (min 6901 max 7478), 140 CPU ms/GB
+MEDIAN mtlio pooled  n=12 7418 MB/s (min 1928 max 7637), 159 CPU ms/GB
+(the 1928 MB/s sample is the round-0 first MTLIO arm, which also creates the MTLIO queue)
