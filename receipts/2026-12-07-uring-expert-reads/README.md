@@ -75,7 +75,7 @@ Repeat on 2026-12-08 at `175e39d`, internal SSD, `mtlio_read_bench.py 64 6`, sam
 
 The margin narrowed from +5% to +1.6% because both readers got faster between runs and the pread pool gained more:
 pread 6489 -> 7298 MB/s (+12%), MTLIO 6817 -> 7418 MB/s (+9%).
-the pread pool; MTLIO's edge shows up only where the queue absorbs the first-touch cost that pread pays per read.
+The internal drive is close to its ceiling under either reader, so the macOS default stays the pread pool; MTLIO's edge shows up only where the queue absorbs the first-touch cost that pread pays per read.
 
 ## Cross-OS summary
 
