@@ -205,8 +205,8 @@ def _measured_expert_bytes(path, weight_map, experts_per_layer):
                 if v is not None:
                     total += v["data_offsets"][1] - v["data_offsets"][0]
                     pending.discard(name)
-        except (KeyError, IndexError, TypeError):
-            return None  # header parsed but a tensor entry is malformed
+        except (KeyError, IndexError, TypeError, AttributeError):
+            return None  # header parsed but is a non-object JSON or a tensor entry is malformed
     if pending:
         return None
     n_layers = len({l for (l, _p, _part) in index})

@@ -256,3 +256,25 @@ def test_measured_expert_bytes_replace_the_formula_on_a_real_checkpoint(tmp_path
             "kv_pattern": [True] * 4}
     got = planner.resident_experts(100 * MB, 3, tiny, 16)
     assert got == min(12, int((100 * MB * 0.9) // 100))
+
+
+def test_a_malformed_shard_header_falls_back_to_the_formula(tmp_path):
+    # a non-object JSON header (list, scalar, null) must not raise: the planner
+    # keeps the bits_per_weight estimate instead of crashing the plan
+    import struct
+    cfg = {"model_type": "ergo", "num_hidden_layers": 4, "hidden_size": 64, "num_attention_heads": 4,
+           "num_key_value_heads": 1, "head_dim": 16, "num_experts": 4, "num_experts_per_tok": 2,
+           "moe_intermediate_size": 32, "num_dense_blocks": 1,
+           "quantization": {"bits": 4, "group_size": 64}}
+    names = [f"model.layers.{i}.mlp.switch_mlp.{p}.{part}"
+             for i in (1, 2, 3) for p in ("fc1", "fc2") for part in ("weight", "scales")]
+    raw = json.dumps([1, 2, 3]).encode()
+    shard = tmp_path / "m.safetensors"
+    shard.write_bytes(struct.pack("<Q", len(raw)) + raw + b"\0" * 64)
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    wm = {n: "m.safetensors" for n in names}
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 64}, "weight_map": wm}))
+
+    info = planner.model_info_from_index(str(tmp_path), "t/ergo")
+    assert info["expert_bytes"] == int(2 * 64 * 32 * 4.5 / 8)  # the formula value, not a crash
