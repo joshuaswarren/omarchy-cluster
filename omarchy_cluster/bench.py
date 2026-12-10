@@ -11,6 +11,7 @@ The inputs are random hidden states, so the routing is not a real prompt's routi
 read time, is a stress figure, not the rate real text gets.
 """
 import os
+import json
 import statistics
 import time
 
@@ -47,13 +48,16 @@ def combine(stages, hop_ms=0.0):
             "decode_read_share": sum(s["decode_read_s_per_token"] for s in stages) / decode}
 
 
-def run(layers, caches, hidden, prompt, decode, seed=0, mask="causal"):
+def run(layers, caches, hidden, prompt, decode, seed=0, mask="causal", picks=None):
     """Time `prompt` hidden states through the layers in one forward, then `decode` single-token steps; `caches` are the
     KV caches. Decode reports the median step and the median step's read time. The prefill includes first-call kernel
-    compiles."""
+    compiles. `picks`, a routing trace replay table from load_picks, substitutes each streamed layer's recorded
+    expert ids for its gate's."""
     import mlx.core as mx
     if decode < 1 or prompt < 1:
         raise ValueError("prompt and decode need at least one token")
+    if picks is not None:
+        replay_switches(layers, picks)
     streamed = expert_caches(layers)
     key = mx.random.key(seed)
     dtype = mx.float32
@@ -82,11 +86,13 @@ def run(layers, caches, hidden, prompt, decode, seed=0, mask="causal"):
         step_reads.append(read_totals(streamed)[0] - before)
         checksum += float(mx.sum(out.astype(mx.float32)).item())
     r2 = read_totals(streamed)
+    lookups = sum(c.lookups for c in streamed)
     step = statistics.median(steps)
     return {"layers": len(layers), "prompt": prompt, "decode": decode, "prefill_s": prefill_s,
             "prefill_tok_s": prompt / prefill_s, "decode_s_per_token": step, "decode_tok_s": 1.0 / step,
             "prefill_read_s": r1[0] - r0[0], "decode_read_s_per_token": statistics.median(step_reads),
-            "reads": r2[1] - r0[1], "read_bytes": r2[2] - r0[2], "checksum": checksum}
+            "reads": r2[1] - r0[1], "read_bytes": r2[2] - r0[2], "checksum": checksum,
+            "expert_hit_rate": round(1.0 - (r2[1] - r0[1]) / lookups, 4) if lookups else None}
 
 
 def drop_page_cache(paths):
@@ -101,6 +107,48 @@ def drop_page_cache(paths):
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         finally:
             os.close(fd)
+
+
+def load_picks(path):
+    """{streamed position: [recorded inds per routing call, in call order]} from a routing trace file
+    ({picks: [{layer, inds}, ...]}, one entry per layer per call, in forward order). The trace's `layer` fields map
+    to the stage's streamed layers by order: the first streamed layer takes the first trace layer's calls."""
+    with open(path) as f:
+        entries = json.load(f)["picks"]
+    by_layer = {}
+    for e in entries:
+        by_layer.setdefault(int(e["layer"]), []).append(e["inds"])
+    return {pos: by_layer[key] for pos, key in enumerate(sorted(by_layer))}
+
+
+def replay_switches(layers, picks):
+    """Wrap each streamed layer's switch so it routes the trace's recorded expert ids instead of its gate's. The
+    picks cycle if the run makes more routing calls than the trace holds. The gate's real scores still weight the
+    output where the parent applies them, so only which experts are read is decided by the trace."""
+    import mlx.core as mx
+
+    class Replayed:
+        def __init__(self, inner, calls):
+            self._inner, self._calls, self._n = inner, calls, 0
+
+        def __getattr__(self, name):  # projections (.fc1.cache), activation: the wrap must stay transparent
+            return getattr(self._inner, name)
+
+        def __call__(self, x, inds):
+            recorded = mx.array(self._calls[self._n % len(self._calls)], dtype=inds.dtype)
+            self._n += 1
+            if recorded.size != inds.size:
+                raise ValueError("the trace's call %d routes %d picks, this call wants %d: run --prompt/--decode to "
+                                 "the trace's token counts" % (self._n - 1, recorded.size, inds.size))
+            return self._inner(x, recorded.reshape(inds.shape))
+
+    streamed = [i for i, layer in enumerate(layers)
+                if getattr(getattr(layer, "mlp", None), "switch_mlp", None) is not None]
+    if len(streamed) != len(picks):
+        raise ValueError("the trace covers %d layers but %d stream" % (len(picks), len(streamed)))
+    for pos, i in enumerate(streamed):
+        layer = layers[i]
+        layer.mlp.switch_mlp = Replayed(layer.mlp.switch_mlp, picks[pos])
 
 
 def dry_stage(path, layers, experts, top_k, hidden, inter, capacity, seed=0):
@@ -174,7 +222,7 @@ class _Group:
 PREFILL_CHUNK = 2048
 
 
-def stage(model_dir, split, rank_index, prompt=64, decode=8, seed=0, free_gb=None, cold=False):
+def stage(model_dir, split, rank_index, prompt=64, decode=8, seed=0, free_gb=None, cold=False, picks=None):
     """This node's stage of `split` (layers per rank in rank order; rank 0 runs the last layers), loaded as a serve
     rank loads it, and timed. free_gb sets the memory budget the rank sizes its expert cache from (default: the node's
     free memory)."""
@@ -215,5 +263,6 @@ def stage(model_dir, split, rank_index, prompt=64, decode=8, seed=0, free_gb=Non
         raise RuntimeError("make_cache gave %d caches for %d held layers" % (len(caches), len(layers)))
     if cold:
         drop_page_cache(sorted({c.sources[k].path for c in expert_caches(layers) for k in c.sources}))
-    out = run(layers, caches, model.args.hidden_size, prompt, decode, seed)
+    out = run(layers, caches, model.args.hidden_size, prompt, decode, seed,
+              picks=load_picks(picks) if picks else None)
     return dict(out, mode="model", rank=rank_index, split=list(split), load_s=load_s)
