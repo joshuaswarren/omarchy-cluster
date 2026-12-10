@@ -282,11 +282,13 @@ class ExpertCache:
     `pin`ned from a route profile count against `capacity` but are never evicted. Used from the inference thread
     only: `_inflight` has no lock."""
 
-    def __init__(self, sources, capacity):
+    def __init__(self, sources, capacity, chunk=None):
         self.sources = sources  # {"weight": ExpertSource, "scales": ..., optional "biases": ...}
         self.capacity = capacity
+        self.read_chunk = chunk  # the inference path's bound: never queue more experts' reads than a call does
         self.held = OrderedDict()
         self.pinned = set()
+        self.protected = set()  # pins a repin must keep: the OMARCHY_EXPERT_PIN file contract
         self.reads = 0
         self.read_bytes = 0
         self.read_s = 0.0  # wall time the caller waited on reads and copies (omarchy-cluster bench reports it)
@@ -299,13 +301,30 @@ class ExpertCache:
         while len(self.held) > self.capacity:
             del self.held[next(e for e in self.held if e not in self.pinned)]
 
-    def pin(self, experts):
+    def pin(self, experts, protect=False):
         """Read `experts` (hottest first) now and hold them for good. A quarter of the slots, at least one, stays LRU:
         replaying the 2026-12-07 Ergo route profile, 32 slots hit 0.73 of picks this way, 0.78 all pinned and 0.64
-        all LRU; the LRU share is kept for the locality a sampled replay cannot show."""
-        top = list(dict.fromkeys(experts))[:max(self.capacity - max(self.capacity // 4, 1), 0)]
-        self.get_many(top)
-        self.pinned.update(top)
+        all LRU; the LRU share is kept for the locality a sampled replay cannot show. Pins already held count
+        against the same budget, so `pinned` never reaches `capacity` and `_evict` always has a victim.
+        `protect` marks the pins as load-time configuration that `repin` preserves."""
+        want = list(dict.fromkeys(experts))
+        top = [e for e in want if e not in self.pinned][:max(self.capacity - max(self.capacity // 4, 1)
+                                                           - len(self.pinned), 0)]
+        self.pinned.update(top)  # protect the new set before reads: a mid-batch _evict cannot drop one
+        if protect:
+            self.protected.update(e for e in want if e in self.pinned)
+        if not top:
+            return
+        bound = self.read_chunk or len(top)
+        for c in range(0, len(top), bound):
+            self.get_many(top[c:c + bound])
+
+    def repin(self, experts):
+        """Re-derive the pinned set from live routing counts, keeping `protected` pins. Old unprotected pins are
+        dropped first, so a distribution that drifted frees their slots before the new hot experts are read in;
+        `pin` reads only the misses."""
+        self.pinned = set(self.protected)
+        self.pin(experts)
 
     def touch(self, experts):
         """Mark already-held experts in this chunk as recently used so earlier misses in the chunk cannot evict them."""
@@ -395,19 +414,41 @@ def _streamed_linear_class():
         host-to-device copies are done once per layer instead of three times. The key is the array object:
         the caller holds it through the call, so a held key cannot alias a new array."""
 
-        __slots__ = ("key", "value", "layer", "profile", "n_experts")
+        __slots__ = ("key", "value", "layer", "profile", "n_experts",
+                     "counts", "calls", "caches", "autopin_every")
 
         def __init__(self, layer=None, profile=None, n_experts=0):
             self.key = None
             self.value = None
             self.layer, self.profile, self.n_experts = layer, profile, n_experts
+            self.counts = np.zeros(n_experts, dtype=np.int64) if n_experts else None
+            self.calls = 0
+            self.caches = ()  # the layer's ExpertCaches; stream_experts assigns them
+            every = os.environ.get("OMARCHY_EXPERT_AUTOPIN_EVERY", "32").strip()
+            self.autopin_every = int(every) if every.isdecimal() else 0
+
+        def record(self, picks):
+            """Accumulate this layer's routing counts and, every `autopin_every` calls, repin each cache's
+            hottest experts so the resident set tracks the live distribution: the pinned hits stop paying
+            cold reads — the bound this whole path exists to reduce (0.73 hit at 32 slots on the
+            2026-12-07 profile replay, the same split pin() uses)."""
+            if self.profile is not None:
+                self.profile.add(self.layer, picks, self.n_experts)
+            if self.counts is None:
+                return
+            self.counts += np.bincount(np.asarray(picks).reshape(-1),
+                                       minlength=self.n_experts)[:self.n_experts]
+            self.calls += 1
+            if self.caches and self.autopin_every and self.calls % self.autopin_every == 0:
+                hot = [int(e) for e in np.argsort(-self.counts) if self.counts[e] > 0]
+                for cache in self.caches:
+                    cache.repin(hot)
 
         def of(self, indices, chunk):
             if indices is self.key:
                 return self.value
             picks = np.array(indices)
-            if self.profile is not None:
-                self.profile.add(self.layer, picks, self.n_experts)
+            self.record(picks)
             flat = picks.reshape(-1)
             order = np.argsort(flat, kind="stable")
             by_expert = flat[order]
@@ -532,8 +573,7 @@ def _streamed_linear_class():
                 return self.fc2(h, indices).squeeze(-2)
             # Decode (single chunk): interleave (fc1[e], fc2[e]) reads, overlap shared_experts, fuse fc1 -> act -> fc2.
             plan = self.fc1.plan  # this path never calls plan.of, so the picks are recorded here
-            if plan.profile is not None:
-                plan.profile.add(plan.layer, picks, plan.n_experts)
+            plan.record(picks)
             x_exp = mx.expand_dims(x, (-2, -3))
             rows = mx.broadcast_to(x_exp, picks.shape + tuple(x_exp.shape[-2:])).reshape(flat.size, *x_exp.shape[-2:])
             eids = [int(e) for e in uniq]
@@ -578,7 +618,8 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk, rank=None):
     ones reading from model_dir, each keeping `capacity` experts and reading at most `chunk` at a time. Layers without
     quantized routed experts are left as they are. Returns how many layers stream. Their resident expert arrays are
     dropped unread, so a lazy load never reads them. `rank` names this rank's route profile file.
-    OMARCHY_EXPERT_PIN=FILE, a route profile from an earlier run, pins each layer's most picked experts at load."""
+    OMARCHY_EXPERT_PIN=FILE, a route profile from an earlier run, pins each layer's most picked experts at load.
+    Those pins are protected: an autopin repin rotates the slots left over but never drops them."""
     cls, plan_cls, prefetched_shared_cls, fused_mlp_cls = _streamed_linear_class()
     profile = RouteProfile.from_env(rank)
     pin_path = os.environ.get("OMARCHY_EXPERT_PIN", "").strip()
@@ -606,12 +647,13 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk, rank=None):
         for p, parts in names.items():
             sources = {part: ExpertSource(os.path.join(model_dir, weight_map[name]), name, as_uint32=part == "weight")
                        for part, name in parts.items()}
-            caches[p] = ExpertCache(sources, capacity)
+            caches[p] = ExpertCache(sources, capacity, chunk)
             if hot.get(i):
-                caches[p].pin(hot[i])
+                caches[p].pin(hot[i], protect=True)
         ordered = [p for p in PROJECTIONS if p in caches]
         # the projections of this switch route the same picks: build the tables once
         plan = plan_cls(layer=i, profile=profile, n_experts=int(getattr(switch, ordered[0]).scales.shape[0]))
+        plan.caches = tuple(caches[p] for p in ordered)
         for idx, p in enumerate(ordered):
             nxt = caches[ordered[idx + 1]] if idx + 1 < len(ordered) else None
             setattr(switch, p, cls(getattr(switch, p), caches[p], chunk, plan, next_cache=nxt))
