@@ -70,10 +70,11 @@ def _host_recv():
     import mlx.core as mx
     from . import wire
     dist = mx.distributed
-    dist_recv, dist_gather = dist.recv_like, dist.all_gather
+    dist_recv, dist_gather, dist_send = dist.recv_like, dist.all_gather, dist.send
     dtype = wire.wire_dtype()
     recv = wire.wrap("recv_like", dist_recv, dtype, mx)
     gather = wire.wrap("all_gather", dist_gather, dtype, mx)
+    send = wire.wrap("send", dist_send, dtype, mx)
 
     def recv_call(x, *a, **k):
         y = recv(x, *a, **k)
@@ -86,11 +87,16 @@ def _host_recv():
         mx.eval(y)
         return y
 
-    dist.recv_like, dist.all_gather = recv_call, gather_call
+    def send_call(x, *a, **k):
+        y = send(x, *a, **k)
+        mx.eval(y)
+        return y
+
+    dist.recv_like, dist.all_gather, dist.send = recv_call, gather_call, send_call
     try:
         yield
     finally:
-        dist.recv_like, dist.all_gather = dist_recv, dist_gather
+        dist.recv_like, dist.all_gather, dist.send = dist_recv, dist_gather, dist_send
 
 
 def _score_forward(model, tokens, want_nll):

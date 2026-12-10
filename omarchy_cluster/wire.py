@@ -133,7 +133,11 @@ def wrap(name, op, dtype, mx):
 
     if name == "send":
         def send(x, *a, **k):
-            return op(pack(x, dtype, mx), *a, **k)
+            sent = op(pack(x, dtype, mx), *a, **k)
+            # send() returns its input and callers forward it (ministral3:
+            # h = send(h, dst) feeds the all_gather), so hand back the
+            # original tensor ordered after the packed send.
+            return mx.depends(x, sent)
         return send
 
     if name == "recv_like":

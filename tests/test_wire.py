@@ -34,6 +34,10 @@ class _Mx:
     def flatten(a):
         return np.ascontiguousarray(a).reshape(-1)
 
+    @staticmethod
+    def depends(x, *_):
+        return x
+
 
 mx = _Mx()
 
@@ -117,8 +121,11 @@ def test_wrap_send_recv_persists_codec(monkeypatch):
 
     dtype = "int8"
     x = np.linspace(-1, 1, 8192, dtype=np.float32).reshape(1, 8192)
-    wire.wrap("send", Dist.send, dtype, mx)(x, 1)
+    returned = wire.wrap("send", Dist.send, dtype, mx)(x, 1)
     assert sent["wire"].shape == (1, 256 * 34)
+    # send() returns its input: callers hand it to the next op (the all_gather),
+    # so the wrapper must hand back the uncompressed activation
+    assert returned is x
     out = wire.wrap("recv_like", Dist.recv_like, dtype, mx)(x, 0)
     assert out.shape == x.shape
     assert np.abs(out - x).max() < np.abs(x).max() / 100
