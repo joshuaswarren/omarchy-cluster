@@ -48,6 +48,7 @@ def test_drain_stale_releases_completed_speculative_reads(monkeypatch):
 
 
 def test_prefetch_next_submits_next_layer_predicted_picks(monkeypatch):
+    pytest.importorskip("mlx.core")
     monkeypatch.setenv("OMARCHY_EXPERT_PREFETCH_NEXT", "16")
     _, plan_cls, _, _ = experts._streamed_linear_class()
     src_a, src_b = _FakeSource(), _FakeSource()
@@ -65,6 +66,7 @@ def test_prefetch_next_submits_next_layer_predicted_picks(monkeypatch):
 
 @pytest.mark.parametrize("cap_env", ["0", "2"])
 def test_prefetch_next_env_knob(monkeypatch, cap_env):
+    pytest.importorskip("mlx.core")
     monkeypatch.setenv("OMARCHY_EXPERT_PREFETCH_NEXT", cap_env)
     _, plan_cls, _, _ = experts._streamed_linear_class()
     src_b = _FakeSource()
@@ -75,7 +77,7 @@ def test_prefetch_next_env_knob(monkeypatch, cap_env):
     plan_b.record([1, 2, 3, 4, 5])
     plan_a.prefetch_next()
     want = 0 if cap_env == "0" else 2
-    assert len(src_b.calls) == want
+    assert len(cache_b._inflight) == want
 
 
 def test_prefetch_next_end_to_end_wiring(tmp_path, monkeypatch):
