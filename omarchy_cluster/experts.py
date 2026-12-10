@@ -288,6 +288,7 @@ class ExpertCache:
         self.read_chunk = chunk  # the inference path's bound: never queue more experts' reads than a call does
         self.held = OrderedDict()
         self.pinned = set()
+        self.protected = set()  # pins a repin must keep: the OMARCHY_EXPERT_PIN file contract
         self.reads = 0
         self.read_bytes = 0
         self.read_s = 0.0  # wall time the caller waited on reads and copies (omarchy-cluster bench reports it)
@@ -300,12 +301,18 @@ class ExpertCache:
         while len(self.held) > self.capacity:
             del self.held[next(e for e in self.held if e not in self.pinned)]
 
-    def pin(self, experts):
+    def pin(self, experts, protect=False):
         """Read `experts` (hottest first) now and hold them for good. A quarter of the slots, at least one, stays LRU:
         replaying the 2026-12-07 Ergo route profile, 32 slots hit 0.73 of picks this way, 0.78 all pinned and 0.64
-        all LRU; the LRU share is kept for the locality a sampled replay cannot show."""
-        top = list(dict.fromkeys(experts))[:max(self.capacity - max(self.capacity // 4, 1), 0)]
+        all LRU; the LRU share is kept for the locality a sampled replay cannot show. Pins already held count
+        against the same budget, so `pinned` never reaches `capacity` and `_evict` always has a victim.
+        `protect` marks the pins as load-time configuration that `repin` preserves."""
+        want = list(dict.fromkeys(experts))
+        top = [e for e in want if e not in self.pinned][:max(self.capacity - max(self.capacity // 4, 1)
+                                                           - len(self.pinned), 0)]
         self.pinned.update(top)  # protect the new set before reads: a mid-batch _evict cannot drop one
+        if protect:
+            self.protected.update(e for e in want if e in self.pinned)
         if not top:
             return
         bound = self.read_chunk or len(top)
@@ -313,9 +320,10 @@ class ExpertCache:
             self.get_many(top[c:c + bound])
 
     def repin(self, experts):
-        """Re-derive the pinned set from live routing counts. Old pins are dropped first, so a distribution
-        that drifted frees their slots before the new hot experts are read in; `pin` reads only the misses."""
-        self.pinned.clear()
+        """Re-derive the pinned set from live routing counts, keeping `protected` pins. Old unprotected pins are
+        dropped first, so a distribution that drifted frees their slots before the new hot experts are read in;
+        `pin` reads only the misses."""
+        self.pinned = set(self.protected)
         self.pin(experts)
 
     def touch(self, experts):
@@ -610,7 +618,8 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk, rank=None):
     ones reading from model_dir, each keeping `capacity` experts and reading at most `chunk` at a time. Layers without
     quantized routed experts are left as they are. Returns how many layers stream. Their resident expert arrays are
     dropped unread, so a lazy load never reads them. `rank` names this rank's route profile file.
-    OMARCHY_EXPERT_PIN=FILE, a route profile from an earlier run, pins each layer's most picked experts at load."""
+    OMARCHY_EXPERT_PIN=FILE, a route profile from an earlier run, pins each layer's most picked experts at load.
+    Those pins are protected: an autopin repin rotates the slots left over but never drops them."""
     cls, plan_cls, prefetched_shared_cls, fused_mlp_cls = _streamed_linear_class()
     profile = RouteProfile.from_env(rank)
     pin_path = os.environ.get("OMARCHY_EXPERT_PIN", "").strip()
@@ -640,7 +649,7 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk, rank=None):
                        for part, name in parts.items()}
             caches[p] = ExpertCache(sources, capacity, chunk)
             if hot.get(i):
-                caches[p].pin(hot[i])
+                caches[p].pin(hot[i], protect=True)
         ordered = [p for p in PROJECTIONS if p in caches]
         # the projections of this switch route the same picks: build the tables once
         plan = plan_cls(layer=i, profile=profile, n_experts=int(getattr(switch, ordered[0]).scales.shape[0]))

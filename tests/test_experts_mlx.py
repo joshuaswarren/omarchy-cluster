@@ -358,6 +358,30 @@ def test_a_repin_never_evicts_then_rereads_a_held_pin(tmp_path, monkeypatch):
     assert cache.pinned == {0, 1, 2}
 
 
+def test_a_repin_keeps_the_file_pins_of_a_route_profile(tmp_path, monkeypatch):
+    """OMARCHY_EXPERT_PIN=FILE pins are load-time configuration: an autopin repin rotates the slots left
+    over and never drops them."""
+    import json
+    switch = quantized_switch()
+    weight_map = ergo_checkpoint(tmp_path, switch)
+    counts = [0] * 8
+    counts[0], counts[1] = 40, 30
+    prof = tmp_path / "route.json"
+    prof.write_text(json.dumps({"calls": 1, "layers": {"1": {"tokens": 10, "counts": counts}}}))
+    monkeypatch.setenv("OMARCHY_EXPERT_PIN", str(prof))
+    monkeypatch.setenv("OMARCHY_EXPERT_AUTOPIN_EVERY", "4")
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=4, chunk=2)
+    assert switch.fc1.cache.pinned == {0, 1}
+    x, _ = routed(1)
+    for _ in range(4):
+        switch(x, mx.array([[[5, 6]]]))
+    cache = switch.fc1.cache
+    assert cache.pinned == {0, 1, 5}  # the file pins survived; the one leftover slot tracks the live hot set
+
+
 def test_a_repin_with_no_pin_slots_is_a_noop():
     """capacity=1 leaves no pin slots and a cache without a stream chunk has no read bound: an empty
     hot set must not step a zero-size range."""
