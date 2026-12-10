@@ -427,7 +427,7 @@ def _streamed_linear_class():
                                        minlength=self.n_experts)[:self.n_experts]
             self.calls += 1
             if self.caches and self.autopin_every and self.calls % self.autopin_every == 0:
-                hot = [int(e) for e in np.argsort(-self.counts)]
+                hot = [int(e) for e in np.argsort(-self.counts) if self.counts[e] > 0]
                 for cache in self.caches:
                     cache.repin(hot)
 

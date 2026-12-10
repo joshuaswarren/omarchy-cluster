@@ -289,10 +289,10 @@ def test_live_routing_counts_repin_the_layers_hottest_experts(tmp_path, monkeypa
     for _ in range(4):
         switch(x, mx.array([[[5, 2]]]))
     cache = switch.fc1.cache
-    assert cache.pinned == {2, 5, 0}  # 2 and 5 led the counts; a tie fills the third slot by index order
-    assert cache.reads == 3  # experts 5 and 2 on the first call, then expert 0 at the repin
+    assert cache.pinned == {2, 5}  # only the routed experts pin: zero-count experts stay unpinned LRU slots
+    assert cache.reads == 2  # experts 5 and 2 on the first call; the repin reads nothing new
     switch(x, mx.array([[[5, 2]]]))
-    assert cache.reads == 3  # the pinned experts hit now
+    assert cache.reads == 2  # the pinned experts hit now
 
 
 def test_a_repin_drops_the_pins_of_a_drifted_distribution(tmp_path, monkeypatch):
@@ -308,10 +308,10 @@ def test_a_repin_drops_the_pins_of_a_drifted_distribution(tmp_path, monkeypatch)
     x, _ = routed(1)
     for _ in range(4):
         switch(x, mx.array([[[5, 2]]]))
-    assert switch.fc1.cache.pinned == {2, 5, 0}
+    assert switch.fc1.cache.pinned == {2, 5}
     for _ in range(4):
         switch(x, mx.array([[[7, 1]]]))
-    assert switch.fc1.cache.pinned == {1, 2, 5}  # the four-way tie keeps 1, 2, 5; expert 0's pin is dropped
+    assert switch.fc1.cache.pinned == {1, 2, 5}  # the four-way tie keeps 1, 2, 5; expert 0 is never pinned
 
 
 def test_autopin_every_zero_leaves_eviction_alone(tmp_path, monkeypatch):
