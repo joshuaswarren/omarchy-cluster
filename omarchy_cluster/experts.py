@@ -282,9 +282,10 @@ class ExpertCache:
     `pin`ned from a route profile count against `capacity` but are never evicted. Used from the inference thread
     only: `_inflight` has no lock."""
 
-    def __init__(self, sources, capacity):
+    def __init__(self, sources, capacity, chunk=None):
         self.sources = sources  # {"weight": ExpertSource, "scales": ..., optional "biases": ...}
         self.capacity = capacity
+        self.read_chunk = chunk  # the inference path's bound: never queue more experts' reads than a call does
         self.held = OrderedDict()
         self.pinned = set()
         self.reads = 0
@@ -304,7 +305,9 @@ class ExpertCache:
         replaying the 2026-12-07 Ergo route profile, 32 slots hit 0.73 of picks this way, 0.78 all pinned and 0.64
         all LRU; the LRU share is kept for the locality a sampled replay cannot show."""
         top = list(dict.fromkeys(experts))[:max(self.capacity - max(self.capacity // 4, 1), 0)]
-        self.get_many(top)
+        bound = self.read_chunk or len(top)
+        for c in range(0, len(top), bound):
+            self.get_many(top[c:c + bound])
         self.pinned.update(top)
 
     def repin(self, experts):
@@ -633,7 +636,7 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk, rank=None):
         for p, parts in names.items():
             sources = {part: ExpertSource(os.path.join(model_dir, weight_map[name]), name, as_uint32=part == "weight")
                        for part, name in parts.items()}
-            caches[p] = ExpertCache(sources, capacity)
+            caches[p] = ExpertCache(sources, capacity, chunk)
             if hot.get(i):
                 caches[p].pin(hot[i])
         ordered = [p for p in PROJECTIONS if p in caches]

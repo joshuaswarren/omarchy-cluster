@@ -314,6 +314,31 @@ def test_a_repin_drops_the_pins_of_a_drifted_distribution(tmp_path, monkeypatch)
     assert switch.fc1.cache.pinned == {1, 2, 5}  # the four-way tie keeps 1, 2, 5; expert 0 is never pinned
 
 
+def test_a_repin_reads_the_new_pins_in_chunk_sized_groups(tmp_path, monkeypatch):
+    """A repin must not burst more outstanding reads than an inference call: when the new hot set's
+    misses outnumber `chunk`, pin reads them in chunk-sized groups instead of one unbounded submit."""
+    switch = quantized_switch()
+    weight_map = ergo_checkpoint(tmp_path, switch)
+    monkeypatch.setenv("OMARCHY_EXPERT_AUTOPIN_EVERY", "4")
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=4, chunk=2)
+    cache = switch.fc1.cache
+    groups = []
+    real_get_many = cache.get_many
+    def recording(read):
+        groups.append(len(read))
+        return real_get_many(read)
+    monkeypatch.setattr(cache, "get_many", recording)
+    x, _ = routed(1)
+    for pick in ([[[0, 1]]], [[[2, 3]]], [[[4, 5]]], [[[6, 7]]]):
+        switch(x, mx.array(pick))
+    assert groups[-2:] == [2, 1]  # the repin's three missed pins, read two at a time like a call reads its chunk
+    assert cache.pinned == {0, 1, 2}
+    assert cache.reads == 11  # the eight routed experts plus the three repin reads
+
+
 def test_autopin_every_zero_leaves_eviction_alone(tmp_path, monkeypatch):
     switch = quantized_switch()
     weight_map = ergo_checkpoint(tmp_path, switch)
