@@ -336,7 +336,35 @@ def test_a_repin_reads_the_new_pins_in_chunk_sized_groups(tmp_path, monkeypatch)
         switch(x, mx.array(pick))
     assert groups[-2:] == [2, 1]  # the repin's three missed pins, read two at a time like a call reads its chunk
     assert cache.pinned == {0, 1, 2}
-    assert cache.reads == 11  # the eight routed experts plus the three repin reads
+    assert cache.reads == 10  # eight routed experts + two repin reads: expert 2 was still held and protected
+
+
+def test_a_repin_never_evicts_then_rereads_a_held_pin(tmp_path, monkeypatch):
+    """The new pin set is marked before any group reads: an expert that is already held but lands in
+    a later chunk group cannot be evicted by an earlier group's reads and read a second time."""
+    switch = quantized_switch()
+    weight_map = ergo_checkpoint(tmp_path, switch)
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=4, chunk=2)
+    x, _ = routed(1)
+    for pick in ([[[2, 4]]], [[[5, 6]]]):
+        switch(x, mx.array(pick))
+    cache = switch.fc1.cache  # held {2, 4, 5, 6} with 2 the oldest
+    before = cache.reads
+    cache.repin([0, 1, 2])
+    assert cache.reads - before == 2  # expert 2 stayed resident: pinned before the batch, never evicted
+    assert cache.pinned == {0, 1, 2}
+
+
+def test_a_repin_with_no_pin_slots_is_a_noop():
+    """capacity=1 leaves no pin slots and a cache without a stream chunk has no read bound: an empty
+    hot set must not step a zero-size range."""
+    cache = experts.ExpertCache({}, capacity=1)
+    cache.pin([])
+    cache.repin([0, 1, 2])
+    assert cache.pinned == set() and cache.reads == 0
 
 
 def test_autopin_every_zero_leaves_eviction_alone(tmp_path, monkeypatch):

@@ -305,10 +305,12 @@ class ExpertCache:
         replaying the 2026-12-07 Ergo route profile, 32 slots hit 0.73 of picks this way, 0.78 all pinned and 0.64
         all LRU; the LRU share is kept for the locality a sampled replay cannot show."""
         top = list(dict.fromkeys(experts))[:max(self.capacity - max(self.capacity // 4, 1), 0)]
+        self.pinned.update(top)  # protect the new set before reads: a mid-batch _evict cannot drop one
+        if not top:
+            return
         bound = self.read_chunk or len(top)
         for c in range(0, len(top), bound):
             self.get_many(top[c:c + bound])
-        self.pinned.update(top)
 
     def repin(self, experts):
         """Re-derive the pinned set from live routing counts. Old pins are dropped first, so a distribution
