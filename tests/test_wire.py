@@ -23,7 +23,7 @@ class _Mx:
 
     float32, float16, int8, uint8 = np.float32, np.float16, np.int8, np.uint8
     bfloat16 = np.float16
-    abs, maximum, round = map(staticmethod, (np.abs, np.maximum, np.round))
+    abs, maximum, round, clip = map(staticmethod, (np.abs, np.maximum, np.round, np.clip))
     concatenate, zeros = map(staticmethod, (np.concatenate, np.zeros))
 
     @staticmethod

@@ -87,7 +87,7 @@ def pack(x, dtype, mx):
         rows = mx.concatenate([rows, mx.zeros((rows.shape[0], pad), mx.float32)], axis=-1)
     cells = rows.reshape(-1, g, GROUP)
     scale = mx.maximum(mx.abs(cells).max(axis=-1) / 127.0, 1e-30)
-    q = mx.round(cells / scale[..., None]).clip(-127, 127).astype(mx.int8)
+    q = mx.clip(mx.round(cells / scale[..., None]), -127, 127).astype(mx.int8)
     scales_u8 = mx.view(scale.astype(mx.float16), mx.uint8)           # (rows, g) fp16 -> (rows, g*2) u8
     data_u8 = mx.view(q.reshape(-1, g * GROUP), mx.uint8)            # int8 bits carried as u8
     return mx.concatenate([scales_u8, data_u8], axis=-1)             # (rows, g*(GROUP+2)) u8
