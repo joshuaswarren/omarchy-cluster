@@ -338,6 +338,21 @@ class ExpertCache:
             if e in self.held:
                 self.held.move_to_end(e)
 
+    def drain_stale(self, keep):
+        """Release completed in-flight reads of experts `keep` does not name: speculative reads a call never
+        takes would otherwise sit in `_inflight` holding their buffers for the rest of the run. Reads still in
+        flight stay: a later call may take them, and the prefetch cap bounds their bytes meanwhile."""
+        keep = set(keep)
+        for (e, k), read in list(self._inflight.items()):
+            if e in keep or not getattr(read, "done", lambda: False)():
+                continue
+            try:
+                read.result()
+            except OSError:
+                pass
+            _release(read)
+            del self._inflight[(e, k)]
+
     def submit(self, experts):
         """Start the reads of uncached experts without blocking the calling thread."""
         keys = self._keys()
@@ -423,7 +438,7 @@ def _streamed_linear_class():
         the caller holds it through the call, so a held key cannot alias a new array."""
 
         __slots__ = ("key", "value", "layer", "profile", "n_experts",
-                     "counts", "calls", "caches", "autopin_every")
+                     "counts", "calls", "caches", "autopin_every", "last_picks", "next_plan")
 
         def __init__(self, layer=None, profile=None, n_experts=0):
             self.key = None
@@ -432,6 +447,8 @@ def _streamed_linear_class():
             self.counts = np.zeros(n_experts, dtype=np.float64) if n_experts else None
             self.calls = 0
             self.caches = ()  # the layer's ExpertCaches; stream_experts assigns them
+            self.last_picks = ()
+            self.next_plan = None  # the next streamed layer's plan: stream_experts links them for prefetch
             every = os.environ.get("OMARCHY_EXPERT_AUTOPIN_EVERY", "32").strip()
             self.autopin_every = int(every) if every.isdecimal() else 0
 
@@ -446,6 +463,7 @@ def _streamed_linear_class():
             if self.counts is None:
                 return
             picks = np.asarray(picks)
+            self.last_picks = tuple(int(e) for e in np.unique(picks))
             rows = max(1, picks.size // (picks.shape[-1] or 1))
             self.counts += np.bincount(picks.reshape(-1),
                                        minlength=self.n_experts)[:self.n_experts] / rows
@@ -454,6 +472,25 @@ def _streamed_linear_class():
                 hot = [int(e) for e in np.argsort(-self.counts) if self.counts[e] > 0]
                 for cache in self.caches:
                     cache.repin(hot)
+
+        def prefetch_next(self):
+            """Start reads of the next streamed layer's likely experts while this layer computes: routing is
+            step-local (the 2026-12-09 e2e legs kept ~0.74-0.82 of picks step to step), so its last call's picks
+            predict most of its next misses. Speculative reads never enter `held` unless taken, and drain_stale
+            frees the misses: wrong guesses cost disk bandwidth, never cache slots. Bounded by
+            OMARCHY_EXPERT_PREFETCH_NEXT (default 16, 0 disables) hottest picks by live routing counts."""
+            if self.next_plan is None or not self.next_plan.last_picks:
+                return
+            raw = os.environ.get("OMARCHY_EXPERT_PREFETCH_NEXT", "16").strip()
+            cap = int(raw) if raw.isdecimal() else 16
+            if cap <= 0:
+                return
+            picks = self.next_plan.last_picks
+            counts = self.next_plan.counts
+            if counts is not None and len(picks) > cap:
+                picks = sorted(picks, key=lambda e: -counts[e])[:cap]
+            for cache in self.next_plan.caches:
+                cache.submit(picks)
 
         def of(self, indices, chunk):
             if indices is self.key:
@@ -590,11 +627,14 @@ def _streamed_linear_class():
             eids = [int(e) for e in uniq]
             ends = list(starts[1:]) + [flat.size]
             c1, c2 = self.fc1.cache, self.fc2.cache
+            c1.drain_stale(eids)
+            c2.drain_stale(eids)
             c1.touch(eids)
             c2.touch(eids)
             for e in eids:
                 c1.submit([e])
                 c2.submit([e])
+            plan.prefetch_next()
             if self._shared is not None:
                 self._shared.prefetch(x)
             sel = rows[mx.array(order)]
@@ -641,6 +681,7 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk, rank=None):
                    for i, row in json.load(f)["layers"].items()}
     index = expert_index(weight_map)
     count = 0
+    plans = []
     for i, layer in enumerate(layers):
         mlp = getattr(layer, "mlp", None)
         switch = getattr(mlp, "switch_mlp", None)
@@ -675,5 +716,8 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk, rank=None):
                 hook = prefetched_shared_cls(shared)
                 mlp.shared_experts = hook
             mlp.switch_mlp = fused_mlp_cls(switch, shared_hook=hook)
+        plans.append(plan)
         count += 1
+    for prev, nxt in zip(plans, plans[1:]):
+        prev.next_plan = nxt
     return count
