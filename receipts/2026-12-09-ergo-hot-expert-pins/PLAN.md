@@ -23,7 +23,17 @@ Checksum must be identical across arms (lossless parity).
 - B' regressed vs baseline — wrong experts pinned (prefill-hot, decode-cold)
   plus only 4 LRU slots left. Do not ship raw-count profiles.
 
-## Pending
-- arm C dynpin result
-- arm A2 control repeat (drift check)
-- PR: experts.py dynpin + weights, bench --picks replay, hit-rate field, tests
+## Postscript — rebase onto #247
+Main merged PR #247 (`repin()` + OMARCHY_EXPERT_AUTOPIN_EVERY, a periodic
+re-derive of the pinned set from live routing counts) while this lane's PR was
+open. This branch was reset onto it; the dynpin implementation was dropped —
+#247's repin converges in one interval vs the promote schedule's hundreds of
+records. What remains of this lane: the --picks replay harness, the hit-rate
+counter, and the per-call normalization — applied now to #247's RoutePlan
+counts too, which had the same raw-bincount prefill domination. Arm B was
+re-run at the rebased head (results/armB-rebase.log).
+
+## Rebased-head re-run
+arm B at the rebased head (636f668, atop #247): 0.1375 tok/s, read 4.79
+s/tok, hit 0.497, checksum identical — the chunked pin reads changed nothing
+measurable (was 0.1376). results/armB-rebase.log.
