@@ -478,10 +478,13 @@ def _streamed_linear_class():
             step-local (the 2026-12-09 e2e legs kept ~0.74-0.82 of picks step to step), so its last call's picks
             predict most of its next misses. Speculative reads never enter `held` unless taken, and drain_stale
             frees the misses: wrong guesses cost disk bandwidth, never cache slots. Bounded by
-            OMARCHY_EXPERT_PREFETCH_NEXT (default 16, 0 disables) hottest picks by live routing counts."""
+            OMARCHY_EXPERT_PREFETCH_NEXT (default 0 = off; N enables with an N-pick cap) hottest picks by
+            live routing counts. Default-off: picks-96d measures only ~0.34 of a layer's next-step picks in its
+            previous set, so speculative reads waste ~2/3 of their bandwidth on a disk-bound stage — enable where
+            routing is stickier or reads are cheap."""
             if self.next_plan is None or not self.next_plan.last_picks:
                 return
-            raw = os.environ.get("OMARCHY_EXPERT_PREFETCH_NEXT", "16").strip()
+            raw = os.environ.get("OMARCHY_EXPERT_PREFETCH_NEXT", "0").strip()
             cap = int(raw) if raw.isdecimal() else 16
             if cap <= 0:
                 return
