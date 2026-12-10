@@ -1,0 +1,2 @@
+rank streams the routed experts of 63 layers, 17 resident per layer
+{"layers": 64, "prompt": 96, "decode": 24, "prefill_s": 320.25404643802904, "prefill_tok_s": 0.2997620203951944, "decode_s_per_token": 7.271706566563807, "decode_tok_s": 0.137519300434663, "prefill_read_s": 276.3040590011515, "decode_read_s_per_token": 4.7857422064989805, "reads": 19828, "read_bytes": 292076650496, "checksum": -138376.1181640625, "expert_hit_rate": 0.4974, "mode": "model", "rank": 0, "split": [64], "load_s": 82.21359887719154}

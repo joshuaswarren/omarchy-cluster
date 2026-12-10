@@ -403,3 +403,22 @@ def test_autopin_every_zero_leaves_eviction_alone(tmp_path, monkeypatch):
     for _ in range(8):
         switch(x, mx.array([[[5, 2]]]))
     assert switch.fc1.cache.pinned == set()
+
+
+def test_live_counts_weigh_each_routing_call_equally(tmp_path, monkeypatch):
+    """record() normalizes counts per call: one 4-row call picks {0,1} four times and four 1-row calls pick
+    {2,3} once each — per call the decode-side experts are the hotter set. Raw bincount would call it a
+    four-way tie and keep the prefill picks."""
+    switch = quantized_switch()
+    weight_map = ergo_checkpoint(tmp_path, switch)
+    monkeypatch.setenv("OMARCHY_EXPERT_AUTOPIN_EVERY", "5")
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=4, chunk=2)
+    x, _ = routed(1)
+    x4, _ = routed(4)
+    switch(x4, mx.array([[[0, 1]] * 4]))               # one wide call: counts {0: 2.0, 1: 2.0}
+    for _ in range(4):
+        switch(x, mx.array([[[2, 3]]]))                # four narrow calls: counts {2: 2.0, 3: 2.0} per call
+    assert switch.fc1.cache.pinned == {0, 2, 3}        # 2 and 3 lead on 4.0; the {0,1} tie breaks to 0

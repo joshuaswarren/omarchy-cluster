@@ -53,14 +53,18 @@ class RouteProfile:
         return prof
 
     def add(self, layer, picks, n_experts):
-        """picks: an integer array [..., top_k] of expert ids from one routing call of `layer`."""
+        """picks: an integer array [..., top_k] of expert ids from one routing call of `layer`. Counts are
+        normalized per call (each call contributes top_k total): a wide prefill call must not outweigh the
+        narrow decode calls whose picks the resident set is sized for."""
+        
         import numpy as np
         picks = np.asarray(picks)
         row = self.layers.get(layer)
         if row is None:
-            row = self.layers[layer] = {"tokens": 0, "counts": np.zeros(n_experts, dtype=np.int64)}
-        row["counts"] += np.bincount(picks.reshape(-1), minlength=n_experts)[:n_experts]
-        row["tokens"] += int(picks.size // (picks.shape[-1] or 1))
+            row = self.layers[layer] = {"tokens": 0, "counts": np.zeros(n_experts, dtype=np.float64)}
+        rows = int(picks.size // (picks.shape[-1] or 1))
+        row["counts"] += np.bincount(picks.reshape(-1), minlength=n_experts)[:n_experts] / max(rows, 1)
+        row["tokens"] += rows
         self.calls += 1
         if self.calls % self.flush_every == 0:
             self.flush()
@@ -273,8 +277,9 @@ def expert_caches(layers):
 
 
 def read_totals(caches):
-    """(seconds waited, experts read, bytes read) summed over `caches`."""
-    return (sum(c.read_s for c in caches), sum(c.reads for c in caches), sum(c.read_bytes for c in caches))
+    """(seconds waited, experts read, bytes read, experts looked up) summed over `caches`."""
+    return (sum(c.read_s for c in caches), sum(c.reads for c in caches), sum(c.read_bytes for c in caches),
+            sum(getattr(c, "lookups", 0) for c in caches))
 
 
 class ExpertCache:
@@ -291,6 +296,7 @@ class ExpertCache:
         self.protected = set()  # pins a repin must keep: the OMARCHY_EXPERT_PIN file contract
         self.reads = 0
         self.read_bytes = 0
+        self.lookups = 0  # experts asked for, held or not: the hit rate is 1 - reads/lookups
         self.read_s = 0.0  # wall time the caller waited on reads and copies (omarchy-cluster bench reports it)
         self._inflight = {}  # (e, k) -> iobatch.Read or Future[bytes]: both answer .result()
 
@@ -346,6 +352,7 @@ class ExpertCache:
 
     def take(self, e):
         """Return one expert's parts, waiting only on its own in-flight future (or submitting if absent)."""
+        self.lookups += 1
         keys = self._keys()
         if e in self.held:
             for k in keys:
@@ -377,6 +384,7 @@ class ExpertCache:
         keys = self._keys()
         self.submit(experts)
         uniq = list(dict.fromkeys(experts))
+        self.lookups += len(uniq)
         t = time.perf_counter()
         fresh = {}
         for e in uniq:
@@ -421,7 +429,7 @@ def _streamed_linear_class():
             self.key = None
             self.value = None
             self.layer, self.profile, self.n_experts = layer, profile, n_experts
-            self.counts = np.zeros(n_experts, dtype=np.int64) if n_experts else None
+            self.counts = np.zeros(n_experts, dtype=np.float64) if n_experts else None
             self.calls = 0
             self.caches = ()  # the layer's ExpertCaches; stream_experts assigns them
             every = os.environ.get("OMARCHY_EXPERT_AUTOPIN_EVERY", "32").strip()
@@ -431,13 +439,16 @@ def _streamed_linear_class():
             """Accumulate this layer's routing counts and, every `autopin_every` calls, repin each cache's
             hottest experts so the resident set tracks the live distribution: the pinned hits stop paying
             cold reads — the bound this whole path exists to reduce (0.73 hit at 32 slots on the
-            2026-12-07 profile replay, the same split pin() uses)."""
+            2026-12-07 profile replay, the same split pin() uses). Counts are normalized per call so a
+            wide prefill call does not bury the decode calls that dominate a long run's wall time."""
             if self.profile is not None:
                 self.profile.add(self.layer, picks, self.n_experts)
             if self.counts is None:
                 return
-            self.counts += np.bincount(np.asarray(picks).reshape(-1),
-                                       minlength=self.n_experts)[:self.n_experts]
+            picks = np.asarray(picks)
+            rows = max(1, picks.size // (picks.shape[-1] or 1))
+            self.counts += np.bincount(picks.reshape(-1),
+                                       minlength=self.n_experts)[:self.n_experts] / rows
             self.calls += 1
             if self.caches and self.autopin_every and self.calls % self.autopin_every == 0:
                 hot = [int(e) for e in np.argsort(-self.counts) if self.counts[e] > 0]

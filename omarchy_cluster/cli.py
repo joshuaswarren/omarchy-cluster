@@ -1246,7 +1246,7 @@ def cmd_bench(args):
     elif args.model and args.split and args.rank is not None:
         split = [int(n) for n in args.split.split(",")]
         out = bench.stage(args.model, split, args.rank, prompt=args.prompt, decode=args.decode, seed=args.seed,
-                          free_gb=args.free_gb, cold=args.cold)
+                          free_gb=args.free_gb, cold=args.cold, picks=args.picks)
     else:
         sys.exit("bench needs --dry DIR, or --model DIR --split N,M --rank R, or --combine FILE...")
     print(json.dumps(out), flush=True)
@@ -1536,6 +1536,9 @@ def main(argv=None):
     p.add_argument("--decode", type=int, default=8, help="decode steps (the median step is reported)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--cold", action="store_true", help="drop the expert files from the page cache before the run")
+    p.add_argument("--picks", metavar="FILE",
+                   help="replay a routing trace ({picks: [{layer, inds}, ...]}): every streamed layer routes the "
+                        "recorded expert ids instead of its gate's, so cache-policy A/Bs see real routing skew")
     p.add_argument("--combine", nargs="+", metavar="REPORT", help="stage reports (each the JSON line bench printed)")
     p.add_argument("--hop-ms", type=float, default=0.0,
                    help="combine: one exchange between two nodes, in ms (a token makes 3 per stage boundary)")

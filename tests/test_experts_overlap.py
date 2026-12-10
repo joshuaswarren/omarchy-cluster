@@ -213,7 +213,8 @@ def test_fused_switch_mlp_and_prefetched_shared_bit_exact(tmp_path, monkeypatch,
     layer.mlp.switch_mlp.fc1.plan.profile.flush()
     rec = json.loads(profile_path.read_text())
     assert rec["calls"] == 1 and rec["layers"]["1"]["tokens"] == seq_len
-    assert sum(rec["layers"]["1"]["counts"]) == 2 * seq_len
+    # counts are per-call normalized: one call contributes top_k mass whatever its token count
+    assert sum(rec["layers"]["1"]["counts"]) == pytest.approx(2)
 
 
 def test_route_profile_counts_picks_per_layer_and_flushes(tmp_path, monkeypatch):
@@ -231,7 +232,7 @@ def test_route_profile_counts_picks_per_layer_and_flushes(tmp_path, monkeypatch)
     prof.add(63, np.array([[7]]), 8)
     prof.flush()
     data = json.loads(out.read_text())
-    assert data["layers"]["1"] == {"tokens": 3, "counts": [1, 0, 0, 3, 0, 1, 0, 1]}
+    assert data["layers"]["1"] == {"tokens": 3, "counts": pytest.approx([1, 0, 0, 2, 0, 0.5, 0, 0.5])}
     assert data["layers"]["63"]["counts"][7] == 1 and data["layers"]["63"]["tokens"] == 1
     monkeypatch.delenv("OMARCHY_ROUTE_PROFILE")
     assert experts.RouteProfile.from_env() is None
