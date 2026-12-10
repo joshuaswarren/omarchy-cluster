@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import struct
 
 from . import models, probe
 
@@ -179,6 +180,38 @@ def model_info_from_index(path, ref):
     return _with_map(_info(ref, path, cfg, total), index)
 
 
+def _measured_expert_bytes(path, weight_map, experts_per_layer):
+    """Mean on-disk bytes of one routed expert (all projections, all parts) read from the checkpoint's
+    safetensors headers. Mixed-quant checkpoints (Ergo-Hybrid: 3-bit, 4-bit and bespoke packings across
+    layers) make the bits_per_weight formula wrong per layer and ~30 % off on average; an overestimate
+    undersizes every resident cache. (mean_bytes, n_moe_layers) or None when a header cannot be read —
+    the caller keeps the formula value."""
+    from . import experts as ex
+    index = ex.expert_index(weight_map)
+    if not index:
+        return None
+    pending = set(index.values())
+    total = 0
+    for f in set(weight_map[n] for n in pending):
+        try:
+            with open(os.path.join(path, f), "rb") as fh:
+                n = struct.unpack("<Q", fh.read(8))[0]
+                hdr = json.loads(fh.read(n))
+        except OSError:
+            return None
+        for name in list(pending):
+            v = hdr.get(name)
+            if v is not None:
+                total += v["data_offsets"][1] - v["data_offsets"][0]
+                pending.discard(name)
+    if pending:
+        return None
+    n_layers = len({l for (l, _p, _part) in index})
+    if not n_layers or not experts_per_layer:
+        return None
+    return total / (n_layers * experts_per_layer), n_layers
+
+
 def _with_map(info, index):
     """info with the index's weight_map, which names each stage's checkpoint files, when the index has one."""
     wm = index.get("weight_map") if isinstance(index, dict) else None
@@ -187,9 +220,19 @@ def _with_map(info, index):
     from . import experts, partition
     # stream only experts the streamer can find in the checkpoint; a hot/cold partitioned checkpoint's
     # cold stack is not the full expert set, so it must load whole instead of streaming the wrong rows
-    return dict(info, weight_map=wm,
-                stream=bool(info.get("stream") and not partition.is_partitioned(wm)
-                            and experts.expert_index(wm)))
+    out = dict(info, weight_map=wm,
+               stream=bool(info.get("stream") and not partition.is_partitioned(wm)
+                           and experts.expert_index(wm)))
+    if out["stream"] and info.get("path") and info.get("experts") and info.get("expert_bytes"):
+        measured = _measured_expert_bytes(info["path"], wm, info["experts"])
+        if measured:
+            mean_bytes, n_layers = measured
+            if n_layers == info["moe_layers"]:
+                out["expert_bytes"] = mean_bytes
+                out["dense_bytes_per_layer"] = max(
+                    info["weights_bytes"] - info["moe_layers"] * info["experts"] * mean_bytes
+                    - info.get("embed_bytes", 0) - info.get("head_bytes", 0), 0)                     / max(info["layers"], 1)
+    return out
 
 
 HUB = "https://huggingface.co"
