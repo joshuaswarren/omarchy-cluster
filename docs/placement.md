@@ -103,6 +103,21 @@ the others reach (a Wi-Fi address for a laptop with no Ethernet, for example).
 The ring carries one 16 KB activation per token per hop, so a slow link costs
 milliseconds, not seconds.
 
+### Wire format
+
+`--rank-env MLX_OMARCHY_WIRE_DTYPE=<fp32|bf16|int8>` negotiates one codec for
+every activation the ring moves - each pipeline boundary's `send`/`recv_like`
+and the hidden-state `all_gather` (`omarchy_cluster/wire.py`). Every rank gets
+the same `--rank-env` line from `serve`, so they always speak one format; a
+rank refuses an unknown value before it loads its layers. The default `fp32`
+is today's unmodified exchange. `bf16` halves the bytes to 8 KB a hop and sits
+in the same rounding class the MTP tap path already puts on the wire. `int8`
+is labelled lossy: per-32-element affine (one fp16 scale per group, the MXFP
+family's granularity) at 34 bytes a group - 8.5 KB a hop for an 8192-wide
+hidden state - with a group error bounded by half a scale step plus fp16 scale
+rounding. The shared-token gather is bound before the codec installs, so token
+ids always cross the ring as float32.
+
 ### Model families
 
 The MLX engine needs a model mlx-lm can pipeline: the `deepseek_v2`/`v3`,

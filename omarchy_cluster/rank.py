@@ -64,10 +64,17 @@ def _host_recv():
     """Evaluate every recv_like and the all_gather on the host: a GPU queue that waits on the network can trip the device
     watchdog. The all_gather input is evaluated first, so the local GPU work is done before the host waits for the other ranks.
     A scoring forward is long (about 40 s over 256 tokens on the full model); the 13-inch rank timed out the Vulkan timeline
-    in the second and third full-model runs while its queue waited that long for the gather."""
+    in the second and third full-model runs while its queue waited that long for the gather.
+    The ops run under the same negotiated wire codec as _stream (wire.wire_dtype), so a scoring forward reads the bytes
+    the serving forward writes."""
     import mlx.core as mx
+    from . import wire
     dist = mx.distributed
-    recv, gather = dist.recv_like, dist.all_gather
+    dist_recv, dist_gather, dist_send = dist.recv_like, dist.all_gather, dist.send
+    dtype = wire.wire_dtype()
+    recv = wire.wrap("recv_like", dist_recv, dtype, mx)
+    gather = wire.wrap("all_gather", dist_gather, dtype, mx)
+    send = wire.wrap("send", dist_send, dtype, mx)
 
     def recv_call(x, *a, **k):
         y = recv(x, *a, **k)
@@ -80,11 +87,16 @@ def _host_recv():
         mx.eval(y)
         return y
 
-    dist.recv_like, dist.all_gather = recv_call, gather_call
+    def send_call(x, *a, **k):
+        y = send(x, *a, **k)
+        mx.eval(y)
+        return y
+
+    dist.recv_like, dist.all_gather, dist.send = recv_call, gather_call, send_call
     try:
         yield
     finally:
-        dist.recv_like, dist.all_gather = recv, gather
+        dist.recv_like, dist.all_gather, dist.send = dist_recv, dist_gather, dist_send
 
 
 def _score_forward(model, tokens, want_nll):
@@ -236,6 +248,8 @@ def _sharded_load(model_ref, group, counts=None):
     # rank 0 samples and shares the token (_share_token), so the Ergo adapter may drop the embedding and head a rank never
     # reads. It reads this at split time; the Muse adapter reads it at register time, above, so Muse keeps everything.
     os.environ.setdefault("MLX_OMARCHY_PIPELINE_PRUNE", "1")
+    from . import wire
+    wire.wire_dtype()  # refuse an unknown codec before the model loads; every rank must read the same wire format
     with _deep_tree_frames():
         model, tokenizer = _pipeline_load(model_ref, group, counts)
     import mlx.core as mx
@@ -1056,10 +1070,12 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
     only moves the wait from the GPU to the host."""
     import mlx.core as mx
     from mlx_lm import stream_generate
+    from . import wire
     timed_steps = marks is not None  # without marks, only the recv_like host eval below runs
     if marks is None:
         marks = []
     dist = mx.distributed
+    dtype = wire.wire_dtype()  # one codec, negotiated by --rank-env on every rank
     saved = {name: getattr(dist, name) for name in _RING_OPS}
     state = {"n": 0, "first": len(marks), "tokens": 0,
              "sampler_marks": False, "last_sampled": False}
@@ -1092,7 +1108,7 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
         return call
 
     for name, op in saved.items():
-        setattr(dist, name, timed(name, op))
+        setattr(dist, name, timed(name, wire.wrap(name, op, dtype, mx)))
 
     # With negotiated broadcast the decode token travels send->recv, not
     # all_gather, so the per-step boundary lives in the samplers: each
