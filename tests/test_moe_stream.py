@@ -213,3 +213,68 @@ def test_affine_tables_are_charged_at_their_quantized_size():
     info = planner._info("q", None, cfg, 10 ** 7)
     assert info["head_bytes"] == info["embed_bytes"] == int(1000 * 64 * 4.5 / 8)
     assert info["prunes_tables"] is False
+"""Append to tests/test_moe_stream.py: measured expert bytes override the formula on real shards."""
+
+
+def test_measured_expert_bytes_replace_the_formula_on_a_real_checkpoint(tmp_path):
+    """Ergo-Hybrid's per-layer mixed quant (3-bit, 4-bit, bespoke) makes bits_per_weight ~30 % off on
+    average; with a local checkpoint the shard headers' real spans size the resident cache."""
+    import struct
+    cfg = {"model_type": "ergo", "num_hidden_layers": 4, "hidden_size": 64, "num_attention_heads": 4,
+           "num_key_value_heads": 1, "head_dim": 16, "num_experts": 4, "num_experts_per_tok": 2,
+           "moe_intermediate_size": 32, "num_dense_blocks": 1,
+           "quantization": {"bits": 4, "group_size": 64}}
+    # three expert tensors for one MoE layer, sized so each expert is exactly 40 bytes on disk
+    # (fc1.weight 4x40B + fc1.scales 4x10B + fc2.weight 4x40B + fc2.scales 4x10B = 4x100B total)
+    names = [f"model.layers.{i}.mlp.switch_mlp.{p}.{part}"
+             for i in (1, 2, 3) for p in ("fc1", "fc2") for part in ("weight", "scales")]
+    sizes = [160, 40] * 6  # per projection: weight 160B (4x40/expert), scales 40B (4x10/expert)
+    header = {}
+    chunks = []
+    off = 0
+    for name, sz in zip(names, sizes):
+        header[name] = {"dtype": "U8", "shape": [sz], "data_offsets": [off, off + sz]}
+        chunks.append(b"\0" * sz)
+        off += sz
+    raw = json.dumps(header).encode()
+    shard = tmp_path / "m.safetensors"
+    shard.write_bytes(struct.pack("<Q", len(raw)) + raw + b"".join(chunks))
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    wm = {n: "m.safetensors" for n in names}
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": off}, "weight_map": wm}))
+
+    info = planner.model_info_from_index(str(tmp_path), "t/ergo")
+    # formula would give 2*64*32*4.5/8 = 1152 bytes/expert; measured is 100
+    assert info["expert_bytes"] == 100
+    assert info["dense_bytes_per_layer"] >= 0
+    # resident_experts now sizes the cache against the measured 100B, not the 1152B formula
+    tiny = {"layers": 4, "kv_layers": 4, "kv_heads": 1, "head_dim": 16,
+            "experts": 4, "top_k": 2, "moe_layers": 3,
+            "dense_bytes_per_layer": info["dense_bytes_per_layer"],
+            "weights_bytes": info["weights_bytes"], "expert_bytes": info["expert_bytes"],
+            "kv_pattern": [True] * 4}
+    got = planner.resident_experts(100 * MB, 3, tiny, 16)
+    assert got == min(12, int((100 * MB * 0.9) // 100))
+
+
+def test_a_malformed_shard_header_falls_back_to_the_formula(tmp_path):
+    # a non-object JSON header (list, scalar, null) must not raise: the planner
+    # keeps the bits_per_weight estimate instead of crashing the plan
+    import struct
+    cfg = {"model_type": "ergo", "num_hidden_layers": 4, "hidden_size": 64, "num_attention_heads": 4,
+           "num_key_value_heads": 1, "head_dim": 16, "num_experts": 4, "num_experts_per_tok": 2,
+           "moe_intermediate_size": 32, "num_dense_blocks": 1,
+           "quantization": {"bits": 4, "group_size": 64}}
+    names = [f"model.layers.{i}.mlp.switch_mlp.{p}.{part}"
+             for i in (1, 2, 3) for p in ("fc1", "fc2") for part in ("weight", "scales")]
+    raw = json.dumps([1, 2, 3]).encode()
+    shard = tmp_path / "m.safetensors"
+    shard.write_bytes(struct.pack("<Q", len(raw)) + raw + b"\0" * 64)
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    wm = {n: "m.safetensors" for n in names}
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 64}, "weight_map": wm}))
+
+    info = planner.model_info_from_index(str(tmp_path), "t/ergo")
+    assert info["expert_bytes"] == int(2 * 64 * 32 * 4.5 / 8)  # the formula value, not a crash
