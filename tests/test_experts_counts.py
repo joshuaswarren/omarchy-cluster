@@ -1,6 +1,8 @@
 """Per-call-normalized routing counts (a wide prefill call must not outweigh a 1-row decode call) and the
 lookups counter that lets bench report the expert hit rate. The non-mlx contracts; test_experts_mlx.py covers
 the streamed RoutePlan."""
+import pytest
+
 from omarchy_cluster import experts
 
 
@@ -22,7 +24,7 @@ class _FakeSource:
 def test_route_profile_weighs_each_routing_call_equally(tmp_path):
     """One 96-row call and ninety-six 1-row calls must count the same per call: raw bincount would let the
     prefill call bury the decode distribution the pins are meant to serve."""
-    import numpy as np
+    np = pytest.importorskip("numpy")  # RouteProfile.add is numpy-backed; CI has no numpy
     prof = experts.RouteProfile(str(tmp_path / "prof.json"), flush_every=100000)
     prof.add(1, np.array([[5] * 8] * 96), 64)          # one prefill call, expert 5 in every slot
     for _ in range(96):
