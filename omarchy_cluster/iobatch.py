@@ -127,6 +127,8 @@ class Read:
         return self.view()
 
     def done(self):
+        if self.status is Status.PENDING:
+            self.ring.poll()  # a kernel-side completion only lands in `status` once the ring reaps it
         return self.status is not Status.PENDING
 
     def release(self):

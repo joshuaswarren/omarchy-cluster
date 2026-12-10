@@ -197,13 +197,16 @@ def _measured_expert_bytes(path, weight_map, experts_per_layer):
             with open(os.path.join(path, f), "rb") as fh:
                 n = struct.unpack("<Q", fh.read(8))[0]
                 hdr = json.loads(fh.read(n))
-        except OSError:
-            return None
-        for name in list(pending):
-            v = hdr.get(name)
-            if v is not None:
-                total += v["data_offsets"][1] - v["data_offsets"][0]
-                pending.discard(name)
+        except (OSError, ValueError, struct.error, KeyError, IndexError, TypeError):
+            return None  # truncated or malformed header: fall back to the quant estimate
+        try:
+            for name in list(pending):
+                v = hdr.get(name)
+                if v is not None:
+                    total += v["data_offsets"][1] - v["data_offsets"][0]
+                    pending.discard(name)
+        except (KeyError, IndexError, TypeError):
+            return None  # header parsed but a tensor entry is malformed
     if pending:
         return None
     n_layers = len({l for (l, _p, _part) in index})

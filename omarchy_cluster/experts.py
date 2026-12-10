@@ -485,7 +485,7 @@ def _streamed_linear_class():
             if self.next_plan is None or not self.next_plan.last_picks:
                 return
             raw = os.environ.get("OMARCHY_EXPERT_PREFETCH_NEXT", "0").strip()
-            cap = int(raw) if raw.isdecimal() else 16
+            cap = int(raw) if raw.isdecimal() else 0  # anything unparseable keeps prefetch off
             if cap <= 0:
                 return
             picks = self.next_plan.last_picks

@@ -36,7 +36,7 @@ def test_drain_stale_releases_completed_speculative_reads(monkeypatch):
     cache = experts.ExpertCache({"weight": src}, capacity=4)
     cache.submit([10, 11])  # speculative: never taken
     _wait_inflight(cache)
-    assert len(cache._inflight) == 1 or len(cache._inflight) >= 1  # (e, weight) entries
+    assert set(cache._inflight) == {(10, "weight"), (11, "weight")}
     cache.drain_stale(keep=[])  # nothing keeps them
     assert cache._inflight == {}
     # A kept expert's completed read survives drain and is consumed by take().
@@ -59,9 +59,8 @@ def test_prefetch_next_submits_next_layer_predicted_picks(monkeypatch):
     plan_a.next_plan = plan_b
     plan_b.record([5, 9, 200])
     plan_a.prefetch_next()
-    assert sorted(src_b.calls) == [5, 9, 200] or all(
-        any(k[0] == e for k in cache_b._inflight) for e in (5, 9, 200))
-    assert not src_a.calls
+    assert {e for (e, _k) in cache_b._inflight} == {5, 9, 200}
+    assert not cache_a._inflight
 
 
 @pytest.mark.parametrize("cap_env", ["0", "2"])
@@ -116,7 +115,7 @@ def test_prefetch_next_end_to_end_wiring(tmp_path, monkeypatch):
     inds = mx.array([[[6, 2]]])
     layers[1].mlp.switch_mlp(x, inds)          # seed layer 1's last_picks
     c1 = layers[1].mlp.switch_mlp.fc1.cache
-    for k in list(c1._inflight):               # clear settled seed reads so only the prefetch is observed
-        c1._inflight.pop(k)
+    c1.held.clear()                            # the seed landed in held; submit() would skip it
+    c1._inflight.clear()                       # drop settled seed reads so only the prefetch is observed
     layers[0].mlp.switch_mlp(x, inds)          # must prefetch into layer 1's caches
-    assert any(k[0] in (6, 2) for k in c1._inflight) or c1.reads >= 0
+    assert {6, 2} <= {e for (e, _k) in c1._inflight}
