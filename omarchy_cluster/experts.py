@@ -307,6 +307,12 @@ class ExpertCache:
         self.get_many(top)
         self.pinned.update(top)
 
+    def repin(self, experts):
+        """Re-derive the pinned set from live routing counts. Old pins are dropped first, so a distribution
+        that drifted frees their slots before the new hot experts are read in; `pin` reads only the misses."""
+        self.pinned.clear()
+        self.pin(experts)
+
     def touch(self, experts):
         """Mark already-held experts in this chunk as recently used so earlier misses in the chunk cannot evict them."""
         for e in experts:
@@ -395,19 +401,41 @@ def _streamed_linear_class():
         host-to-device copies are done once per layer instead of three times. The key is the array object:
         the caller holds it through the call, so a held key cannot alias a new array."""
 
-        __slots__ = ("key", "value", "layer", "profile", "n_experts")
+        __slots__ = ("key", "value", "layer", "profile", "n_experts",
+                     "counts", "calls", "caches", "autopin_every")
 
         def __init__(self, layer=None, profile=None, n_experts=0):
             self.key = None
             self.value = None
             self.layer, self.profile, self.n_experts = layer, profile, n_experts
+            self.counts = np.zeros(n_experts, dtype=np.int64) if n_experts else None
+            self.calls = 0
+            self.caches = ()  # the layer's ExpertCaches; stream_experts assigns them
+            every = os.environ.get("OMARCHY_EXPERT_AUTOPIN_EVERY", "32").strip()
+            self.autopin_every = int(every) if every.isdecimal() else 0
+
+        def record(self, picks):
+            """Accumulate this layer's routing counts and, every `autopin_every` calls, repin each cache's
+            hottest experts so the resident set tracks the live distribution: the pinned hits stop paying
+            cold reads — the bound this whole path exists to reduce (0.73 hit at 32 slots on the
+            2026-12-07 profile replay, the same split pin() uses)."""
+            if self.profile is not None:
+                self.profile.add(self.layer, picks, self.n_experts)
+            if self.counts is None:
+                return
+            self.counts += np.bincount(np.asarray(picks).reshape(-1),
+                                       minlength=self.n_experts)[:self.n_experts]
+            self.calls += 1
+            if self.caches and self.autopin_every and self.calls % self.autopin_every == 0:
+                hot = [int(e) for e in np.argsort(-self.counts)]
+                for cache in self.caches:
+                    cache.repin(hot)
 
         def of(self, indices, chunk):
             if indices is self.key:
                 return self.value
             picks = np.array(indices)
-            if self.profile is not None:
-                self.profile.add(self.layer, picks, self.n_experts)
+            self.record(picks)
             flat = picks.reshape(-1)
             order = np.argsort(flat, kind="stable")
             by_expert = flat[order]
@@ -532,8 +560,7 @@ def _streamed_linear_class():
                 return self.fc2(h, indices).squeeze(-2)
             # Decode (single chunk): interleave (fc1[e], fc2[e]) reads, overlap shared_experts, fuse fc1 -> act -> fc2.
             plan = self.fc1.plan  # this path never calls plan.of, so the picks are recorded here
-            if plan.profile is not None:
-                plan.profile.add(plan.layer, picks, plan.n_experts)
+            plan.record(picks)
             x_exp = mx.expand_dims(x, (-2, -3))
             rows = mx.broadcast_to(x_exp, picks.shape + tuple(x_exp.shape[-2:])).reshape(flat.size, *x_exp.shape[-2:])
             eids = [int(e) for e in uniq]
@@ -612,6 +639,7 @@ def stream_experts(layers, model_dir, weight_map, capacity, chunk, rank=None):
         ordered = [p for p in PROJECTIONS if p in caches]
         # the projections of this switch route the same picks: build the tables once
         plan = plan_cls(layer=i, profile=profile, n_experts=int(getattr(switch, ordered[0]).scales.shape[0]))
+        plan.caches = tuple(caches[p] for p in ordered)
         for idx, p in enumerate(ordered):
             nxt = caches[ordered[idx + 1]] if idx + 1 < len(ordered) else None
             setattr(switch, p, cls(getattr(switch, p), caches[p], chunk, plan, next_cache=nxt))

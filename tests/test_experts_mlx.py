@@ -273,3 +273,56 @@ def test_a_route_profile_pins_each_layer_s_hottest_experts_at_load(tmp_path, mon
     for pick in ([[[1, 4]]], [[[3, 6]]], [[[5, 2]]]):
         switch(x, mx.array(pick))
     assert switch.fc1.cache.reads == 7  # 1, 4, 3, 6 missed; 5 and 2 were held from load
+
+
+def test_live_routing_counts_repin_the_layers_hottest_experts(tmp_path, monkeypatch):
+    """Every OMARCHY_EXPERT_AUTOPIN_EVERY calls the plan repins each cache's hottest experts from its live
+    counts: the pinned hits stop paying cold reads, no profile file or restart needed."""
+    switch = quantized_switch()
+    weight_map = ergo_checkpoint(tmp_path, switch)
+    monkeypatch.setenv("OMARCHY_EXPERT_AUTOPIN_EVERY", "4")
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=4, chunk=2)
+    x, _ = routed(1)
+    for _ in range(4):
+        switch(x, mx.array([[[5, 2]]]))
+    cache = switch.fc1.cache
+    assert cache.pinned == {2, 5, 0}  # 2 and 5 led the counts; a tie fills the third slot by index order
+    assert cache.reads == 3  # experts 5 and 2 on the first call, then expert 0 at the repin
+    switch(x, mx.array([[[5, 2]]]))
+    assert cache.reads == 3  # the pinned experts hit now
+
+
+def test_a_repin_drops_the_pins_of_a_drifted_distribution(tmp_path, monkeypatch):
+    """The pinned set is re-derived, not accumulated: when the live counts move, the old hot experts' slots
+    free up instead of pinning both distributions."""
+    switch = quantized_switch()
+    weight_map = ergo_checkpoint(tmp_path, switch)
+    monkeypatch.setenv("OMARCHY_EXPERT_AUTOPIN_EVERY", "4")
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=4, chunk=2)
+    x, _ = routed(1)
+    for _ in range(4):
+        switch(x, mx.array([[[5, 2]]]))
+    assert switch.fc1.cache.pinned == {2, 5, 0}
+    for _ in range(4):
+        switch(x, mx.array([[[7, 1]]]))
+    assert switch.fc1.cache.pinned == {1, 2, 5}  # the four-way tie keeps 1, 2, 5; expert 0's pin is dropped
+
+
+def test_autopin_every_zero_leaves_eviction_alone(tmp_path, monkeypatch):
+    switch = quantized_switch()
+    weight_map = ergo_checkpoint(tmp_path, switch)
+    monkeypatch.setenv("OMARCHY_EXPERT_AUTOPIN_EVERY", "0")
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = switch
+    experts.stream_experts([None, layer], str(tmp_path), weight_map, capacity=4, chunk=2)
+    x, _ = routed(1)
+    for _ in range(8):
+        switch(x, mx.array([[[5, 2]]]))
+    assert switch.fc1.cache.pinned == set()
