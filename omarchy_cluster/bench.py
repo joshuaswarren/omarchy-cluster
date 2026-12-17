@@ -23,10 +23,12 @@ STAGE_KEYS = ("prompt", "decode")
 EXCHANGES_PER_BOUNDARY = 3
 
 
-def combine(stages, hop_ms=0.0):
+def combine(stages, hop_ms=0.0, chunk=None, chunk_overhead_ms=0.0):
     """The pipeline's numbers from one report per rank of one split (any order; rank 0 runs the last layers).
     hop_ms is one exchange's latency between two nodes; a prompt's activations cost more than that to move, so the
-    prefill hop is a lower bound."""
+    prefill hop is a lower bound. With `chunk` (tokens) the result also carries `chunked`: the prefill estimated for
+    that chunk size overlapped across the stages (prefill_schedule.pipeline_estimate), `chunk_overhead_ms` being what
+    each stage pays per chunk."""
     splits = {tuple(s.get("split") or ()) for s in stages}
     if len(splits) != 1 or not next(iter(splits)):
         raise ValueError("stage reports must come from one model split (bench --model --split), got %s" % splits)
@@ -41,11 +43,15 @@ def combine(stages, hop_ms=0.0):
     prefill = sum(s["prefill_s"] for s in stages) + hops
     decode = sum(s["decode_s_per_token"] for s in stages) + hops
     slowest = max(stages, key=lambda s: s["decode_s_per_token"])
-    return {"stages": len(stages), "split": list(split), "layers": sum(s["layers"] for s in stages),
-            "prompt": stages[0]["prompt"], "hop_ms": hop_ms, "prefill_s": prefill,
-            "prefill_tok_s": stages[0]["prompt"] / prefill, "decode_s_per_token": decode, "decode_tok_s": 1.0 / decode,
-            "slowest_stage": slowest["rank"],
-            "decode_read_share": sum(s["decode_read_s_per_token"] for s in stages) / decode}
+    out = {"stages": len(stages), "split": list(split), "layers": sum(s["layers"] for s in stages),
+           "prompt": stages[0]["prompt"], "hop_ms": hop_ms, "prefill_s": prefill,
+           "prefill_tok_s": stages[0]["prompt"] / prefill, "decode_s_per_token": decode, "decode_tok_s": 1.0 / decode,
+           "slowest_stage": slowest["rank"],
+           "decode_read_share": sum(s["decode_read_s_per_token"] for s in stages) / decode}
+    if chunk:
+        from .prefill_schedule import pipeline_estimate
+        out["chunked"] = pipeline_estimate(stages, chunk, hop_ms, chunk_overhead_ms)
+    return out
 
 
 def run(layers, caches, hidden, prompt, decode, seed=0, mask="causal", picks=None):

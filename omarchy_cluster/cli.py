@@ -1238,7 +1238,7 @@ def cmd_bench(args):
         for path in args.combine:
             with open(path) as f:
                 stages.append(json.loads(f.read().strip().splitlines()[-1]))
-        out = dict(bench.combine(stages, args.hop_ms), per_stage=stages)
+        out = dict(bench.combine(stages, args.hop_ms, args.chunk, args.chunk_overhead_ms), per_stage=stages)
     elif args.dry:
         out = bench.dry(args.dry, layers=args.layers, experts=args.experts, top_k=args.top_k, hidden=args.hidden,
                         inter=args.inter, capacity=args.capacity, prompt=args.prompt, decode=args.decode,
@@ -1542,6 +1542,10 @@ def main(argv=None):
     p.add_argument("--combine", nargs="+", metavar="REPORT", help="stage reports (each the JSON line bench printed)")
     p.add_argument("--hop-ms", type=float, default=0.0,
                    help="combine: one exchange between two nodes, in ms (a token makes 3 per stage boundary)")
+    p.add_argument("--chunk", type=int, default=None, metavar="TOKENS",
+                   help="combine: also estimate the prefill overlapped across the stages in chunks of this many tokens")
+    p.add_argument("--chunk-overhead-ms", type=float, default=0.0,
+                   help="combine --chunk: what each stage pays per chunk (kernel launches, expert reads that do not shrink)")
     p.set_defaults(fn=cmd_bench)
 
     p = sub.add_parser("hub", help="run the heartbeat hub")
