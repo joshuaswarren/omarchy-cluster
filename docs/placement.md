@@ -182,6 +182,27 @@ changes: chunked prefill stays off. It stays opt-in even with a record because t
 record is a model fitted to one measured wall, and a chunk changes the accumulation
 order; compare greedy ids with it off and on once before relying on it.
 
+To get the walls from a running ring, `omarchy_cluster.prefill_probe` times the
+prefill through the gateway. The chunk is set when the ring starts, so each arm is
+a start of the ring:
+
+    python3 -m omarchy_cluster.prefill_probe measure --gateway http://NODE:8090 --words 1021 --chunk off --out off.json
+    # restart the ring with --rank-env MLX_OMARCHY_PREFILL_CHUNK=32
+    python3 -m omarchy_cluster.prefill_probe measure --gateway http://NODE:8090 --words 1021 --chunk 32 --out on.json
+    python3 -m omarchy_cluster.prefill_probe compare off.json on.json
+
+`measure` sends one-token requests and reads the engine's own prefill wall
+(`timings.prefill_ms`) and the prompt length it counted (`usage.prompt_tokens`),
+the median of `--runs` after `--warmup` discarded requests (the first one pays
+kernel compilation). `--chunk` is how you started the ring; the probe cannot see
+it. The chunked receipt carries `observe`, the `CHUNK=SECONDS` pair for
+`bench --combine --observe`; a one-pass receipt carries none, since the fit refuses
+a one-pass wall. `compare` reports the measured `speedup` and `saved_s`, and
+refuses receipts of different prompts, a first receipt that is not one pass and a
+second that is not chunked. The prompt length the engine counts includes the chat
+template, so give the stage reports (`bench --prompt`) that token count, not the
+word count. The receipt never names the gateway.
+
 ### Model families
 
 The MLX engine needs a model mlx-lm can pipeline: the `deepseek_v2`/`v3`,
