@@ -4,6 +4,7 @@ gateway URL, so a fleet run reuses it unchanged: measure once with chunking off 
 feed the chunked wall to `bench --combine --observe`."""
 import json
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -295,3 +296,133 @@ def test_a_bad_chunk_on_the_command_line_is_a_usage_error(capsys):
     with pytest.raises(SystemExit) as e:
         prefill_probe.main(["measure", "--gateway", "http://127.0.0.1:9", "--words", "10", "--chunk", "fast"])
     assert e.value.code == 2
+
+
+# ---- measure --verify: the claimed chunk against the ring's launch records ----
+
+class _Resp:
+    def __init__(self, obj):
+        self._obj = obj
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return json.dumps(self._obj).encode()
+
+
+def _launches_env(monkeypatch, tmp_path, gateway, specs):
+    """specs = [{"ip", "pid", "env", "record"=True, "alive"=True, "agent_port"=None,
+    "extra"=[]}]; serve.json carries each spec's stage (node ip, rank pid, the
+    agent port when set) plus the gateway's own port. Each node's agent answers
+    /v1/rank/status with that stage's launch record plus any `extra` records
+    (stale or foreign launches the check must not count)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    d = tmp_path / ".local" / "state" / "omarchy-cluster"
+    d.mkdir(parents=True)
+    (d / "serve.json").write_text(json.dumps({
+        "gateway_port": urllib.parse.urlsplit(gateway).port,
+        "stages": [{"node": s["ip"], "pid": str(s["pid"]),
+                    **({"agent_port": s["agent_port"]} if s.get("agent_port") else {})}
+                   for s in specs]}))
+    by_ip = {}
+    for i, s in enumerate(specs):
+        if s.get("record", True):
+            by_ip.setdefault(s["ip"], []).append(
+                {"rank": i, "pid": s["pid"], "env": s["env"], "alive": s.get("alive", True)})
+        by_ip.setdefault(s["ip"], []).extend(s.get("extra", []))
+    seen = {"calls": []}
+
+    def fake_urlopen(req, timeout, pin=None):
+        seen["calls"].append(req.full_url)
+        ip = urllib.parse.urlsplit(req.full_url).hostname
+        return _Resp({"launches": by_ip.get(ip, [])})
+
+    monkeypatch.setattr(prefill_probe.client, "urlopen", fake_urlopen)
+    monkeypatch.setattr(prefill_probe.client, "agent_url",
+                        lambda ip, port, path: "http://%s:%d%s" % (ip, port, path))
+    return seen
+
+
+def test_verify_arms_the_label_from_the_ring_s_own_launch_records(ring_at, monkeypatch, tmp_path):
+    ring, url = ring_at(32)
+    seen = _launches_env(monkeypatch, tmp_path, url, [
+        {"ip": "10.0.0.1", "pid": 11, "env": {ps.CHUNK_ENV: "32"}},
+        {"ip": "10.0.0.2", "pid": 12, "env": {ps.CHUNK_ENV: "32"}}])
+    got = measure(url, chunk="32", verify=True)
+    assert got["verified"]["launches"] == 2  # this ring's two stage records
+    assert len(seen["calls"]) == 2           # both stage nodes asked
+
+
+def test_verify_refuses_a_chunk_claim_the_ring_does_not_carry(ring_at, monkeypatch, tmp_path):
+    ring, url = ring_at(None)  # ring started without chunking
+    _launches_env(monkeypatch, tmp_path, url,
+                  [{"ip": "10.0.0.1", "pid": 1, "env": {ps.CHUNK_ENV: "32"}}])
+    with pytest.raises(prefill_probe.ProbeError, match="launch env"):
+        measure(url, chunk="off", verify=True)
+
+
+def test_verify_refuses_a_ring_with_no_launch_records(ring_at, monkeypatch, tmp_path):
+    _, url = ring_at(None)
+    _launches_env(monkeypatch, tmp_path, url,
+                  [{"ip": "10.0.0.1", "pid": 1, "env": {}, "record": False}])
+    with pytest.raises(prefill_probe.ProbeError, match="no launch record"):
+        measure(url, chunk="off", verify=True)
+
+
+def test_verify_refuses_a_ring_whose_ranks_disagree(ring_at, monkeypatch, tmp_path):
+    _, url = ring_at(32)
+    _launches_env(monkeypatch, tmp_path, url, [
+        {"ip": "10.0.0.1", "pid": 1, "env": {ps.CHUNK_ENV: "32"}},
+        {"ip": "10.0.0.1", "pid": 2, "env": {ps.CHUNK_ENV: "16"}}])  # two stages share the node
+    with pytest.raises(prefill_probe.ProbeError, match="launch env"):
+        measure(url, chunk="32", verify=True)
+
+
+def test_verify_refuses_a_gateway_that_is_not_the_serve_json_ring(ring_at, monkeypatch, tmp_path):
+    _, url = ring_at(32)
+    seen = _launches_env(monkeypatch, tmp_path, url,
+                         [{"ip": "10.0.0.1", "pid": 1, "env": {ps.CHUNK_ENV: "32"}}])
+    with pytest.raises(prefill_probe.ProbeError, match="not that gateway"):
+        measure("http://10.0.0.9:8090", chunk="32", verify=True)   # a remote gateway
+    with pytest.raises(prefill_probe.ProbeError, match="not that gateway"):
+        measure("http://127.0.0.1:9", chunk="32", verify=True)     # local, wrong port
+    assert seen["calls"] == []  # refused before a single agent query went out
+
+
+def test_verify_ignores_stale_and_foreign_launch_records(ring_at, monkeypatch, tmp_path):
+    _, url = ring_at(32)
+    _launches_env(monkeypatch, tmp_path, url, [{
+        "ip": "10.0.0.1", "pid": 1, "env": {ps.CHUNK_ENV: "32"},
+        "extra": [{"rank": 0, "pid": 9, "env": {ps.CHUNK_ENV: "16"}, "alive": False},  # last ring's dead rank
+                  {"rank": 0, "pid": 8, "env": {}, "alive": True}]},                  # another ring's rank
+        {"ip": "10.0.0.2", "pid": 2, "env": {ps.CHUNK_ENV: "32"}}])
+    got = measure(url, chunk="32", verify=True)
+    assert got["verified"]["launches"] == 2  # only this ring's pids count
+
+
+def test_verify_refuses_a_stage_whose_own_rank_is_dead(ring_at, monkeypatch, tmp_path):
+    _, url = ring_at(32)
+    _launches_env(monkeypatch, tmp_path, url,
+                  [{"ip": "10.0.0.1", "pid": 1, "env": {ps.CHUNK_ENV: "32"}, "alive": False}])
+    with pytest.raises(prefill_probe.ProbeError, match="dead"):
+        measure(url, chunk="32", verify=True)
+
+
+def test_verify_asks_the_agent_port_the_serve_recorded(ring_at, monkeypatch, tmp_path):
+    _, url = ring_at(32)
+    seen = _launches_env(monkeypatch, tmp_path, url,
+                         [{"ip": "10.0.0.1", "pid": 1, "env": {ps.CHUNK_ENV: "32"},
+                           "agent_port": 9100}])
+    got = measure(url, chunk="32", verify=True)
+    assert got["verified"]["launches"] == 1
+    assert seen["calls"] == ["http://10.0.0.1:9100/v1/rank/status"]
+
+
+def test_without_verify_the_receipt_keeps_the_label_only(ring_at, tmp_path, monkeypatch):
+    _, url = ring_at(None)
+    got = measure(url)
+    assert "verified" not in got

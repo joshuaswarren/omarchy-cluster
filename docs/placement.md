@@ -194,8 +194,14 @@ a start of the ring:
 `measure` sends one-token requests and reads the engine's own prefill wall
 (`timings.prefill_ms`) and the prompt length it counted (`usage.prompt_tokens`),
 the median of `--runs` after `--warmup` discarded requests (the first one pays
-kernel compilation). `--chunk` is how you started the ring; the probe cannot see
-it. The chunked receipt carries `observe`, the `CHUNK=SECONDS` pair for
+kernel compilation). `--chunk` is how you started the ring; `--verify` (run where
+`serve` ran) checks the claim against the launch record of the exact pids
+`serve` wrote to `serve.json` — the gateway must be that serve's own (loopback
+at its `gateway_port`, so `--verify` needs `--gateway http://127.0.0.1:PORT`), each
+stage's agent is asked at its recorded port (`GET /v1/rank/status`, written by
+`rank_start` from `rank<N>.launch.json`), and a dead rank, a stale record or
+another ring's launches refuse rather than contaminate — a receipt's chunk is
+then the ring's own statement, not the caller's. The chunked receipt carries `observe`, the `CHUNK=SECONDS` pair for
 `bench --combine --observe`; a one-pass receipt carries none, since the fit refuses
 a one-pass wall. `compare` reports the measured `speedup` and `saved_s`, and
 refuses receipts of different prompts, a first receipt that is not one pass and a

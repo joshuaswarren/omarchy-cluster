@@ -729,7 +729,8 @@ def cmd_serve(args):
         node = nodes[s["node"]]
         res = _launch_rank_via_agent(node, rank, args.model, args.split or "",
                                      hostfile_content, args, node["facts"].get("os"))
-        state["stages"].append({"node": node["ip"], "pid": str(res["pid"])})
+        state["stages"].append({"node": node["ip"], "pid": str(res["pid"]),
+                                "agent_port": int(node.get("port", 8025))})
         print("rank %d on %s pid %s (agent-reported, log: %s)"
               % (rank, node["ip"], res["pid"], res.get("log")))
         with open(os.path.expanduser("~/.local/state/omarchy-cluster/serve.json"), "w") as f:
