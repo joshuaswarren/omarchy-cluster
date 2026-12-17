@@ -505,6 +505,15 @@ def ring_hops(links, order):
     return [pair_weight(links, order[i], order[(i + 1) % len(order)])[0] for i in range(len(order))]
 
 
+def _closing_route(links, order):
+    """The pinned route from a ring's last stage back to its first, or None when the pair has
+    none. `_boundaries` checks only the neighbouring pairs of the open chain, so a plan whose
+    last stage cannot reach rank 0 passes it: this is the check the ring adds."""
+    if len(order) < 2:
+        return None
+    return pinned_route(links, order[-1], order[0])
+
+
 def order_ring_by_links(names, links, anchor=None, keep_last=None, anchor_at_end=False):
     """Reorder `names` for the ring a pipeline forms: the last stage sends its tokens back to
     the first, so the ring runs at its slowest hop and the closing hop costs as much as any
@@ -584,9 +593,14 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
                 break
         if chosen is None:
             continue
-        # link-aware stage order: the decode tail stays last, the rest chain by
-        # their best measured links (RoCEv2 / highest Gb/s, lowest hop first)
-        chosen = order_by_links(chosen, links, anchor=chosen[-1], anchor_at_end=True)
+        if n_stages > 1:
+            # link-aware stage order for the ring: the decode tail stays last and the
+            # free stages take the order whose closed cycle (last sends back to first)
+            # has the highest weakest hop, by measured Gb/s over the pinned routes
+            chosen = order_ring_by_links(chosen, links, anchor=chosen[-1], anchor_at_end=True)
+            if _closing_route(links, chosen) is None:
+                route_missing = True
+                continue
         caps = {n: cap(n) for n in chosen}
         if min(caps.values()) < 1 or sum(caps.values()) < L:
             continue
@@ -683,12 +697,15 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(),
         if last is None:
             return {"mode": "none", "reason": "no feasible plan: no node holds the embedding and a layer"}
         names = [n for n in names if n != last] + [last]
-    # link-aware rank order: the decode tail (rank 0, fastest storage) stays put, the
-    # embedding rank stays last, and the middle ranks chain by their best measured
-    # links (RoCEv2 / highest Gb/s, lowest hop first). Everything below is indexed
-    # by position in `names`, so this runs before the caps and the split.
-    names = order_by_links(names, links, anchor=names[0],
-                           keep_last=names[-1] if info.get("prunes_tables") else None)
+    # link-aware rank order for the ring: the decode tail (rank 0, fastest storage) stays
+    # first, the embedding rank stays last, and the middle ranks take the order whose closed
+    # cycle (last sends back to rank 0) has the highest weakest hop, by measured Gb/s over the
+    # pinned routes. Everything below is indexed by position in `names`, so this runs before
+    # the caps and the split.
+    keep_last = names[-1] if info.get("prunes_tables") else None
+    names = order_ring_by_links(names, links, anchor=names[0], keep_last=keep_last)
+    if _closing_route(links, names) is None:
+        return {"mode": "none", "reason": "no feasible plan: the ring's last rank has no route back to rank 0"}
     free = [nodes[n]["memory_free_bytes"] - table_bytes(info, r, len(names)) / 0.9 for r, n in enumerate(names)]
     memory = [stream_layers(f, info, ctx_tokens) for f in free]
     disk = [disk_layers(nodes[n], info) for n in names]
