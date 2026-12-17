@@ -2,13 +2,15 @@
 the ring's direction (the highest rank runs the first layers, rank 0 the last). Each process installs its own fake
 mlx and drives the real rank._stream, so MLX_OMARCHY_PREFILL_CHUNK travels the same path it does on a fleet: env ->
 prefill_step_size -> forwards of that many tokens, each one recv, compute, send. A fake forward costs its stage time
-scaled by the chunk's share of the prompt (time.sleep), so the wall clock is real and the model's prediction can be
-held against it. No GPU, no network."""
+scaled by the chunk's share of the prompt on a virtual clock that rides inside the pipe messages (a send is stamped
+with the sender's finish time, a recv moves the receiver to max(own clock, stamp)), so the result is exact on any
+runner and the schedule model can be held against it with equality instead of jitter bounds. The pipes, the blocking
+order and the chunk size are real: a rank that sent before computing, or forwarded the wrong chunk, changes the
+number. No GPU, no network, no sleeping."""
 import multiprocessing as mp
 import os
 import queue
 import sys
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -22,14 +24,17 @@ WAIT_S = 60
 
 
 def _rank_main(rank, barrier, rx, tx, results):
-    """One rank: both arms back to back (env unset, then 32), timed from a shared barrier."""
+    """One rank: both arms back to back (env unset, then 32), each on a virtual clock that starts at zero."""
     seen = {}
+    clock = [0.0]  # virtual seconds this rank has spent, or waited for its upstream neighbour
 
     def recv_like(x, *a, **k):
-        return rx.recv()
+        got, stamp = rx.recv()
+        clock[0] = max(clock[0], stamp)
+        return got
 
     def send(x, *a, **k):
-        tx.send(x)
+        tx.send((x, clock[0]))
         return x
 
     dist = SimpleNamespace(recv_like=recv_like, send=send, all_gather=lambda x, *a, **k: x)
@@ -42,7 +47,7 @@ def _rank_main(rank, barrier, rx, tx, results):
             n = min(step or 2048, len(prompt) - o)
             # through mx.distributed, the attribute _stream rewraps for the request
             h = mx.distributed.recv_like(n, rank + 1) if rx is not None else n
-            time.sleep(STAGE_S * n / len(prompt))
+            clock[0] += STAGE_S * n / len(prompt)
             if tx is not None:
                 mx.distributed.send(h, rank - 1)
         yield SimpleNamespace(text="done")
@@ -59,9 +64,9 @@ def _rank_main(rank, barrier, rx, tx, results):
             else:
                 os.environ[ps.CHUNK_ENV] = env
             barrier.wait(WAIT_S)
-            t = time.perf_counter()
+            clock[0] = 0.0
             texts = [r.text for r in rank_mod._stream(None, None, list(range(PROMPT)), 1)]
-            out[arm] = {"wall_s": time.perf_counter() - t, "step": seen["step"], "texts": texts}
+            out[arm] = {"virtual_s": clock[0], "step": seen["step"], "texts": texts}
         results.put((rank, out))
     except BaseException as e:  # a rank that dies must not leave its neighbours blocked until the test times out
         results.put((rank, repr(e)))
@@ -112,17 +117,17 @@ def test_every_rank_runs_the_same_chunk_size(ring):
 
 
 def test_chunking_removes_the_pipeline_bubble_on_a_real_ring(ring):
-    """Rank 0 sees the first token last: its wall is the ring's prefill. One pass crosses the four stages in turn
+    """Rank 0 sees the first token last: its clock is the ring's prefill. One pass crosses the four stages in turn
     (4 x 0.2 s); 32-token chunks overlap them, (4 + 4 - 1) / 4 of a stage time."""
-    off, chunked = ring[0]["off"]["wall_s"], ring[0]["chunked"]["wall_s"]
+    off, chunked = ring[0]["off"]["virtual_s"], ring[0]["chunked"]["virtual_s"]
     assert chunked < 0.7 * off
 
 
-def test_the_measured_walls_match_the_schedule_model(ring):
-    """The model is only useful if the wall agrees with it: sleeps never undershoot, jitter only adds."""
+def test_the_ring_clock_equals_the_schedule_model(ring):
+    """The model is only useful if the real ring agrees with it. The virtual clock has no jitter, so it is equal."""
     stages = [STAGE_S] * STAGES
     want_off = ps.simulate(stages, PROMPT, PROMPT)["makespan_s"]
     want_chunked = ps.simulate(stages, PROMPT, 32)["makespan_s"]
     assert want_off == pytest.approx(0.8) and want_chunked == pytest.approx(0.35)
-    assert want_off * 0.99 <= ring[0]["off"]["wall_s"] <= want_off * 1.5
-    assert want_chunked * 0.99 <= ring[0]["chunked"]["wall_s"] <= want_chunked * 1.8
+    assert ring[0]["off"]["virtual_s"] == pytest.approx(want_off)
+    assert ring[0]["chunked"]["virtual_s"] == pytest.approx(want_chunked)
