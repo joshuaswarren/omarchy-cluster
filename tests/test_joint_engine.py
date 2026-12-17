@@ -280,3 +280,74 @@ def test_joint_handler_get_kv_reports_the_inventory(tmp_path):
         je.JointHandler.cfg = None
     assert [r["name"] for r in inv["prefill"]["kv"]] == ["joint-kv.bin"]
     assert inv["decode"]["kv"] == []
+
+
+def test_visible_slot_file_is_recorded_before_restore(llama_pair):
+    prefill, decode = llama_pair
+    res = je.joint_generate(cfg_for(prefill, decode), {"prompt": "x", "max_tokens": 4})
+    assert "error" not in res
+    vis = res["telemetry"]["kv_visible"]
+    assert vis == {"checked": True, "bytes": len(prefill.kv_bytes), "saved_bytes_match": True}
+    assert res["telemetry"]["phases"]["visible_ms"] >= 0
+
+
+def test_a_slot_file_the_decode_side_does_not_list_stops_before_restore(llama_pair):
+    prefill, decode = llama_pair
+    res = je.joint_generate(
+        cfg_for(prefill, decode), {"prompt": "x", "max_tokens": 4},
+        transport=lambda n, s, d, timeout=600: {"bytes": 11, "seconds": 0.001, "path": "test"})
+    assert res["telemetry"]["errors"][0]["phase"] == "visibility"
+    assert "does not list joint-kv.bin" in res["error"]
+    assert "restore" not in decode.events and "completion" not in decode.events
+
+
+def test_a_slot_file_of_another_size_stops_before_restore(llama_pair):
+    prefill, decode = llama_pair
+
+    def short_copy(name, src, dst, timeout=600):
+        os.makedirs(dst.path, exist_ok=True)
+        with open(os.path.join(dst.path, name), "wb") as f:
+            f.write(b"K" * 3)
+        return {"bytes": 8, "seconds": 0.001, "path": "test"}
+
+    res = je.joint_generate(cfg_for(prefill, decode), {"prompt": "x", "max_tokens": 4},
+                            transport=short_copy)
+    assert res["telemetry"]["errors"][0]["phase"] == "visibility"
+    assert "lists joint-kv.bin at 3 bytes; the transport wrote 8" in res["error"]
+    assert "restore" not in decode.events
+
+
+def test_an_unlistable_decode_agent_leaves_the_handoff_unchecked_not_failed(llama_pair, monkeypatch):
+    prefill, decode = llama_pair
+    seen = {}
+
+    def push(ip, port, name, src, timeout=600):
+        seen["pushed"] = True
+        os.makedirs(decode.slot_dir, exist_ok=True)
+        data = open(src, "rb").read()
+        with open(os.path.join(decode.slot_dir, name), "wb") as f:
+            f.write(data)
+        return len(data)
+
+    def old_agent(ip, port, timeout=10):
+        raise OSError("400 bad kv name ''")  # an agent from before GET /v1/kv listed files
+
+    monkeypatch.setattr(je, "_agent_push", push)
+    monkeypatch.setattr(je, "_agent_kv_list", old_agent)
+    cfg = cfg_for(prefill, decode, decode_kv=je.AgentKv("10.0.0.9", 8025))
+    res = je.joint_generate(cfg, {"prompt": "x", "max_tokens": 4})
+    assert seen["pushed"] and "error" not in res
+    assert res["telemetry"]["errors"] == []
+    assert res["telemetry"]["kv_visible"]["checked"] is False
+    assert "bad kv name" in res["telemetry"]["kv_visible"]["reason"]
+
+
+def test_a_decode_agent_that_lists_a_different_size_fails_the_remote_handoff(llama_pair, monkeypatch):
+    prefill, decode = llama_pair
+    monkeypatch.setattr(je, "_agent_push", lambda ip, port, name, src, timeout=600: 8)
+    monkeypatch.setattr(je, "_agent_kv_list",
+                        lambda ip, port, timeout=10: [{"name": "joint-kv.bin", "bytes": 5, "mtime_s": 1.0}])
+    cfg = cfg_for(prefill, decode, decode_kv=je.AgentKv("10.0.0.9", 8025))
+    res = je.joint_generate(cfg, {"prompt": "x", "max_tokens": 4})
+    assert res["telemetry"]["errors"][0]["phase"] == "visibility"
+    assert "lists joint-kv.bin at 5 bytes; the transport wrote 8" in res["error"]
