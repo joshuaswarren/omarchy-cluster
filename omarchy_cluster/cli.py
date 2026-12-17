@@ -392,9 +392,42 @@ def rtt_str(r):
 
 # ---- status ----
 
+def _rank_launches(nodes):
+    """What each node's agent launched: the model slice and declared env of
+    every rank it runs, so a receipt's --rank-env claim is checkable on the
+    node (serve labels the chunk it asked for; this shows what it got)."""
+    try:
+        tok = _read_local_token()
+    except OSError:
+        return []
+    out = []
+    for name, node in sorted(nodes.items()):
+        if not node.get("facts"):
+            continue
+        req = urllib.request.Request(
+            client.agent_url(node["ip"], node.get("port", 8025), "/v1/rank/status"),
+            headers={"X-Cluster-Token": tok})
+        try:
+            with client.urlopen(req, 4) as r:
+                launches = json.loads(r.read()).get("launches", [])
+        except Exception:  # noqa: BLE001 - an old agent has no such route
+            continue
+        out += [(name, l) for l in launches]
+    return out
+
+
 def cmd_status(args):
     nodes = discover.discover_nodes()
     print(node_table(nodes))
+    launches = _rank_launches(nodes)
+    if launches:
+        print("\nranks:")
+        for name, l in launches:
+            env = " ".join("%s=%s" % kv for kv in sorted((l.get("env") or {}).items()))
+            print("  %-16s rank %-3d pid %-7d %-5s model %s layers %s%s" % (
+                name, l.get("rank"), l.get("pid"),
+                "up" if l.get("alive") else "DEAD",
+                l.get("model"), l.get("layers"), " " + env if env else ""))
     links = probe_mod.load_links(args.links)
     if links:
         print()
