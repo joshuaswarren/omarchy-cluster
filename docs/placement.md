@@ -194,8 +194,11 @@ a start of the ring:
 `measure` sends one-token requests and reads the engine's own prefill wall
 (`timings.prefill_ms`) and the prompt length it counted (`usage.prompt_tokens`),
 the median of `--runs` after `--warmup` discarded requests (the first one pays
-kernel compilation). `--chunk` is how you started the ring; the probe cannot see
-it. The chunked receipt carries `observe`, the `CHUNK=SECONDS` pair for
+kernel compilation). `--chunk` is how you started the ring; `--verify` (run where
+`serve` ran) checks the claim against each stage node's launch records
+(`GET /v1/rank/status`, written by `rank_start` from `rank<N>.launch.json`) and
+refuses a label the launch envs do not carry — a receipt's chunk is then the
+ring's own statement, not the caller's. The chunked receipt carries `observe`, the `CHUNK=SECONDS` pair for
 `bench --combine --observe`; a one-pass receipt carries none, since the fit refuses
 a one-pass wall. `compare` reports the measured `speedup` and `saved_s`, and
 refuses receipts of different prompts, a first receipt that is not one pass and a

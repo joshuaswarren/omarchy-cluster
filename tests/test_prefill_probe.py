@@ -295,3 +295,77 @@ def test_a_bad_chunk_on_the_command_line_is_a_usage_error(capsys):
     with pytest.raises(SystemExit) as e:
         prefill_probe.main(["measure", "--gateway", "http://127.0.0.1:9", "--words", "10", "--chunk", "fast"])
     assert e.value.code == 2
+
+
+# ---- measure --verify: the claimed chunk against the ring's launch records ----
+
+class _Resp:
+    def __init__(self, obj):
+        self._obj = obj
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return json.dumps(self._obj).encode()
+
+
+def _launches_env(monkeypatch, tmp_path, stages, envs):
+    """serve.json names `stages` node ips; each agent answers /v1/rank/status
+    with one launch per env dict in `envs` (round-robin across nodes)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    d = tmp_path / ".local" / "state" / "omarchy-cluster"
+    d.mkdir(parents=True)
+    (d / "serve.json").write_text(json.dumps(
+        {"stages": [{"node": ip, "pid": "1"} for ip in stages]}))
+    seen = {"calls": []}
+    launches = [{"rank": i, "env": env} for i, env in enumerate(envs)]
+
+    def fake_urlopen(req, timeout, pin=None):
+        seen["calls"].append(req.full_url)
+        return _Resp({"launches": launches})
+
+    monkeypatch.setattr(prefill_probe.client, "urlopen", fake_urlopen)
+    monkeypatch.setattr(prefill_probe.client, "agent_url",
+                        lambda ip, port, path: "http://%s:%d%s" % (ip, port, path))
+    return seen
+
+
+def test_verify_arms_the_label_from_the_ring_s_own_launch_records(ring_at, monkeypatch, tmp_path):
+    ring, url = ring_at(32)
+    seen = _launches_env(monkeypatch, tmp_path, ["10.0.0.1", "10.0.0.2"],
+                         [{ps.CHUNK_ENV: "32"}, {ps.CHUNK_ENV: "32"}])
+    got = measure(url, chunk="32", verify=True)
+    assert got["verified"]["launches"] == 4  # every rank's record agrees
+    assert len(seen["calls"]) == 2           # both stage nodes asked
+
+
+def test_verify_refuses_a_chunk_claim_the_ring_does_not_carry(ring_at, monkeypatch, tmp_path):
+    ring, url = ring_at(None)  # ring started without chunking
+    _launches_env(monkeypatch, tmp_path, ["10.0.0.1"], [{ps.CHUNK_ENV: "32"}])
+    with pytest.raises(prefill_probe.ProbeError, match="launch env"):
+        measure(url, chunk="off", verify=True)
+
+
+def test_verify_refuses_a_ring_with_no_launch_records(ring_at, monkeypatch, tmp_path):
+    _, url = ring_at(None)
+    _launches_env(monkeypatch, tmp_path, ["10.0.0.1"], [])
+    with pytest.raises(prefill_probe.ProbeError, match="no launch"):
+        measure(url, chunk="off", verify=True)
+
+
+def test_verify_refuses_a_ring_whose_ranks_disagree(ring_at, monkeypatch, tmp_path):
+    _, url = ring_at(32)
+    _launches_env(monkeypatch, tmp_path, ["10.0.0.1"],
+                [{ps.CHUNK_ENV: "32"}, {ps.CHUNK_ENV: "16"}])
+    with pytest.raises(prefill_probe.ProbeError, match="launch env"):
+        measure(url, chunk="32", verify=True)
+
+
+def test_without_verify_the_receipt_keeps_the_label_only(ring_at, tmp_path, monkeypatch):
+    _, url = ring_at(None)
+    got = measure(url)
+    assert "verified" not in got

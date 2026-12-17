@@ -7,19 +7,22 @@
 
 `measure` sends one-token requests, so a request's time is its prefill, and reads the prefill wall the engine reports
 (`timings.prefill_ms`) and the prompt length it counted (`usage.prompt_tokens`). The chunk is set when the ring
-starts, so the label you give is a claim about how it was started; the probe cannot see it. A chunked run's receipt
+starts, so the label you give is a claim about how it was started. `--verify` checks it on the machine that ran
+`serve`: each stage node's agent reports what its ranks launched with (`GET /v1/rank/status`), and the measure
+refuses a claim the launch envs do not carry. A chunked run's receipt
 carries the `CHUNK=SECONDS` pair `bench --combine --observe` takes. The receipt never names the gateway.
 
 Offline the probe runs against the real gateway handler fronting a stub engine (tests/test_prefill_probe.py)."""
 
 import argparse
 import json
+import os
 import statistics
 import sys
 import urllib.error
 import urllib.request
 
-from . import prefill_schedule
+from . import client, prefill_schedule
 from . import token as cluster_token
 
 TIMEOUT_S = 1800  # a long prompt's prefill on a pipeline takes minutes
@@ -61,7 +64,33 @@ def _ask(gateway, prompt, token, timeout):
     return tokens, prefill_ms / 1000.0
 
 
-def measure(gateway, words, runs=5, warmup=1, chunk="off", token=None, timeout=TIMEOUT_S):
+def _ring_chunks(token, timeout):
+    """The prefill chunk every stage's ranks were launched with, per each node's
+    own launch record (agent GET /v1/rank/status, fed from rank<N>.launch.json).
+    Reads serve.json for the stage -> node map, so it runs where `serve` ran."""
+    try:
+        with open(os.path.expanduser("~/.local/state/omarchy-cluster/serve.json")) as f:
+            stages = json.load(f).get("stages", [])
+    except OSError as e:
+        raise ProbeError(f"--verify needs the serve state file: {e}") from None
+    if not stages:
+        raise ProbeError("--verify found no stages in the serve state file; is the ring up?")
+    seen = []
+    for ip in sorted({s["node"] for s in stages}):
+        req = urllib.request.Request(client.agent_url(ip, 8025, "/v1/rank/status"),
+                                     headers={"X-Cluster-Token": token})
+        try:
+            with client.urlopen(req, timeout) as r:
+                launches = json.loads(r.read()).get("launches", [])
+        except Exception as e:  # noqa: BLE001 - an unreadable agent fails the check, not silently
+            raise ProbeError(f"cannot read rank status from the agent on {ip}: {e}") from None
+        if not launches:
+            raise ProbeError(f"the agent on {ip} reports no launch records; the ring's ranks did not come from it")
+        seen += [prefill_schedule.prefill_chunk(l.get("env") or {}) for l in launches]
+    return seen
+
+
+def measure(gateway, words, runs=5, warmup=1, chunk="off", token=None, timeout=TIMEOUT_S, verify=False):
     """Median prefill wall of `runs` requests of a `words`-word prompt, after `warmup` that are thrown away (the first
     call pays kernel compilation and cache fills). The receipt holds the prompt length the engine counted, which has
     to be the stage reports' prompt for `--observe`."""
@@ -70,6 +99,15 @@ def measure(gateway, words, runs=5, warmup=1, chunk="off", token=None, timeout=T
     size = parse_chunk(chunk)
     if token is None:
         token = cluster_token.read()
+    verified = None
+    if verify:
+        seen = _ring_chunks(token, timeout)
+        if set(seen) != {size}:
+            raise ProbeError(
+                "the --chunk %r label does not match the ranks' launch env (%s reads chunk %s)"
+                % (chunk, prefill_schedule.CHUNK_ENV,
+                   " / ".join(sorted({repr(s) for s in seen}))))
+        verified = {"launches": len(seen), "chunk": size}
     prompt = " ".join(["word"] * words)
     results = [_ask(gateway, prompt, token, timeout) for _ in range(warmup + runs)]
     lengths = {t for t, _ in results}
@@ -82,7 +120,8 @@ def measure(gateway, words, runs=5, warmup=1, chunk="off", token=None, timeout=T
             "runs_s": [round(w, 6) for w in walls], "prefill_s": round(prefill_s, 6),
             "spread_s": round(max(walls) - min(walls), 6),
             # a one-pass wall is the stage sum whatever the overhead is, so the fit refuses it
-            "observe": f"{size}={prefill_s:.6f}" if size is not None and size < prompt_tokens else None}
+            "observe": f"{size}={prefill_s:.6f}" if size is not None and size < prompt_tokens else None,
+            **({"verified": verified} if verified else {})}
 
 
 def compare(off, chunked):
@@ -128,7 +167,9 @@ def main(argv=None):
     m.add_argument("--words", type=int, required=True,
                    help="prompt length in words; the receipt reports the tokens the engine counted")
     m.add_argument("--chunk", type=_chunk_arg, default="off", metavar="off|on|N",
-                   help="how the ring was started (MLX_OMARCHY_PREFILL_CHUNK); the probe cannot see it")
+                   help="how the ring was started (MLX_OMARCHY_PREFILL_CHUNK); a claim unless --verify")
+    m.add_argument("--verify", action="store_true",
+                   help="check the claim against each stage node's launch records (run where serve ran)")
     m.add_argument("--runs", type=int, default=5)
     m.add_argument("--warmup", type=int, default=1, help="requests to discard first (default 1)")
     m.add_argument("--token", help="cluster token (default: ~/.config/omarchy-cluster/token)")
@@ -140,7 +181,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         if args.cmd == "measure":
-            _emit(measure(args.gateway, args.words, args.runs, args.warmup, args.chunk, args.token), args.out)
+            _emit(measure(args.gateway, args.words, args.runs, args.warmup, args.chunk,
+                          args.token, verify=args.verify), args.out)
         else:
             receipts = []
             for path in (args.off, args.chunked):
