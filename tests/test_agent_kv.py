@@ -175,3 +175,42 @@ def test_agent_push_accepts_a_matching_byte_count(monkeypatch, tmp_path):
     monkeypatch.setattr(je.client, "agent_url", lambda *a, **k: "https://x/v1/kv")
     monkeypatch.setattr(je.client, "_headers", lambda extra=None, token=None: {})
     assert je._agent_push("10.0.0.9", 8025, "s.bin", str(src)) == 5
+
+
+def test_kv_list_dir_reports_servicable_slot_files(tmp_path):
+    open(os.path.join(str(tmp_path), "slot-a.bin"), "wb").write(b"a" * 10)
+    open(os.path.join(str(tmp_path), "slot-b.bin"), "wb").write(b"b" * 20)
+    rows = {r["name"]: r for r in agent.kv_list_dir(str(tmp_path))}
+    assert list(rows) == ["slot-a.bin", "slot-b.bin"]
+    assert rows["slot-a.bin"]["bytes"] == 10
+    assert rows["slot-b.bin"]["bytes"] == 20
+    assert rows["slot-a.bin"]["mtime_s"] > 0
+
+
+def test_kv_list_dir_hides_temps_dirs_and_unrefusable_names(tmp_path):
+    open(os.path.join(str(tmp_path), ".kv-inflight"), "wb").write(b"x")   # kv_put temp
+    open(os.path.join(str(tmp_path), "na me"), "wb").write(b"x")          # refused by _KV_NAME
+    open(os.path.join(str(tmp_path), ".hidden"), "wb").write(b"x")
+    os.mkdir(os.path.join(str(tmp_path), "subdir"))
+    open(os.path.join(str(tmp_path), "slot.bin"), "wb").write(b"x")
+    assert [r["name"] for r in agent.kv_list_dir(str(tmp_path))] == ["slot.bin"]
+
+
+def test_kv_list_dir_on_a_missing_dir_is_empty(tmp_path):
+    assert agent.kv_list_dir(os.path.join(str(tmp_path), "gone")) == []
+
+
+def test_kv_get_with_no_name_lists_the_dir(kv_agent):
+    """Non-coherent KV visibility: a controller can ask each node what slot files it holds."""
+    url, kvdir = kv_agent
+    open(os.path.join(kvdir, "slot0.bin"), "wb").write(b"kv-bytes")
+    code, body = _req(url, "GET", "/v1/kv")
+    assert code == 200
+    rows = json.loads(body)["kv"]
+    assert [r["name"] for r in rows] == ["slot0.bin"]
+    assert rows[0]["bytes"] == 8
+
+
+def test_kv_listing_needs_the_cluster_token(kv_agent):
+    code, _ = _req(kv_agent[0], "GET", "/v1/kv", token=None)
+    assert code == 403

@@ -78,6 +78,32 @@ def kv_put(path, rfile, nbytes):
     return n
 
 
+def kv_list_dir(base=None):
+    """The slot files a node holds: name, bytes and mtime of every regular
+    file in the kv dir that a `/v1/kv?name=` GET could serve, sorted by name.
+    In-flight `.kv-*` writes and dotfiles stay hidden; a missing dir lists
+    empty rather than failing (non-coherent KV visibility)."""
+    root = base or KV_DIR
+    out = []
+    try:
+        entries = os.scandir(root)
+    except OSError:
+        return out
+    with entries:
+        for e in entries:
+            try:
+                if e.name.startswith(".") or not e.is_file():
+                    continue
+                kv_file_path(e.name, root)  # list only names a GET could serve
+                st = e.stat()
+            except (ValueError, OSError):
+                continue
+            out.append({"name": e.name, "bytes": st.st_size,
+                        "mtime_s": round(st.st_mtime, 3)})
+    out.sort(key=lambda r: r["name"])
+    return out
+
+
 def median(xs):
     if not xs:
         return None
@@ -604,9 +630,12 @@ class Handler(BaseHTTPRequestHandler):
             f["heartbeat_age_s"] = round(self.agent.hb.age(), 3)
             return self._json(200, f)
         if self.path.startswith("/v1/kv"):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query,
+                                             keep_blank_values=True)
+            if "name" not in query:  # no name: the non-coherent KV inventory
+                return self._json(200, {"kv": kv_list_dir()})
             try:
-                path = kv_file_path(urllib.parse.parse_qs(
-                    urllib.parse.urlparse(self.path).query).get("name", [""])[0])
+                path = kv_file_path(query["name"][0])
             except ValueError as e:
                 return self._json(400, {"error": str(e)})
             try:
