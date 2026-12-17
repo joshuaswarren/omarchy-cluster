@@ -6,6 +6,8 @@ streaming regime: ~1.2 GB free against 8 experts x 50 MB over an 8-layer dense
 part of 100 MB, so the marginal streamed bytes per extra layer are real.
 expert_hit_rate in these tests is the ORTHOGONAL I/O-cache hit rate (page cache /
 device read cache on top of residency), not the residency rate."""
+import itertools
+
 import pytest
 
 from omarchy_cluster import planner
@@ -146,7 +148,7 @@ def test_choose_stream_split_hit_rate_is_clamped_and_none_safe():
     assert unmeasured == base
 
 
-def test_plan_placement_pipeline_orders_stages_by_links():
+def test_plan_placement_pipeline_orders_stages_for_the_ring():
     nodes = {n: facts(read, mem) for n, read, mem in
              (("studio", 3 * 10**9, 24 * 10**8),
               ("spark", 3 * 10**9, 22 * 10**8),
@@ -155,7 +157,13 @@ def test_plan_placement_pipeline_orders_stages_by_links():
     plan = planner.plan_placement(nodes, LINKS, _info(), max_stages=4)
     assert plan["mode"] == "pipeline"
     order = [s["node"] for s in plan["stages"]]
-    # the decode tail is the largest-memory node and stays last; the three
-    # predecessors chain by their best links into it: the best predecessor of
-    # studio is spark (100 Gb/s), of spark is m1max (40 > 20), of m1max is m2max
-    assert order == ["m2max", "m1max", "spark", "studio"]
+    # the decode tail is the largest-memory node and stays last; the ring it closes runs
+    # at its slowest hop, so the other stages take the order whose closed cycle (last stage
+    # sends back to the first) has the highest weakest hop. Chaining each stage to its best
+    # neighbour left a 10 Gb/s pair in the ring; the best cycle never uses it.
+    assert order[-1] == max(nodes, key=lambda n: nodes[n]["memory_total_bytes"])
+    assert sorted(order) == sorted(nodes)
+    best = max(planner.ring_bottleneck(LINKS, [*perm, order[-1]])
+               for perm in itertools.permutations(order[:-1]))
+    hops = planner.ring_hops(LINKS, order)
+    assert min(hops) == best == 20.0 and sum(hops) == 140.0
