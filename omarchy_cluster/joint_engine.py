@@ -149,6 +149,17 @@ def kv_inventory(cfg, timeout=10):
     return out
 
 
+def kv_visible_bytes(kv, name, timeout=10):
+    """Size of slot file `name` as the endpoint itself lists it: None when the
+    listing succeeds and the file is not there. Raises when the endpoint cannot
+    be listed (an unreachable or older node agent), which the caller treats as
+    unchecked rather than failed."""
+    for row in kv_list(kv, timeout):
+        if row.get("name") == name:
+            return int(row["bytes"])
+    return None
+
+
 def transport_kv(name, src, dst, timeout=600):
     """Move slot file `name` from endpoint src to endpoint dst.
 
@@ -203,6 +214,7 @@ def _new_telemetry():
     return {"token_ids_sha256": None, "ttft_ms": None, "decode_tokps": None,
             "total_s": None, "memory": {"prefill": None, "decode": None},
             "errors": [], "lan_mbps": None, "transport": None, "kv_bytes": 0,
+            "kv_visible": None,
             "power_watts": None, "power_source": "none",
             "phases": {}}
 
@@ -230,6 +242,29 @@ def joint_generate(cfg, req, transport=None):
                     return base(name, src, dst, timeout)  # tools absent: TCP as before
     with _REQUEST_LOCK:
         return _joint_generate_locked(cfg, req, transport)
+
+
+def _check_kv_visible(kv, name, sent, tel):
+    """Before restore: the decode side must list the slot file at the size the
+    transport wrote. A missing or different-sized file would otherwise surface
+    as an opaque restore error, or restore the wrong state. A listing that
+    cannot be read leaves the handoff unchecked, never failed."""
+    t0 = time.monotonic()
+    try:
+        seen = kv_visible_bytes(kv, name)
+    except Exception as e:  # noqa: BLE001 - visibility is advisory when unreadable
+        tel["kv_visible"] = {"checked": False, "reason": str(e)}
+        return
+    finally:
+        tel["phases"]["visible_ms"] = (time.monotonic() - t0) * 1e3
+    if seen is None:
+        raise JointError("visibility", "the decode kv dir does not list %s after the "
+                                       "transport wrote %d bytes" % (name, sent))
+    if seen != sent:
+        raise JointError("visibility", "the decode kv dir lists %s at %d bytes; the "
+                                       "transport wrote %d" % (name, seen, sent))
+    tel["kv_visible"] = {"checked": True, "bytes": seen,
+                         "saved_bytes_match": seen == tel["kv_bytes"]}
 
 
 def _joint_generate_locked(cfg, req, transport):
@@ -278,6 +313,7 @@ def _joint_generate_locked(cfg, req, transport):
             tel["lan_mbps"] = round(tr["bytes"] * 8 / 1e6 / tr["seconds"], 2)
         else:
             tel["lan_mbps"] = None
+        _check_kv_visible(cfg["decode_kv"], kv_name, tr["bytes"], tel)
 
         # Phase 4 — load the KV on the decode server.
         try:

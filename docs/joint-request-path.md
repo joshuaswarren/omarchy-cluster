@@ -68,6 +68,12 @@ client            gateway :8020          joint engine :8031        prefill llama
      bytes, mtime — in-flight `.kv-*` writes and dotfiles hidden), and `GET /kv` on the joint
      engine aggregates both sides through `kv_inventory` (LocalKv reads its dir, AgentKv asks the
      node's agent; an unreachable side reports its error instead of hiding the other).
+     Before restore, `_check_kv_visible` lists the decode side and requires `joint-kv.bin` at the
+     size the transport wrote: a missing or different-sized file fails with `phase: visibility`
+     instead of an opaque restore error. The result lands in `telemetry.kv_visible`
+     (`checked`, `bytes`, `saved_bytes_match` against the prefill server's `n_written`) and
+     `phases.visible_ms`. A decode agent whose listing cannot be read (an older agent, no route)
+     leaves the handoff `checked: false` with the reason; it is never a failure.
    - **restore** — `POST {decode_url}/slots/<slot>?action=restore` loads the file on the decode
      host's server.
    - **decode** — `POST {decode_url}/completion` with the same full prompt on the same slot:
