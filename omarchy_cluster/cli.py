@@ -605,7 +605,28 @@ def _explicit_plan(args):
             "ctx_tokens": args.ctx, "stages": stages, "boundaries": [], "decode_tail": names[0]}
 
 
+def _apply_tuned_chunk(args):
+    """serve --prefill-chunk-from: put the chunk a bench --observe --save-chunk run recorded into --rank-env, so every
+    rank starts with the one value. Checked before the running serve is stopped, so a record that does not fit
+    leaves it alone."""
+    if args.engine != "mlx":
+        sys.exit("--prefill-chunk-from tunes the mlx ring; --engine %s has none" % args.engine)
+    if not args.split:
+        sys.exit("--prefill-chunk-from checks the record against the ring's split: give --split")
+    named = {n.rpartition(":")[2] for n in _name_values(args.rank_env, "--rank-env")}
+    if prefill_schedule.CHUNK_ENV in named:
+        sys.exit("%s is set by --rank-env and by --prefill-chunk-from: use one" % prefill_schedule.CHUNK_ENV)
+    try:
+        value = prefill_schedule.tuned_chunk_env(args.prefill_chunk_from, [int(c) for c in args.split.split(",")])
+    except (OSError, ValueError) as e:
+        sys.exit("--prefill-chunk-from: %s" % e)
+    args.rank_env = list(args.rank_env or []) + ["%s=%s" % (prefill_schedule.CHUNK_ENV, value)]
+    print("prefill chunk: %s on every rank (from %s)" % (value, args.prefill_chunk_from))
+
+
 def cmd_serve(args):
+    if getattr(args, "prefill_chunk_from", None):
+        _apply_tuned_chunk(args)
     prev = os.path.expanduser("~/.local/state/omarchy-cluster/serve.json")
     if os.path.exists(prev):
         print("stopping previous serve state first")
@@ -1233,6 +1254,8 @@ def cmd_bench(args):
     from . import bench
     if args.decode < 1 or args.prompt < 1:  # checked before a model load that can take minutes
         sys.exit("bench needs --prompt and --decode of at least 1")
+    if args.save_chunk and not (args.combine and args.observe):
+        sys.exit("--save-chunk records what --observe fitted: it needs --combine with --observe")
     if args.combine:
         stages = []
         for path in args.combine:
@@ -1240,6 +1263,9 @@ def cmd_bench(args):
                 stages.append(json.loads(f.read().strip().splitlines()[-1]))
         out = dict(bench.combine(stages, args.hop_ms, args.chunk, args.chunk_overhead_ms, args.observe),
                    per_stage=stages)
+        if args.save_chunk:
+            prefill_schedule.save_tuning(args.save_chunk, prefill_schedule.tuning_record(
+                out["autotune"], out["split"], out["prompt"]))
     elif args.dry:
         out = bench.dry(args.dry, layers=args.layers, experts=args.experts, top_k=args.top_k, hidden=args.hidden,
                         inter=args.inter, capacity=args.capacity, prompt=args.prompt, decode=args.decode,
@@ -1497,6 +1523,9 @@ def main(argv=None):
     p.add_argument("--rank-env", action="append", default=[], metavar="[RANK:]NAME=VALUE",
                    help="environment variable set for every rank, or with RANK: for that rank only (repeatable), for "
                         "example MLX_DISABLE_COMPILE=1 or 1:OMARCHY_STREAM_MAX_PER_LAYER=64")
+    p.add_argument("--prefill-chunk-from", default=None, metavar="PATH",
+                   help="start every rank with the prefill chunk a bench --combine --observe --save-chunk run recorded "
+                        "for this --split (or off, when chunking did not pay); refused for another split")
     p.add_argument("--gpu-turn", type=int, default=0, metavar="MINUTES",
                    help="wrap Linux ranks in ~/bin/gpu-turn, an optional site-specific "
                         "GPU queue wrapper (off by default)")
@@ -1550,6 +1579,8 @@ def main(argv=None):
     p.add_argument("--observe", action="append", type=prefill_schedule.parse_observation, metavar="CHUNK=SECONDS",
                    help="combine: a measured prefill wall of the live ring at that chunk size (repeatable, chunk "
                         "below the prompt); fits the per-chunk overhead and adds the chunk size it favours")
+    p.add_argument("--save-chunk", default=None, metavar="PATH",
+                   help="combine --observe: write the chunk it favours (or off) for serve --prefill-chunk-from")
     p.set_defaults(fn=cmd_bench)
 
     p = sub.add_parser("hub", help="run the heartbeat hub")
