@@ -23,6 +23,7 @@ of the ring at known chunk sizes (`bench --combine ... --observe CHUNK=SECONDS`)
 
 Run `python -m omarchy_cluster.prefill_schedule` for the benchmark table."""
 
+import json
 import math
 import os
 import statistics
@@ -222,6 +223,43 @@ def pipeline_estimate(stages, chunk, hop_ms=0.0, chunk_overhead_ms=0.0):
     return {"chunk": chunk, "chunks": r["chunked"]["chunks"], "prefill_s": r["chunked"]["makespan_s"],
             "bubble": r["chunked"]["bubble"], "sequential_prefill_s": r["sequential"]["makespan_s"],
             "speedup": r["speedup"]}
+
+
+def tuning_record(tuned, split, prompt):
+    """What one tuning run leaves for serve: the split and prompt the walls came from and the chunk the fit favours
+    (None when chunking does not pay, so serve starts the ring unchunked). `tuned` is an autotune result."""
+    best = tuned["best"]
+    return {"split": [int(n) for n in split], "prompt": int(prompt), "chunk": best["chunk"] if best["chunked"] else None,
+            "speedup": best["speedup"]}
+
+
+def save_tuning(path, record):
+    """Write the record whole or not at all (a temp file renamed over `path`), so a serve never reads half of one."""
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(record, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def tuned_chunk_env(path, split):
+    """The MLX_OMARCHY_PREFILL_CHUNK value a saved tuning asks for on a ring of `split` (rank order): "off" or the
+    chunk. Refuses a record of another split - the chunk was fitted to that ring's stage times - and one it cannot
+    read; the launcher resolves it once so every rank starts with the same value."""
+    with open(path) as f:
+        text = f.read()
+    try:
+        rec = json.loads(text)
+        have = rec["split"]
+        chunk = rec["chunk"]
+    except (ValueError, KeyError, TypeError):
+        raise ValueError(f"{path} is not a tuning record (bench --combine --observe --save-chunk writes one)") from None
+    if not (chunk is None or (type(chunk) is int and chunk >= 1)):
+        raise ValueError(f"{path} is not a tuning record: chunk {chunk!r} is not a token count or null")
+    if have != [int(n) for n in split]:
+        raise ValueError(f"{path} was measured on split {have}, not {[int(n) for n in split]}: "
+                         "run bench --observe again for this split")
+    return "off" if chunk is None else str(chunk)
 
 
 def main():

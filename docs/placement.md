@@ -165,6 +165,23 @@ it is the sum of the stage reports whatever the overhead is. The wall must be th
 ring's prefill to the first token on the same prompt length the stage reports used;
 a hop left out of `--hop-ms` is booked as overhead.
 
+Carry the answer to serve instead of copying a number between commands:
+
+    omarchy-cluster bench --combine R0.json R1.json ... --observe 32=1.84 --save-chunk tune.json
+    omarchy-cluster serve --nodes A,B,C,D --split 10,10,10,10 --prefill-chunk-from tune.json
+
+`--save-chunk` writes the split and prompt the walls came from and the chunk `best`
+picked (null when chunking does not pay). `serve --prefill-chunk-from` reads it
+and passes `MLX_OMARCHY_PREFILL_CHUNK` to every rank itself, so no two ranks can
+read different values: the chunk, or `off` when the record says not to chunk. It
+refuses, before it stops a running serve or starts a rank, a record measured on a
+different `--split` (the chunk was fitted to that ring's stage times), one it cannot
+read, a serve without `--split`, an engine other than `mlx`, and a
+`MLX_OMARCHY_PREFILL_CHUNK` also given through `--rank-env`. Without the flag nothing
+changes: chunked prefill stays off. It stays opt-in even with a record because the
+record is a model fitted to one measured wall, and a chunk changes the accumulation
+order; compare greedy ids with it off and on once before relying on it.
+
 ### Model families
 
 The MLX engine needs a model mlx-lm can pipeline: the `deepseek_v2`/`v3`,
