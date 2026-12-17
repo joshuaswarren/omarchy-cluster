@@ -26,6 +26,7 @@ WAIT_S = 60
 def _rank_main(rank, barrier, rx, tx, results):
     """One rank: both arms back to back (env unset, then 32), each on a virtual clock that starts at zero."""
     seen = {}
+    overhead_s = float(os.environ.get("RING_TEST_OVERHEAD_S", "0"))  # what every forward pays, whatever its size
     clock = [0.0]  # virtual seconds this rank has spent, or waited for its upstream neighbour
 
     def recv_like(x, *a, **k):
@@ -47,7 +48,7 @@ def _rank_main(rank, barrier, rx, tx, results):
             n = min(step or 2048, len(prompt) - o)
             # through mx.distributed, the attribute _stream rewraps for the request
             h = mx.distributed.recv_like(n, rank + 1) if rx is not None else n
-            clock[0] += STAGE_S * n / len(prompt)
+            clock[0] += overhead_s + STAGE_S * n / len(prompt)
             if tx is not None:
                 mx.distributed.send(h, rank - 1)
         yield SimpleNamespace(text="done")
@@ -58,7 +59,7 @@ def _rank_main(rank, barrier, rx, tx, results):
     try:
         from omarchy_cluster import rank as rank_mod
         out = {}
-        for arm, env in (("off", None), ("chunked", "32")):
+        for arm, env in (("off", None), ("chunked", os.environ.get("RING_TEST_CHUNK", "32"))):
             if env is None:
                 os.environ.pop(ps.CHUNK_ENV, None)
             else:
