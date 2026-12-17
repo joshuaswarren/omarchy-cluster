@@ -8,8 +8,9 @@
 `measure` sends one-token requests, so a request's time is its prefill, and reads the prefill wall the engine reports
 (`timings.prefill_ms`) and the prompt length it counted (`usage.prompt_tokens`). The chunk is set when the ring
 starts, so the label you give is a claim about how it was started. `--verify` checks it on the machine that ran
-`serve`: each stage node's agent reports what its ranks launched with (`GET /v1/rank/status`), and the measure
-refuses a claim the launch envs do not carry. A chunked run's receipt
+`serve`: the gateway must be that serve's own (loopback at serve.json's `gateway_port`), and each stage node's
+agent reports what the pid `serve` recorded launched with (`GET /v1/rank/status`), so a stale record or another
+ring's ranks cannot arm the claim. A chunked run's receipt
 carries the `CHUNK=SECONDS` pair `bench --combine --observe` takes. The receipt never names the gateway.
 
 Offline the probe runs against the real gateway handler fronting a stub engine (tests/test_prefill_probe.py)."""
@@ -20,6 +21,7 @@ import os
 import statistics
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from . import client, prefill_schedule
@@ -64,29 +66,58 @@ def _ask(gateway, prompt, token, timeout):
     return tokens, prefill_ms / 1000.0
 
 
-def _ring_chunks(token, timeout):
-    """The prefill chunk every stage's ranks were launched with, per each node's
-    own launch record (agent GET /v1/rank/status, fed from rank<N>.launch.json).
-    Reads serve.json for the stage -> node map, so it runs where `serve` ran."""
+_LOCAL_GATEWAY_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _ring_chunks(gateway, token, timeout):
+    """The prefill chunk every stage's rank was launched with, per each node's own
+    launch record (agent GET /v1/rank/status, fed from rank<N>.launch.json).
+    Reads serve.json for the stage -> node map, so it runs where `serve` ran.
+    The check is bound to that one ring: the gateway URL must be this host at the
+    recorded gateway_port, and each stage's record is the launch whose pid the
+    serve wrote — a DEAD record or another ring's ranks are not it."""
     try:
         with open(os.path.expanduser("~/.local/state/omarchy-cluster/serve.json")) as f:
-            stages = json.load(f).get("stages", [])
+            state = json.load(f)
     except OSError as e:
         raise ProbeError(f"--verify needs the serve state file: {e}") from None
+    stages = state.get("stages", [])
     if not stages:
         raise ProbeError("--verify found no stages in the serve state file; is the ring up?")
+    try:
+        url = urllib.parse.urlsplit(gateway)
+        host, port = url.hostname, url.port
+    except ValueError:
+        raise ProbeError(f"--verify cannot parse the gateway URL {gateway!r}") from None
+    if host not in _LOCAL_GATEWAY_HOSTS or port != state.get("gateway_port"):
+        raise ProbeError(
+            "--verify checks the ring serve.json describes (its gateway is port %s on this "
+            "host); %r is not that gateway — measure it there, or drop --verify"
+            % (state.get("gateway_port"), gateway))
     seen = []
-    for ip in sorted({s["node"] for s in stages}):
-        req = urllib.request.Request(client.agent_url(ip, 8025, "/v1/rank/status"),
+    for s in stages:
+        ip = s["node"]
+        req = urllib.request.Request(client.agent_url(ip, int(s.get("agent_port", 8025)),
+                                                      "/v1/rank/status"),
                                      headers={"X-Cluster-Token": token})
         try:
             with client.urlopen(req, timeout) as r:
                 launches = json.loads(r.read()).get("launches", [])
         except Exception as e:  # noqa: BLE001 - an unreadable agent fails the check, not silently
             raise ProbeError(f"cannot read rank status from the agent on {ip}: {e}") from None
-        if not launches:
-            raise ProbeError(f"the agent on {ip} reports no launch records; the ring's ranks did not come from it")
-        seen += [prefill_schedule.prefill_chunk(l.get("env") or {}) for l in launches]
+        try:
+            want_pid = int(s["pid"])
+        except (KeyError, TypeError, ValueError):
+            raise ProbeError(
+                f"the stage on {ip} has no recorded pid; the state file predates launch records") from None
+        rec = next((l for l in launches if l.get("pid") == want_pid), None)
+        if rec is None:
+            raise ProbeError(
+                f"the agent on {ip} has no launch record for this ring's pid {want_pid}; "
+                "a stale record or another ring's ranks are not this ring")
+        if not rec.get("alive"):
+            raise ProbeError(f"this ring's rank on {ip} (pid {want_pid}) is dead; the ring is not up")
+        seen.append(prefill_schedule.prefill_chunk(rec.get("env") or {}))
     return seen
 
 
@@ -101,7 +132,7 @@ def measure(gateway, words, runs=5, warmup=1, chunk="off", token=None, timeout=T
         token = cluster_token.read()
     verified = None
     if verify:
-        seen = _ring_chunks(token, timeout)
+        seen = _ring_chunks(gateway, token, timeout)
         if set(seen) != {size}:
             raise ProbeError(
                 "the --chunk %r label does not match the ranks' launch env (%s reads chunk %s)"
