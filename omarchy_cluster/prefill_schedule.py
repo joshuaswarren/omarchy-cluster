@@ -12,10 +12,33 @@ with the chunk) plus the stage's whole-prompt time scaled by t / prompt, so tiny
 interior optimum. A hop costs `hop_s + tokens * hop_token_s`. `closing_hop_s` is the ring's last hop, the final
 stage's output reaching rank 0 for sampling.
 
-It does not change what a rank runs: wiring the schedule into rank.py is a separate change. Run
-`python -m omarchy_cluster.prefill_schedule` for the benchmark table."""
+Opt-in on the ring: MLX_OMARCHY_PREFILL_CHUNK=<N|on|off> on every rank (serve's --rank-env carries it) makes
+rank._stream hand mlx-lm that prefill_step_size, so a prompt crosses the ring N tokens at a time. Off by default:
+a chunk changes the order of the prefill's accumulations, and on a part whose fence cap is already high a small
+chunk costs more in per-chunk syncs than the overlap returns, so pick N from `bench --combine ... --chunk N`
+on the fleet's measured stage reports. `bench.combine(..., chunk=N)` calls `pipeline_estimate`.
 
+Run `python -m omarchy_cluster.prefill_schedule` for the benchmark table."""
+
+import os
+
+CHUNK_ENV = "MLX_OMARCHY_PREFILL_CHUNK"
 DEFAULT_CHUNK = 32
+
+
+def prefill_chunk(env=None):
+    """The prefill chunk the ring is asked for, from the env every rank shares via --rank-env: None (mlx-lm's own
+    step) when unset, empty, 0 or off; DEFAULT_CHUNK for on; else a positive integer. Refuses a value one rank could
+    read differently from another rather than splitting the ring's collectives."""
+    val = (env if env is not None else os.environ).get(CHUNK_ENV, "").strip().lower()
+    if val in ("", "0", "off"):
+        return None
+    if val == "on":
+        return DEFAULT_CHUNK
+    if val.isascii() and val.isdigit():
+        return int(val)
+    raise ValueError("%s=%r is not on, off or a positive token count (set it identically on every rank)"
+                     % (CHUNK_ENV, val))
 
 
 def chunk_sizes(prompt, chunk=DEFAULT_CHUNK):
@@ -74,6 +97,19 @@ def benchmark(stage_s=BENCH_STAGES, prompt=BENCH_PROMPT, chunks=BENCH_CHUNKS, co
                      "speedup": base / r["makespan_s"]})
     return {"prompt": prompt, "stage_s": list(stage_s), "costs": dict(costs), "rows": rows,
             "best_chunk": min(rows, key=lambda r: r["makespan_s"])["chunk"]}
+
+
+def pipeline_estimate(stages, chunk, hop_ms=0.0, chunk_overhead_ms=0.0):
+    """What chunked prefill would do to measured stages: `stages` are bench stage reports of one split (any order),
+    each the time of one forward of `prompt` tokens. The ring runs the highest rank first. A chunk's activations
+    cross each boundary once (hop_ms) and the last stage's output returns to rank 0 once; the hop is a latency, so
+    the estimate is a lower bound for the same reason bench.combine's prefill hop is."""
+    ordered = sorted(stages, key=lambda s: s["rank"], reverse=True)
+    r = compare([s["prefill_s"] for s in ordered], ordered[0]["prompt"], chunk, hop_s=hop_ms / 1000.0,
+                chunk_overhead_s=chunk_overhead_ms / 1000.0, closing_hop_s=hop_ms / 1000.0)
+    return {"chunk": chunk, "chunks": r["chunked"]["chunks"], "prefill_s": r["chunked"]["makespan_s"],
+            "bubble": r["chunked"]["bubble"], "sequential_prefill_s": r["sequential"]["makespan_s"],
+            "speedup": r["speedup"]}
 
 
 def main():

@@ -118,6 +118,34 @@ hidden state - with a group error bounded by half a scale step plus fp16 scale
 rounding. The shared-token gather is bound before the codec installs, so token
 ids always cross the ring as float32.
 
+### Chunked prefill
+
+A prompt crosses the ring one forward at a time: each stage waits for the one
+before it, so with N stages a stage is busy 1/N of the prefill. Cutting the
+prompt into chunks overlaps the stages: stage s works on chunk c while stage
+s+1 works on chunk c-1. With N equal stages and K chunks the prefill falls from N
+stage-times to (N + K - 1) / K of one.
+
+`--rank-env MLX_OMARCHY_PREFILL_CHUNK=<on|N|off>` sets it for every rank
+(`omarchy_cluster/prefill_schedule.py`): `on` is 32 tokens, `N` a token count,
+and the default is off, which leaves mlx-lm's own prefill step alone. A rank
+refuses an unreadable value before it loads its layers, since every rank has to
+forward the same number of tokens at a time. Pass it in the shared `NAME=VALUE`
+form: a per-rank `RANK:NAME=VALUE` that differs between ranks misaligns the
+ring's collectives, and nothing checks for it. It is opt-in because a chunk
+changes the order of the prefill's accumulations, so greedy ids can differ from
+a one-pass prefill, and because each chunk pays its own synchronisation: on a
+part whose fence cap is already high, a small chunk can cost more than the overlap
+returns. Choose the number from measured stages, not by default:
+
+    omarchy-cluster bench --combine R0.json R1.json ... --hop-ms 1 --chunk 32 --chunk-overhead-ms 50
+
+adds a `chunked` object (`prefill_s`, `bubble`, `speedup` against one pass) to the
+combined report. The estimate treats a hop as a latency and a chunk's overhead as
+a constant per stage, so it is a model of the schedule, not a measurement of the
+fleet; `python -m omarchy_cluster.prefill_schedule` prints the sweep on fixed
+synthetic stages.
+
 ### Model families
 
 The MLX engine needs a model mlx-lm can pipeline: the `deepseek_v2`/`v3`,

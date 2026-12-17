@@ -250,6 +250,8 @@ def _sharded_load(model_ref, group, counts=None):
     os.environ.setdefault("MLX_OMARCHY_PIPELINE_PRUNE", "1")
     from . import wire
     wire.wire_dtype()  # refuse an unknown codec before the model loads; every rank must read the same wire format
+    from . import prefill_schedule
+    prefill_schedule.prefill_chunk()  # and an unreadable prefill chunk, for the same reason
     with _deep_tree_frames():
         model, tokenizer = _pipeline_load(model_ref, group, counts)
     import mlx.core as mx
@@ -1070,7 +1072,8 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
     only moves the wait from the GPU to the host."""
     import mlx.core as mx
     from mlx_lm import stream_generate
-    from . import wire
+    from . import prefill_schedule, wire
+    chunk = prefill_schedule.prefill_chunk()  # opt-in, read on every rank; before any ring op is wrapped, so a bad value leaks nothing
     timed_steps = marks is not None  # without marks, only the recv_like host eval below runs
     if marks is None:
         marks = []
@@ -1179,6 +1182,8 @@ def _stream(model, tokenizer, prompt, max_tokens, marks=None, every=1, on_sample
               "sampler": _sampler(sampling, getattr(model, "omarchy_share", None),
                                   getattr(model, "omarchy_follow", False),
                                   getattr(model, "omarchy_follow_sampler", None))}
+    if chunk:
+        kw["prefill_step_size"] = chunk  # one chunk size on every rank: each forward is one collective set
     spec_orig = None
     if spec_step is not None:
         import mlx_lm.generate as _mgen
