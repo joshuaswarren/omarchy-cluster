@@ -14,6 +14,7 @@ the rest from its own model volume when the router picks them
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -489,6 +490,46 @@ def order_by_links(names, links, anchor=None, keep_last=None, anchor_at_end=Fals
     if keep_last:
         chain.append(keep_last)
     return chain
+
+MAX_RING_ORDER_NAMES = 9
+
+
+def ring_bottleneck(links, order):
+    """The weakest link of the closed cycle `order` (last stage sends back to the first): the
+    lowest measured Gb/s over every hop including the closing one, 0.0 for an unmeasured pair."""
+    return min(pair_weight(links, order[i], order[(i + 1) % len(order)])[0] for i in range(len(order)))
+
+
+def ring_hops(links, order):
+    """Measured Gb/s of every hop of the closed cycle `order`, closing hop included, in order."""
+    return [pair_weight(links, order[i], order[(i + 1) % len(order)])[0] for i in range(len(order))]
+
+
+def order_ring_by_links(names, links, anchor=None, keep_last=None, anchor_at_end=False):
+    """Reorder `names` for the ring a pipeline forms: the last stage sends its tokens back to
+    the first, so the ring runs at its slowest hop and the closing hop costs as much as any
+    other. Enumerate the orders of the free stages and keep the one whose closed cycle has the
+    highest weakest hop (ties: highest hop total, then list order), which `order_by_links`
+    cannot do - it chains each stage to its best neighbour and never weighs the hop home.
+    The pinned ends never move, as in `order_by_links`: `anchor` first (the streamed plan's
+    decode tail, rank 0) or last under `anchor_at_end` (the pipeline's decode tail), and
+    `keep_last` (the embedding rank) last. An order that needs an unmeasured hop ranks below
+    every measured one, so a graph that cannot close the ring still yields its best order and
+    the caller rejects it when `pinned_route(links, order[-1], order[0])` is None."""
+    ends = [n for n in (anchor, keep_last) if n]
+    middle = [n for n in names if n not in ends]
+    if len(middle) > MAX_RING_ORDER_NAMES - len(ends):
+        return list(names)
+    fixed_first = None if anchor_at_end else anchor
+    fixed_last = keep_last or (anchor if anchor_at_end else None)
+    best, best_key = None, None
+    for perm in itertools.permutations(middle):  # list order: the first of equal orders wins
+        order = ([fixed_first] if fixed_first else []) + list(perm) + ([fixed_last] if fixed_last else [])
+        hops = ring_hops(links, order)
+        key = (min(hops), sum(hops))
+        if best is None or key > best_key:
+            best, best_key = order, key
+    return best if best is not None else list(names)
 
 
 def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(), max_stages=None, _disk=True):
