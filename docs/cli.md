@@ -15,6 +15,7 @@ Files the tools read and write:
 | `~/.local/state/omarchy-cluster/pins` | the pinned TLS key per node (`address:port sha256`): the only endpoints the token is ever sent to |
 | `~/.local/state/omarchy-cluster/serve.json` | the running serve's stage map; `stop` and `guard` read it |
 | `~/.local/state/omarchy-cluster/ring-hostfile.json` | the ring addresses `serve` resolved for the running ranks |
+| `~/.local/state/omarchy-cluster/rank<N>.launch.json` | one per rank the agent started: model, layers, pid, and the env the rank got (non-secret keys); `GET /v1/rank/status` serves it with liveness |
 | `~/.local/state/omarchy-cluster/gpu-cap.json` | a Vulkan node's measured per-process allocation cap, cached per boot |
 | `~/.local/state/omarchy-cluster/kv/` | the joint engine's slot-save dir and the agent `/v1/kv` root |
 | `~/.local/state/omarchy-cluster/layer-ms.json` | fastest decode ms/layer seen per node |
@@ -107,7 +108,17 @@ route. The pinned route is still the fastest measured decode-eligible one.
 Node table: OS, chip, memory, backend, up-state, IP, pinned routes, with hub
 liveness when `--hub` is given. Routes that carry the flags print `TB` and `RDMA` tags,
 and each pair says whether RDMA is available and why
-not (for example `rdma_ctl status: disabled`).
+not (for example `rdma_ctl status: disabled`). A `ranks:` section follows when any
+node's agent reports a launch record: `GET /v1/rank/status` lists each rank's
+model slice, pid, liveness, and the env the rank process actually got — the keys
+`--rank-env` declared plus the `MLX_`/`HK_`/`BRL_`/`HF_`/`OMARCHY_`/`GGML_`/`PYTHONPATH`
+knobs it inherited or had overridden (chunk size, expert counts) — so a receipt's
+launch claim is checkable on the node that runs it. Keys that look like
+credentials (`TOKEN`, `SECRET`, `PASSW…`, `CREDENTIAL`, `KEY` as a word in the
+name) are never recorded; keep real secrets out of `--rank-env` regardless. The record itself is
+`rank<N>.launch.json` in the state dir, written at start and removed when `stop`
+kills the rank; a rank that exits on its own leaves a `DEAD` row until `stop`
+runs or a new launch of the same rank number overwrites it.
 
 ### `hub [--port 8030]`
 The 1 Hz heartbeat hub agents POST to; answers node liveness. Open `http://HUB:8030/` in

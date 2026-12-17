@@ -369,7 +369,71 @@ def rank_start(req):
         pid = subprocess.Popen(cmd, env=env, cwd=log_dir, stdout=lf,
                                stderr=subprocess.STDOUT,
                                start_new_session=True).pid
+    # The env a rank actually got survives only in its process; the env
+    # dict above is exactly what Popen passed it. Record the slice a
+    # receipt cites — the declared keys plus the MLX_/HK_/BRL_/HF_ knobs,
+    # minus credentials — so /v1/rank/status shows what the rank got, not
+    # what the request asked for.
+    declared = {str(k): str(v) for k, v in (req.get("env") or {}).items()}
+    launch_env = {k: v for k, v in env.items()
+                  if (k.startswith(_LAUNCH_ENV_PREFIXES) or k in declared)
+                  and not _LAUNCH_ENV_SECRET.search(k)}
+    launch = {"rank": int(req["rank"]), "model": req["model"], "layers": req["layers"],
+              "engine_port": int(req.get("engine_port", 8031)), "pid": pid, "log": log,
+              "env": launch_env, "started_at": time.time()}
+    try:
+        path = os.path.join(state_dir, "rank%d.launch.json" % int(req["rank"]))
+        fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".launch-")
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(launch))
+        os.replace(tmp, path)
+    except OSError as e:
+        # Visibility must not fail a launch: the rank is already running.
+        print("rank%d: launch record not written: %s" % (int(req["rank"]), e),
+              file=sys.stderr, flush=True)
     return {"pid": pid, "log": log}
+
+
+_LAUNCH_NAME = re.compile(r"rank\d+\.launch\.json")
+_LAUNCH_ENV_PREFIXES = ("MLX_", "HK_", "BRL_", "HF_", "OMARCHY_", "GGML_", "PYTHONPATH")
+# Credential-looking names, as whole _-separated words, so DEFER_TOKENS and
+# MONKEY pass but HF_TOKEN / OPENAI_API_KEY never reach the record.
+_LAUNCH_ENV_SECRET = re.compile(r"(?:^|_)(?:TOKEN|SECRET|PASSW[A-Z]*|CREDENTIALS?|KEY)(?:_|$)")
+
+
+def _launch_records():
+    d = os.path.expanduser("~/.local/state/omarchy-cluster")
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        if not _LAUNCH_NAME.fullmatch(name):
+            continue
+        try:
+            with open(os.path.join(d, name)) as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            continue  # a torn write or a foreign file is not a launch record
+        if (isinstance(rec, dict)
+                and isinstance(rec.get("rank"), int)
+                and isinstance(rec.get("pid"), int)):
+            out.append(rec)
+    return out
+
+
+def rank_status():
+    """Launch records for every rank this agent started, with liveness:
+    which stage of a live ring holds which model slice and chunk env."""
+    out = []
+    for rec in _launch_records():
+        try:
+            rec["alive"] = bool(_session_pids(int(rec["pid"])))
+        except (KeyError, TypeError, ValueError):
+            rec["alive"] = False
+        out.append(rec)
+    return {"launches": out}
 
 
 def _session_pids(sid):
@@ -478,6 +542,13 @@ def rank_stop(req):
     import signal
     import time as _time
     pid = int(req["pid"])
+    d = os.path.expanduser("~/.local/state/omarchy-cluster")
+    for rec in _launch_records():
+        if rec.get("pid") == pid:
+            try:
+                os.remove(os.path.join(d, "rank%d.launch.json" % int(rec["rank"])))
+            except (KeyError, TypeError, ValueError, OSError):
+                pass
     pids = _session_pids(pid)
     if not pids:
         return {"stopped": pid, "escalated": False, "ports_swept": []}
@@ -629,6 +700,8 @@ class Handler(BaseHTTPRequestHandler):
             f["heartbeat_seq"] = self.agent.hb.seq
             f["heartbeat_age_s"] = round(self.agent.hb.age(), 3)
             return self._json(200, f)
+        if self.path == "/v1/rank/status":
+            return self._json(200, rank_status())
         if self.path.startswith("/v1/kv"):
             query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query,
                                              keep_blank_values=True)
