@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import client, facts, roce_transport
+from . import agent, client, facts, roce_transport
 
 KV_DIR = os.path.expanduser("~/.local/state/omarchy-cluster/kv")
 PREFILL_N_PREDICT = 1  # warm the slot; this one token is dropped by prefix reuse on decode
@@ -114,6 +114,39 @@ def _agent_push(ip, port, name, src, timeout=600):
         raise JointError("transport", "agent wrote %s of %d bytes for %s"
                          % (reply.get("bytes"), size, name))
     return size
+
+
+def _agent_kv_list(ip, port, timeout=10):
+    """GET /v1/kv with no name on a node agent: the slot files that node holds."""
+    url = client.agent_url(ip, port, "/v1/kv")
+    req = urllib.request.Request(url, headers=client._headers())
+    with client.urlopen(req, timeout) as r:
+        return json.loads(r.read()).get("kv", [])
+
+
+def kv_list(kv, timeout=10):
+    """The slot files at a kv endpoint: a LocalKv reads its dir directly,
+    an AgentKv asks the node's agent."""
+    if isinstance(kv, LocalKv):
+        return agent.kv_list_dir(kv.path)
+    return _agent_kv_list(kv.ip, kv.port, timeout)
+
+
+def kv_inventory(cfg, timeout=10):
+    """Non-coherent KV visibility: which slot files each side of the joint
+    handoff holds. A side that cannot be reached reports its error instead of
+    hiding the other side's listing."""
+    out = {}
+    for side, label in (("prefill_kv", "prefill"), ("decode_kv", "decode")):
+        kv = cfg.get(side)
+        if kv is None:
+            out[label] = {"error": "no kv endpoint"}
+            continue
+        try:
+            out[label] = {"kv": kv_list(kv, timeout)}
+        except Exception as e:  # noqa: BLE001 - visibility reports, never fails
+            out[label] = {"error": str(e)}
+    return out
 
 
 def transport_kv(name, src, dst, timeout=600):
@@ -361,6 +394,8 @@ class JointHandler(BaseHTTPRequestHandler):
         if self.path == "/health":
             return self._json(200 if healthy(self.cfg) else 503,
                               {"ok": healthy(self.cfg)})
+        if self.path == "/kv":
+            return self._json(200, kv_inventory(self.cfg))
         if self.path == "/status":
             return self._json(200, {"engine": "joint",
                                     "prefill": self.cfg["prefill_url"],

@@ -63,7 +63,11 @@ client            gateway :8020          joint engine :8031        prefill llama
      basenames matching `[A-Za-z0-9._-]{1,128}` under `~/.local/state/omarchy-cluster/kv` (no
      traversal), writes via `mkstemp`+`rename` (a reader never sees half a file), and is under the
      same `_authed` cluster-token check as every agent route. Bytes and seconds feed
-     `telemetry.kv_bytes`, `phases.transfer_ms`, `lan_mbps`.
+     `telemetry.kv_bytes`, `phases.transfer_ms`, `lan_mbps`. Visibility over the non-coherent
+     state: `GET /v1/kv` with no `name` returns the node's own slot files (`kv_list_dir`: name,
+     bytes, mtime — in-flight `.kv-*` writes and dotfiles hidden), and `GET /kv` on the joint
+     engine aggregates both sides through `kv_inventory` (LocalKv reads its dir, AgentKv asks the
+     node's agent; an unreachable side reports its error instead of hiding the other).
    - **restore** — `POST {decode_url}/slots/<slot>?action=restore` loads the file on the decode
      host's server.
    - **decode** — `POST {decode_url}/completion` with the same full prompt on the same slot:

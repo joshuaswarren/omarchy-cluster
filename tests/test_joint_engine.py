@@ -229,3 +229,54 @@ def test_serve_joint_requires_prefill_args(missing, monkeypatch, tmp_path):
     setattr(args, missing, None)
     with pytest.raises(SystemExit):
         cli._serve_joint(args)
+
+
+def test_kv_inventory_lists_local_and_agent_sides(tmp_path, monkeypatch):
+    pre = tmp_path / "pre"
+    dec = tmp_path / "dec"
+    pre.mkdir()
+    dec.mkdir()
+    (pre / "joint-kv.bin").write_bytes(b"x" * 5)
+    monkeypatch.setattr(je, "_agent_kv_list",
+                        lambda ip, port, timeout=10: [{"name": "remote.bin", "bytes": 9, "mtime_s": 1.0}])
+    inv = je.kv_inventory({"prefill_kv": je.LocalKv(str(pre)),
+                           "decode_kv": je.AgentKv("10.0.0.9", 8025)})
+    assert [r["name"] for r in inv["prefill"]["kv"]] == ["joint-kv.bin"]
+    assert [r["name"] for r in inv["decode"]["kv"]] == ["remote.bin"]
+
+
+def test_kv_inventory_reports_an_unreachable_side_not_hiding_the_other(tmp_path, monkeypatch):
+    pre = tmp_path / "pre"
+    pre.mkdir()
+    (pre / "a.bin").write_bytes(b"a")
+
+    def boom(ip, port, timeout=10):
+        raise OSError("no route")
+
+    monkeypatch.setattr(je, "_agent_kv_list", boom)
+    inv = je.kv_inventory({"prefill_kv": je.LocalKv(str(pre)),
+                           "decode_kv": je.AgentKv("10.0.0.9", 8025)})
+    assert inv["prefill"]["kv"][0]["name"] == "a.bin"
+    assert "no route" in inv["decode"]["error"]
+
+
+def test_joint_handler_get_kv_reports_the_inventory(tmp_path):
+    """GET /kv on the joint engine shows the non-coherent slot files each side holds."""
+    from http.server import ThreadingHTTPServer
+    pre = tmp_path / "pre"
+    pre.mkdir()
+    (pre / "joint-kv.bin").write_bytes(b"x" * 3)
+    je.JointHandler.cfg = {"prefill_kv": je.LocalKv(str(pre)),
+                           "decode_kv": je.LocalKv(str(tmp_path / "dec"))}
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), je.JointHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/kv" % srv.server_port,
+                                    timeout=10) as r:
+            inv = json.loads(r.read())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        je.JointHandler.cfg = None
+    assert [r["name"] for r in inv["prefill"]["kv"]] == ["joint-kv.bin"]
+    assert inv["decode"]["kv"] == []

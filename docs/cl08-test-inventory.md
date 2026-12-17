@@ -12,8 +12,8 @@ not parametrized expansions. Suite total: 532.
 
 | file | tests | stands in for | what it covers |
 |---|---|---|---|
-| `tests/test_joint_engine.py` | 11 | two fake llama-servers (Spark prefill / Mac decode) + slot-save dirs | 5-phase happy path in order; all 8 telemetry keys; prefill error propagates; missing `--slot-save-path` named; missing restore file; LAN transport counted; requests serialized under the module lock; sampling fields reach both servers; dual `/health`; `serve joint` CLI spawns decode then engine; required-arg exits |
-| `tests/test_agent_kv.py` | 12 | in-process agent `Handler` + tmp KV dir | `/v1/kv` basename validation (traversal refused), streamed PUT with rename, short-body refusal (400, nothing written), GET roundtrip, missing file 404, token required, `_agent_push` byte-count checks |
+| `tests/test_joint_engine.py` | 14 | two fake llama-servers (Spark prefill / Mac decode) + slot-save dirs | 5-phase happy path in order; all 8 telemetry keys; prefill error propagates; missing `--slot-save-path` named; missing restore file; LAN transport counted; requests serialized under the module lock; sampling fields reach both servers; dual `/health`; `serve joint` CLI spawns decode then engine; required-arg exits; `kv_inventory` per-side visibility (agent endpoint, unreachable side reports an error), `GET /kv` on the joint handler |
+| `tests/test_agent_kv.py` | 17 | in-process agent `Handler` + tmp KV dir | `/v1/kv` basename validation (traversal refused), streamed PUT with rename, short-body refusal (400, nothing written), GET roundtrip, missing file 404, token required, `_agent_push` byte-count checks, `kv_list_dir` visibility (temps/dotfiles/bad names hidden, missing dir empty), no-name GET listing |
 | `tests/test_llamacpp.py` | 37 | fake llama-server (`/completion`, `/health`, model files) | the plain llamacpp engine's request path the joint engine reuses: completion routing, health, sampling, spawn, `--slot-save-path` wiring |
 | `tests/test_gateway.py` | 30 | fake engine + in-process gateway | the `/generate` contract the joint engine answers unchanged |
 
