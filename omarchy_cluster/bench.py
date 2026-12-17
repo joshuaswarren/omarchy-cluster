@@ -23,12 +23,14 @@ STAGE_KEYS = ("prompt", "decode")
 EXCHANGES_PER_BOUNDARY = 3
 
 
-def combine(stages, hop_ms=0.0, chunk=None, chunk_overhead_ms=0.0):
+def combine(stages, hop_ms=0.0, chunk=None, chunk_overhead_ms=0.0, observed=None):
     """The pipeline's numbers from one report per rank of one split (any order; rank 0 runs the last layers).
     hop_ms is one exchange's latency between two nodes; a prompt's activations cost more than that to move, so the
     prefill hop is a lower bound. With `chunk` (tokens) the result also carries `chunked`: the prefill estimated for
     that chunk size overlapped across the stages (prefill_schedule.pipeline_estimate), `chunk_overhead_ms` being what
-    each stage pays per chunk."""
+    each stage pays per chunk. With `observed`, (chunk, measured prefill wall in seconds) pairs from the live ring, it
+    carries `autotune`: the per-chunk overhead fitted from them and the chunk size that fit favours
+    (prefill_schedule.pipeline_autotune)."""
     splits = {tuple(s.get("split") or ()) for s in stages}
     if len(splits) != 1 or not next(iter(splits)):
         raise ValueError("stage reports must come from one model split (bench --model --split), got %s" % splits)
@@ -51,6 +53,9 @@ def combine(stages, hop_ms=0.0, chunk=None, chunk_overhead_ms=0.0):
     if chunk:
         from .prefill_schedule import pipeline_estimate
         out["chunked"] = pipeline_estimate(stages, chunk, hop_ms, chunk_overhead_ms)
+    if observed:
+        from .prefill_schedule import pipeline_autotune
+        out["autotune"] = pipeline_autotune(stages, observed, hop_ms)
     return out
 
 

@@ -18,12 +18,18 @@ a chunk changes the order of the prefill's accumulations, and on a part whose fe
 chunk costs more in per-chunk syncs than the overlap returns, so pick N from `bench --combine ... --chunk N`
 on the fleet's measured stage reports. `bench.combine(..., chunk=N)` calls `pipeline_estimate`.
 
+The per-chunk overhead is the one number the stage reports cannot give, so `autotune` fits it from measured walls
+of the ring at known chunk sizes (`bench --combine ... --observe CHUNK=SECONDS`) and picks the chunk from that.
+
 Run `python -m omarchy_cluster.prefill_schedule` for the benchmark table."""
 
+import math
 import os
+import statistics
 
 CHUNK_ENV = "MLX_OMARCHY_PREFILL_CHUNK"
 DEFAULT_CHUNK = 32
+MIN_SPEEDUP = 1.05  # chunk only for at least this gain over the one-pass prefill; below it the numerics are not worth it
 
 
 def prefill_chunk(env=None):
@@ -97,6 +103,112 @@ def benchmark(stage_s=BENCH_STAGES, prompt=BENCH_PROMPT, chunks=BENCH_CHUNKS, co
                      "speedup": base / r["makespan_s"]})
     return {"prompt": prompt, "stage_s": list(stage_s), "costs": dict(costs), "rows": rows,
             "best_chunk": min(rows, key=lambda r: r["makespan_s"])["chunk"]}
+
+
+def candidate_chunks(prompt):
+    """The chunk sizes the autotune weighs: powers of two from 8 up to just under the prompt, then the whole prompt
+    (the one-pass prefill, so 'do not chunk' is always an option)."""
+    if prompt < 1:
+        raise ValueError("prompt needs at least one token, got %r" % (prompt,))
+    sizes = []
+    c = 8
+    while c < prompt:
+        sizes.append(c)
+        c *= 2
+    return sizes + [prompt]
+
+
+def parse_observation(text):
+    """`CHUNK=SECONDS` -> (tokens, seconds): one measured prefill wall of the ring at a known chunk size."""
+    chunk, sep, seconds = text.partition("=")
+    try:
+        if not sep:
+            raise ValueError
+        obs = (int(chunk), float(seconds))
+    except ValueError:
+        raise ValueError("observation %r is not CHUNK=SECONDS (a token count, then the measured prefill wall)"
+                         % text) from None
+    if obs[0] < 1 or not math.isfinite(obs[1]) or obs[1] <= 0:
+        raise ValueError("observation %r needs a positive chunk and a positive finite wall" % text)
+    return obs
+
+
+def fit_chunk_overhead(stage_s, prompt, observations, hop_s=0.0, hop_token_s=0.0, closing_hop_s=0.0):
+    """What every forward pays whatever its size, from measured walls. `observations` are (chunk, wall_s) pairs: the
+    ring's measured prefill at that chunk size, on the stages `stage_s` (a bench report's prefill_s each). A stage
+    report is one forward, so it already holds that fixed cost once: a chunk of t tokens costs
+    `o + (stage - o) * t / prompt`, which is what this inverts (simulate adds the overhead on top of the full
+    proportional share, so it would count it twice here). The makespan grows with o, so each wall is inverted by
+    bisection; with several observations the median wins and `spread_s` is how far apart the fits were (a large
+    spread means the model is missing a cost). A wall outside what the model can express clamps (to 0, or to the
+    smallest stage's whole time) and sets `clamped`. A one-pass wall (chunk >= prompt) is refused: it is the sum of
+    the stage reports whatever o is, so it cannot tell the fixed cost from the rest. A hop left out of the costs is
+    booked as overhead, so give the hops you know."""
+    if not stage_s or min(stage_s) < 0 or prompt < 1 or not observations:
+        raise ValueError("need stages, a positive prompt and at least one observation")
+    costs = {"hop_s": hop_s, "hop_token_s": hop_token_s, "closing_hop_s": closing_hop_s}
+    fits, clamped = [], False
+    for chunk, wall in observations:
+        if chunk < 1 or not math.isfinite(wall) or wall <= 0:
+            raise ValueError("observation (%r, %r) needs a positive chunk and a positive finite wall" % (chunk, wall))
+        if chunk >= prompt:
+            raise ValueError("a one-pass wall (chunk %d >= prompt %d) cannot identify the per-chunk cost; "
+                             "observe a chunked run" % (chunk, prompt))
+
+        def makespan(o, chunk=chunk):
+            return simulate([s - o for s in stage_s], prompt, chunk, chunk_overhead_s=o, **costs)["makespan_s"]
+
+        lo, hi = 0.0, min(stage_s)  # o cannot exceed the smallest stage's whole time
+        if wall <= makespan(lo) or wall >= makespan(hi):
+            fits.append(lo if wall <= makespan(lo) else hi)
+            clamped = True
+            continue
+        for _ in range(64):
+            mid = (lo + hi) / 2.0
+            lo, hi = (mid, hi) if makespan(mid) < wall else (lo, mid)
+        fits.append((lo + hi) / 2.0)
+    return {"chunk_overhead_s": statistics.median(fits), "spread_s": max(fits) - min(fits), "clamped": clamped,
+            "n": len(fits)}
+
+
+def best_chunk(stage_s, prompt, chunks=None, min_speedup=MIN_SPEEDUP, **costs):
+    """The chunk size with the shortest modelled prefill among `chunks` (default candidate_chunks), ties to the
+    larger chunk (fewer syncs). Unless it beats the one-pass prefill by `min_speedup` the answer is the one-pass
+    prefill itself (chunk == prompt, chunked False): a small gain is not worth changing the accumulation order."""
+    sizes = sorted(set(chunks if chunks is not None else candidate_chunks(prompt)))
+    if not sizes or sizes[0] < 1 or min_speedup < 1.0:
+        raise ValueError("need at least one positive chunk size and a min_speedup of at least 1")
+    sequential = simulate(stage_s, prompt, prompt, **costs)["makespan_s"]
+    rows = []
+    for chunk in sizes:
+        r = simulate(stage_s, prompt, chunk, **costs)
+        rows.append({"chunk": chunk, "chunks": r["chunks"], "makespan_s": r["makespan_s"], "bubble": r["bubble"],
+                     "speedup": sequential / r["makespan_s"]})
+    shortest = min(r["makespan_s"] for r in rows)
+    best = max((r for r in rows if r["makespan_s"] <= shortest * (1.0 + 1e-9)), key=lambda r: r["chunk"])
+    if best["speedup"] < min_speedup or best["chunk"] >= prompt:
+        best = {"chunk": prompt, "chunks": 1, "makespan_s": sequential,
+                "bubble": simulate(stage_s, prompt, prompt, **costs)["bubble"], "speedup": 1.0}
+    return {"chunk": best["chunk"], "chunked": best["chunk"] < prompt, "makespan_s": best["makespan_s"],
+            "sequential_s": sequential, "speedup": best["speedup"], "bubble": best["bubble"], "rows": rows}
+
+
+def autotune(stage_s, prompt, observations, chunks=None, min_speedup=MIN_SPEEDUP, hop_s=0.0, hop_token_s=0.0,
+             closing_hop_s=0.0):
+    """Fit the per-forward overhead from the measured walls, then pick the chunk size for it. The stage times the
+    pick runs on have that overhead taken out (they hold it once), so its one-pass prefill is the stage sum."""
+    fit = fit_chunk_overhead(stage_s, prompt, observations, hop_s, hop_token_s, closing_hop_s)
+    o = fit["chunk_overhead_s"]
+    best = best_chunk([s - o for s in stage_s], prompt, chunks, min_speedup, hop_s=hop_s, hop_token_s=hop_token_s,
+                      chunk_overhead_s=o, closing_hop_s=closing_hop_s)
+    return {"fit": fit, "best": best}
+
+
+def pipeline_autotune(stages, observations, hop_ms=0.0):
+    """`autotune` on bench stage reports of one split (any order), the way pipeline_estimate reads them."""
+    ordered = sorted(stages, key=lambda s: s["rank"], reverse=True)
+    return autotune([s["prefill_s"] for s in ordered], ordered[0]["prompt"], observations, hop_s=hop_ms / 1000.0,
+                    closing_hop_s=hop_ms / 1000.0)
 
 
 def pipeline_estimate(stages, chunk, hop_ms=0.0, chunk_overhead_ms=0.0):

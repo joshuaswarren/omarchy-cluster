@@ -146,6 +146,25 @@ a constant per stage, so it is a model of the schedule, not a measurement of the
 fleet; `python -m omarchy_cluster.prefill_schedule` prints the sweep on fixed
 synthetic stages.
 
+The overhead is the one number the stage reports cannot give. Measure it instead of
+guessing it: run the ring once with `MLX_OMARCHY_PREFILL_CHUNK=N` (any N below the
+prompt) and give the prefill wall you measured, in seconds, to the same command:
+
+    omarchy-cluster bench --combine R0.json R1.json ... --hop-ms 1 --observe 32=1.84
+
+`--observe` (repeatable) adds an `autotune` object: `fit` is what every forward pays
+whatever its size (`chunk_overhead_s`, with `spread_s` when you gave several walls,
+and `clamped` when a wall was outside what the model can express), and `best` is the
+chunk size with the shortest modelled prefill among 8, 16, 32 ... and the whole
+prompt, with its `speedup` over the one-pass prefill. A stage report is one forward
+and already holds that fixed cost once, so the fit takes it out of the stage time
+before it scales a chunk (`--chunk-overhead-ms` does not: it adds the cost on top).
+The answer is the one-pass prefill, `chunked` false, unless chunking is at least 5%
+faster, because a chunk changes the accumulation order. A one-pass wall is refused:
+it is the sum of the stage reports whatever the overhead is. The wall must be the
+ring's prefill to the first token on the same prompt length the stage reports used;
+a hop left out of `--hop-ms` is booked as overhead.
+
 ### Model families
 
 The MLX engine needs a model mlx-lm can pipeline: the `deepseek_v2`/`v3`,
