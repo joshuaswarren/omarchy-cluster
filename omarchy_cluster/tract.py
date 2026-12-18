@@ -46,9 +46,11 @@ transport can stand in across hosts. The only assumption is the paper's:
 plain loads/stores plus explicit flush operations, no atomics, no coherence.
 """
 
+import hashlib
 import mmap
 import os
 import struct
+import tempfile
 import threading
 import time
 
@@ -220,6 +222,29 @@ class Region:
         header = struct.pack(_HEADER_FMT, _MAGIC, n_nodes, n_groups,
                              n_chunks, chunk_size, n_dir)
         mem.device_write(0, header + bytes(CACHELINE - len(header)))
+        return reg
+
+    @classmethod
+    def open(cls, path):
+        """Attach to a region file another host created. The layout comes
+        from the on-disk header so every mapper computes identical offsets."""
+        with open(path, "rb") as f:
+            hdr = f.read(CACHELINE)
+        if len(hdr) < struct.calcsize(_HEADER_FMT):
+            raise TractUnavailable("short region header in %s" % path)
+        magic, n_nodes, n_groups, n_chunks, chunk_size, n_dir = \
+            struct.unpack(_HEADER_FMT, hdr[:struct.calcsize(_HEADER_FMT)])
+        if magic != _MAGIC:
+            raise TractUnavailable("bad region magic in %s" % path)
+        reg = cls(NonCoherentMemory(bytearray(CACHELINE), n_nodes),
+                  n_nodes, n_groups, n_chunks, chunk_size, n_dir)
+        if os.path.getsize(path) < reg.total:
+            raise TractUnavailable("region file %s smaller than layout" % path)
+        f = open(path, "r+b")
+        buf = mmap.mmap(f.fileno(), 0)
+        reg = cls(NonCoherentMemory(buf, n_nodes), n_nodes, n_groups,
+                  n_chunks, chunk_size, n_dir)
+        reg._file = f
         return reg
 
     def group_off(self, g):
@@ -408,6 +433,316 @@ class lock_guard:
 
 ALLOC_LOCK_ID = 0
 DIR_LOCK_ID = 1
+KV_LOCK_ID = 4  # serializes kv_publish/kv_evict (one writer at a time)
+
+
+class TractUnavailable(Exception):
+    """The region cannot serve the operation: no manager grant (timeout),
+    a corrupt or truncated object, or a full region. Callers with a file
+    path fall back to it; callers that are region-only surface the error."""
+
+
+def open_or_create(path, n_nodes, mib=64, chunk_size=1 << 20, n_dir=256,
+                   n_groups=1):
+    """Attach to an existing region file, or create it when it does not
+    exist or carries no valid header. Region params must be identical on
+    every host that maps the file, so peers should pass the same args."""
+    try:
+        return Region.open(path)
+    except (OSError, TractUnavailable):
+        n_chunks = max(8, (mib << 20) // chunk_size)
+        return Region.create(path, n_nodes, n_groups, n_chunks, chunk_size,
+                             n_dir)
+
+
+_KVH_MAGIC = b"KVH1"
+_KVH_FMT = "<4sQII32sQ"  # magic, size, n_chunks, mtime_s, sha256, next_off
+_KVH_SIZE = struct.calcsize(_KVH_FMT)
+assert _KVH_SIZE <= CACHELINE
+_KV_NAME_MAX = 39  # object names live in the 40-byte directory slot
+
+
+def _kv_ids_per_header(chunk_size):
+    return (chunk_size - CACHELINE) // 4
+
+
+def _kv_read_header(mem, k, off):
+    raw = mem.fp_read(k, off, CACHELINE)
+    magic, size, nch, mt, sha, nxt = struct.unpack(_KVH_FMT, raw[:_KVH_SIZE])
+    if magic != _KVH_MAGIC:
+        raise TractUnavailable("bad object header at off %d" % off)
+    return size, nch, mt, sha.hex(), nxt
+
+
+def _kv_write_headers(mem, k, reg, hdrs, ids, size, sha, mtime):
+    n_per = _kv_ids_per_header(reg.chunk_size)
+    for hi, hc in enumerate(hdrs):
+        part = ids[hi * n_per:(hi + 1) * n_per]
+        nxt = reg.chunk_off(hdrs[hi + 1]) if hi + 1 < len(hdrs) else 0
+        hdr = struct.pack(_KVH_FMT, _KVH_MAGIC, size, len(ids), int(mtime),
+                          bytes.fromhex(sha), nxt)
+        hdr += bytes(CACHELINE - len(hdr))
+        if part:
+            hdr += struct.pack("<%dI" % len(part), *part)
+        mem.fp_write(k, reg.chunk_off(hc),
+                     hdr + bytes(reg.chunk_size - len(hdr)))
+
+
+def _kv_read_object_index(mem, k, reg, first_off):
+    """Walk the header chain: (chunk ids, sha256, size, mtime_s)."""
+    size, nch, mt, sha, off = _kv_read_header(mem, k, first_off)
+    ids = []
+    n_per = _kv_ids_per_header(reg.chunk_size)
+    cur = first_off
+    while len(ids) < nch:
+        body = mem.fp_read(k, cur + CACHELINE, n_per * 4)
+        take = min(n_per, nch - len(ids))
+        ids += list(struct.unpack("<%dI" % take, body[:4 * take]))
+        if len(ids) >= nch:
+            break
+        if not off:
+            raise TractUnavailable("header chain ended at %d of %d chunks"
+                                   % (len(ids), nch))
+        cur = off
+        _, _, _, _, off = _kv_read_header(mem, k, cur)
+        # the next header's `next` field was just read into `off`
+    return ids[:nch], sha, size, mt
+
+
+def _kv_free_object(reg, node, alloc, first_off):
+    mem, k = reg.mem, node.id
+    try:
+        size, nch, mt, sha, nxt = _kv_read_header(mem, k, first_off)
+        ids, _, _, _ = _kv_read_object_index(mem, k, reg, first_off)
+        hdrs = [first_off]
+        while nxt:
+            hdrs.append(nxt)
+            _, _, _, _, nxt = _kv_read_header(mem, k, nxt)
+    except TractUnavailable:
+        return  # a half-published object leaks its chunks rather than freeing live ones
+    for cid in ids:
+        alloc.free(cid)
+    for h in hdrs:
+        alloc.free((h - reg.chunks_off) // reg.chunk_size)
+
+
+def _dir_find(mem, k, reg, name):
+    """(slot, off, size) for name, or (slot, 0, 0) for the first free slot."""
+    nb = name.encode()[:_KV_NAME_MAX]
+    free = None
+    for s in range(reg.n_dir):
+        cur = mem.fp_read(k, reg.dir_slot_off(s), _DIR_ENTRY_SIZE)
+        nm, off, ln, _ = struct.unpack(_DIR_ENTRY_FMT, cur)
+        nm = nm.split(b"\x00", 1)[0]
+        if nm == nb and nm != b"":
+            return s, off, ln
+        if nm == b"" and free is None:
+            free = s
+    return free, 0, 0
+
+
+def kv_publish(reg, node, name, data):
+    """Publish `data` under `name` into the region.
+
+    The whole publish runs under the KV lock (XW): chunk allocation,
+    FP payload writes, headers, then the directory swap under the DIR
+    lock. The header lands after every payload line is flushed, so a
+    reader that sees the new directory entry sees a complete object.
+    Returns the sha256 of the bytes stored - the same digest a #263-style
+    transport parity check carries. Re-publishing a name replaces it; the
+    old object's chunks are freed (an in-flight fetch of it then fails
+    its digest check and retries onto the new object)."""
+    return _kv_publish_stream(reg, node, name, [data], len(data))
+
+
+def kv_publish_file(reg, node, name, path):
+    """Publish a slot file's bytes without loading them into memory:
+    the stream is hashed and flushed one region chunk at a time."""
+    def gen():
+        with open(path, "rb") as f:
+            while True:
+                blk = f.read(reg.chunk_size)
+                if not blk:
+                    break
+                yield blk
+    return _kv_publish_stream(reg, node, name, gen(),
+                              os.path.getsize(path))
+
+
+def _kv_publish_stream(reg, node, name, blocks, nbytes):
+    if len(name.encode()) > _KV_NAME_MAX:
+        raise ValueError("kv name %r exceeds %d bytes" % (name, _KV_NAME_MAX))
+    mem, k, cs = reg.mem, node.id, reg.chunk_size
+    alloc = ChunkAllocator(reg, node)
+    need = (nbytes + cs - 1) // cs if nbytes else 0
+    n_per = _kv_ids_per_header(cs)
+    n_hdr = max(1, (need + n_per - 1) // n_per)
+    try:
+        with lock_guard(node, KV_LOCK_ID):
+            ids, hdrs = [], []
+            try:
+                for _ in range(need):
+                    ids.append(alloc.allocate())
+                for _ in range(n_hdr):
+                    hdrs.append(alloc.allocate())
+            except MemoryError as e:
+                raise TractUnavailable("region full: %s" % e)
+            digest = hashlib.sha256()
+            buf = bytearray()
+            w = 0
+            try:
+                for blk in blocks:
+                    buf += blk
+                    while len(buf) >= cs and w < need:
+                        digest.update(buf[:cs])
+                        mem.fp_write(k, reg.chunk_off(ids[w]),
+                                     bytes(buf[:cs]))
+                        del buf[:cs]
+                        w += 1
+                if buf and w < need:
+                    digest.update(buf)
+                    mem.fp_write(k, reg.chunk_off(ids[w]), bytes(buf))
+                    w += 1
+                if w != need:
+                    raise TractUnavailable("stream wrote %d of %d chunks"
+                                           % (w, need))
+            except Exception:
+                for cid in ids + hdrs:
+                    alloc.free(cid)
+                raise
+            sha = digest.hexdigest()
+            _kv_write_headers(mem, k, reg, hdrs, ids, nbytes, sha, time.time())
+            with lock_guard(node, DIR_LOCK_ID):
+                old = _kv_dir_swap(reg, node, name,
+                                   reg.chunk_off(hdrs[0]), nbytes)
+            if old:
+                _kv_free_object(reg, node, alloc, old)
+        return sha
+    except TimeoutError as e:
+        raise TractUnavailable(str(e))
+
+
+def _kv_dir_swap(reg, node, name, hdr_off, nbytes):
+    """Write name -> (hdr_off, nbytes) into the directory under the DIR
+    lock the caller already holds. Returns the evicted header offset."""
+    ent = struct.pack(_DIR_ENTRY_FMT, name.encode()[:_KV_NAME_MAX], hdr_off,
+                      nbytes, 0)
+    slot, old, _ = _dir_find(reg.mem, node.id, reg, name)
+    if slot is None:
+        raise TractUnavailable("object directory full")
+    reg.mem.fp_write(node.id, reg.dir_slot_off(slot), ent)
+    return old
+
+
+def _kv_find(reg, node, name):
+    slot, off, size = _dir_find(reg.mem, node.id, reg, name)
+    if not off:
+        raise KeyError(name)
+    return off, size
+
+
+def kv_fetch(reg, node, name, retries=1):
+    """Fetch the object published under `name`, digest-verified.
+
+    Readers take only the DIR lock for the lookup; the payload itself is
+    immutable once its header lands, so no KV lock is held. A torn read
+    (a republish freeing the old object mid-fetch) is caught by the
+    sha256 and retried once onto the new object."""
+    for attempt in range(retries + 1):
+        try:
+            with lock_guard(node, DIR_LOCK_ID):
+                hdr_off, _size = _kv_find(reg, node, name)
+            ids, sha, size, _mt = _kv_read_object_index(reg.mem, node.id,
+                                                      reg, hdr_off)
+            mem, cs = reg.mem, reg.chunk_size
+            out = bytearray()
+            for cid in ids:
+                out += mem.fp_read(node.id, reg.chunk_off(cid), cs)
+            data = bytes(out[:size])
+            if hashlib.sha256(data).hexdigest() == sha:
+                return data
+        except TimeoutError as e:
+            raise TractUnavailable(str(e))
+    raise TractUnavailable("digest mismatch fetching %r" % name)
+
+
+def kv_fetch_file(reg, node, name, dest, retries=1):
+    """Stream-fetch into a file: chunks flow to a temp next to `dest`,
+    the sha256 is checked before the rename publishes the file, and a
+    mismatched attempt is deleted and retried once. Returns
+    (bytes, sha256) of the verified object."""
+    for attempt in range(retries + 1):
+        try:
+            with lock_guard(node, DIR_LOCK_ID):
+                hdr_off, _size = _kv_find(reg, node, name)
+            ids, sha, size, _mt = _kv_read_object_index(reg.mem, node.id,
+                                                      reg, hdr_off)
+            mem, cs = reg.mem, reg.chunk_size
+            digest = hashlib.sha256()
+            left = size
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dest) or ".")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    for cid in ids:
+                        blk = mem.fp_read(node.id, reg.chunk_off(cid), cs)
+                        blk = blk[:left]
+                        left -= len(blk)
+                        f.write(blk)
+                        digest.update(blk)
+                if digest.hexdigest() == sha:
+                    os.replace(tmp, dest)
+                    return size, sha
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+        except TimeoutError as e:
+            raise TractUnavailable(str(e))
+    raise TractUnavailable("digest mismatch fetching %r" % name)
+
+
+def kv_list(reg, node):
+    """Directory-backed inventory: one row per published object,
+    {name, bytes, mtime_s} - the same shape kv_list_dir returns."""
+    out = []
+    mem, k = reg.mem, node.id
+    try:
+        with lock_guard(node, DIR_LOCK_ID):
+            entries = []
+            for s in range(reg.n_dir):
+                cur = mem.fp_read(k, reg.dir_slot_off(s), _DIR_ENTRY_SIZE)
+                nm, off, ln, _ = struct.unpack(_DIR_ENTRY_FMT, cur)
+                nm = nm.split(b"\x00", 1)[0]
+                if nm != b"" and off:
+                    entries.append((nm.decode(), off, ln))
+        for nm, off, ln in entries:
+            try:
+                size, nch, mt, _sha, _ = _kv_read_header(mem, k, off)
+                out.append({"name": nm, "bytes": int(size),
+                            "mtime_s": int(mt), "via": "tract"})
+            except TractUnavailable:
+                out.append({"name": nm, "bytes": int(ln), "mtime_s": 0,
+                            "via": "tract"})
+        return out
+    except TimeoutError as e:
+        raise TractUnavailable(str(e))
+
+
+def kv_evict(reg, node, name):
+    """Remove `name`: the directory entry clears first (new fetches then
+    miss instead of reading a torn object), then the chunks return to
+    the allocator. Returns True when an object was evicted."""
+    try:
+        with lock_guard(node, KV_LOCK_ID):
+            with lock_guard(node, DIR_LOCK_ID):
+                slot, off, _ = _dir_find(reg.mem, node.id, reg, name)
+                if not off:
+                    return False
+                reg.mem.fp_write(node.id, reg.dir_slot_off(slot),
+                                 bytes(_DIR_ENTRY_SIZE))
+            _kv_free_object(reg, node, ChunkAllocator(reg, node), off)
+        return True
+    except TimeoutError as e:
+        raise TractUnavailable(str(e))
 
 
 class ChunkAllocator:

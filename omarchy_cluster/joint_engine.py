@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import agent, client, facts, roce_transport
+from . import agent, client, facts, roce_transport, tract
 
 KV_DIR = os.path.expanduser("~/.local/state/omarchy-cluster/kv")
 PREFILL_N_PREDICT = 1  # warm the slot; this one token is dropped by prefix reuse on decode
@@ -60,6 +60,42 @@ class AgentKv:
 
     def __init__(self, ip, port):
         self.ip, self.port = ip, int(port)
+
+
+class TractKv:
+    """A kv endpoint that lives in a TraCT shared region: slot payloads are
+    published under the two-tiered lock + FP visibility barrier, and read
+    back digest-verified. `path` is the region file (mmap/DAX); `node_id`
+    is this endpoint's lock identity. Node 0's process hosts the lock
+    manager; every other node id needs that manager running."""
+
+    def __init__(self, path, node_id=0):
+        self.path, self.node_id = os.path.expanduser(path), int(node_id)
+
+
+_tract_cache = {}
+_tract_mu = threading.Lock()
+
+
+def _tract_region(path, node_id):
+    """(region, node) for a TractKv endpoint, opened once per (path, node).
+    Node 0 also starts the lock manager: the region needs exactly one
+    manager, and node 0 is its owner by convention. A non-0 endpoint with
+    no manager running sees acquire timeouts -> TractUnavailable -> the
+    caller falls back to the file/agent path."""
+    key = (os.path.abspath(path), int(node_id))
+    with _tract_mu:
+        ent = _tract_cache.get(key)
+        if ent is None:
+            reg = tract.open_or_create(
+                path, n_nodes=int(os.environ.get("OMARCHY_TRACT_NODES", "4")),
+                mib=int(os.environ.get("OMARCHY_TRACT_MIB", "64")))
+            mgr = tract.LockManager(reg) if node_id == 0 else None
+            if mgr is not None:
+                mgr.start()
+            ent = (reg, tract.Node(reg, node_id, acquire_timeout_s=5.0), mgr)
+            _tract_cache[key] = ent
+        return ent[0], ent[1]
 
 
 class JointError(Exception):
@@ -163,9 +199,13 @@ def _agent_kv_list(ip, port, timeout=10):
 
 def kv_list(kv, timeout=10):
     """The slot files at a kv endpoint: a LocalKv reads its dir directly,
-    an AgentKv asks the node's agent."""
+    an AgentKv asks the node's agent, a TractKv scans the region's
+    directory under the two-tiered lock."""
     if isinstance(kv, LocalKv):
         return agent.kv_list_dir(kv.path)
+    if isinstance(kv, TractKv):
+        reg, node = _tract_region(kv.path, kv.node_id)
+        return tract.kv_list(reg, node)
     return _agent_kv_list(kv.ip, kv.port, timeout)
 
 
@@ -209,6 +249,8 @@ def transport_kv(name, src, dst, timeout=600):
     t0 = time.monotonic()
     sha = None
     verified = None
+    if isinstance(src, TractKv) or isinstance(dst, TractKv):
+        return _transport_tract(name, src, dst, t0)
     if isinstance(src, LocalKv):
         src_path = os.path.join(src.path, name)
         if isinstance(dst, LocalKv):
@@ -255,6 +297,103 @@ def transport_kv(name, src, dst, timeout=600):
             "sha256": sha, "sha_verified": verified}
 
 
+def _same_region(a, b):
+    """True when two TractKv endpoints name the same region file."""
+    if a.path == b.path:
+        return True
+    try:
+        return os.path.exists(a.path) and os.path.samefile(a.path, b.path)
+    except OSError:
+        return False
+
+
+def _transport_tract(name, src, dst, t0):
+    """Move slot file `name` across one or two TractKv endpoints: the
+    region carries the payload under the two-tiered lock + FP barrier and
+    every digest line matches #263's parity contract. `path` reports
+    "tract" when the region delivers the payload to its destination, and
+    the real wire for the last leg otherwise (region -> agent is "lan")."""
+    if isinstance(src, TractKv) and isinstance(dst, TractKv) \
+            and _same_region(src, dst):
+        # Same region: the object is already where both sides see it.
+        # Verify rather than copy - the digest check is the visibility proof.
+        reg, node = _tract_region(src.path, src.node_id)
+        data = tract.kv_fetch(reg, node, name)
+        return {"bytes": len(data),
+                "seconds": max(time.monotonic() - t0, 1e-6),
+                "path": "tract",
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "sha_verified": True}
+    # Materialize the source into the destination region, or out of the
+    # source region toward the destination.
+    tmp_path = None
+    try:
+        if isinstance(dst, TractKv):
+            dreg, dnode = _tract_region(dst.path, dst.node_id)
+            if isinstance(src, TractKv):
+                sreg, snode = _tract_region(src.path, src.node_id)
+                data = tract.kv_fetch(sreg, snode, name)
+                sha = tract.kv_publish(dreg, dnode, name, data)
+                n = len(data)
+            else:
+                if isinstance(src, LocalKv):
+                    src_path = os.path.join(src.path, name)
+                else:  # AgentKv: pull the bytes first
+                    fd, tmp_path = tempfile.mkstemp(prefix="joint-kv-")
+                    os.close(fd)
+                    n, _ = _agent_pull(src.ip, src.port, name, tmp_path)
+                    src_path = tmp_path
+                sha = tract.kv_publish_file(dreg, dnode, name, src_path)
+                n = os.path.getsize(src_path)
+            return {"bytes": n,
+                    "seconds": max(time.monotonic() - t0, 1e-6),
+                    "path": "tract", "sha256": sha, "sha_verified": True}
+        # dst is LocalKv or AgentKv: fetch the object out of src's region.
+        sreg, snode = _tract_region(src.path, src.node_id)
+        if isinstance(dst, LocalKv):
+            os.makedirs(dst.path, exist_ok=True)
+            n, sha = tract.kv_fetch_file(sreg, snode, name,
+                                         os.path.join(dst.path, name))
+            verified = True  # fetch verified the digest before the rename
+        else:
+            fd, tmp_path = tempfile.mkstemp(prefix="joint-kv-")
+            os.close(fd)
+            n, _sha = tract.kv_fetch_file(sreg, snode, name, tmp_path)
+            n, sha, verified = _agent_push(dst.ip, dst.port, name, tmp_path)
+        return {"bytes": n,
+                "seconds": max(time.monotonic() - t0, 1e-6),
+                "path": "tract" if isinstance(dst, LocalKv) else "lan",
+                "sha256": sha, "sha_verified": verified}
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def tract_medium(path, node_id=0):
+    """A transport() that runs the KV hop through a TraCT region even when
+    both endpoints are file/agent endpoints: src materializes into the
+    region under the two-tiered lock + FP, then lands on dst digest-
+    verified. Returns None when the region cannot be opened - the caller
+    keeps the file/agent transport, which is the fallback story."""
+    try:
+        _tract_region(path, node_id)
+    except (OSError, tract.TractUnavailable):
+        return None
+    medium = TractKv(path, node_id)
+
+    def transport(name, src, dst, timeout=600.0):
+        if isinstance(src, TractKv) or isinstance(dst, TractKv):
+            return transport_kv(name, src, dst, timeout)
+        t1 = transport_kv(name, src, medium, timeout)
+        t2 = transport_kv(name, medium, dst, timeout)
+        return {"bytes": t2["bytes"],
+                "seconds": t1["seconds"] + t2["seconds"],
+                "path": "tract",
+                "sha256": t2.get("sha256") or t1.get("sha256"),
+                "sha_verified": t2.get("sha_verified")}
+    return transport
+
+
 def _sampling(req):
     """llama-server sampling fields: greedy unless the request carries `sampling`
     (same rule as the llamacpp engine)."""
@@ -283,6 +422,17 @@ def joint_generate(cfg, req, transport=None):
     The slot file and both servers' slot state are shared, so the whole
     handoff runs under a module lock."""
     transport = transport or transport_kv
+    if cfg.get("tract"):
+        tr = tract_medium(cfg["tract"],
+                          int(os.environ.get("OMARCHY_TRACT_NODE", "0")))
+        if tr is not None:
+            base = transport
+
+            def transport(name, src, dst, timeout=600.0):
+                try:
+                    return tr(name, src, dst, timeout)
+                except tract.TractUnavailable:
+                    return base(name, src, dst, timeout)  # region down: TCP as before
     if cfg.get("rdma_route"):
         roce = roce_transport.roce_kv_transport(
             cfg["rdma_route"], cfg["prefill_kv"], cfg["decode_kv"])
@@ -442,11 +592,18 @@ def healthy(cfg, timeout=2.0):
 
 
 def kv_endpoint(value, default_dir=None):
-    """`local`, `local=DIR`, `NAME`/`HOST:PORT` handled by the caller's resolver:
-    this parses `local[=DIR]` and `HOST:PORT` only."""
+    """`local`, `local=DIR`, `tract=PATH[:NODE]`, `NAME`/`HOST:PORT` handled
+    by the caller's resolver: this parses `local[=DIR]`, `tract=` and
+    `HOST:PORT` only."""
     if value == "local" or value.startswith("local="):
         path = value.partition("=")[2] or default_dir or KV_DIR
         return LocalKv(os.path.expanduser(path))
+    if value.startswith("tract="):
+        spec = value[len("tract="):]
+        path, sep, node = spec.rpartition(":")
+        if sep and node.isdigit():
+            return TractKv(path, node)
+        return TractKv(spec, 0)
     host, sep, port = value.rpartition(":")
     if not sep or not host or not port.isdigit():
         raise ValueError("%s: expected local[=DIR] or HOST:PORT" % value)
@@ -529,6 +686,10 @@ def main(argv=None):
                     help="links.json route dict (JSON) whose pinned path is a "
                          "live RoCE hop: enables the RDMA KV transport when "
                          "verbs is available, HTTP otherwise")
+    ap.add_argument("--tract-region", default=None,
+                    help="TraCT region file both hosts map (DAX/shared): the "
+                         "KV hop runs through the two-tiered lock + FP "
+                         "visibility barrier with file/agent fallback")
     args = ap.parse_args(argv)
     cfg = {"prefill_url": args.prefill_url.rstrip("/"),
            "decode_url": args.decode_url.rstrip("/"),
@@ -536,6 +697,7 @@ def main(argv=None):
            "decode_kv": kv_endpoint(args.decode_kv, args.kv_dir),
            "slot": args.slot, "kv_name": args.kv_name, "model": args.model,
            "rdma_route": json.loads(args.rdma_route) if args.rdma_route else None,
+           "tract": args.tract_region,
            "probes": {}}
     cfg["probes"] = {"prefill": default_probe(cfg["prefill_kv"]),
                      "decode": default_probe(cfg["decode_kv"])}
