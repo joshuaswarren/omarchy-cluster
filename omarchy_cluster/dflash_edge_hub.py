@@ -34,6 +34,20 @@ class EdgeHubError(Exception):
         self.phase = phase
 
 
+def _optional_int(obj: Dict[str, Any], *keys: str, default: int) -> int:
+    for key in keys:
+        if key not in obj:
+            continue
+        val = obj[key]
+        if val is None or val == "":
+            continue
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            raise EdgeHubError("request", "invalid %s: %r" % (key, val)) from None
+    return int(default)
+
+
 def _post(url: str, payload: dict, timeout: float = 600) -> dict:
     req = urllib.request.Request(
         url,
@@ -118,7 +132,7 @@ def simulate_verify(cfg: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]
     draft = list(body.get("draft_tokens") or [])
     if not draft:
         return {"accepted": 0, "verified_tokens": [], "reason": "empty-draft"}
-    block_index = int(body.get("block_index") or 0)
+    block_index = _optional_int(body, "block_index", default=0)
     accept_n = max(1, len(draft) - (1 if block_index % 2 else 0))
     accept_n = min(accept_n, len(draft))
     verified = draft[:accept_n]
@@ -153,11 +167,6 @@ def hub_verify(cfg: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
 
 def edge_generate(cfg: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
     """Gateway-shaped generation: draft blocks on edge, verify on hub."""
-    prompt = str(req.get("prompt") or "")
-    max_tokens = int(req.get("max_tokens") or req.get("n_predict") or 64)
-    block_size = int(req.get("block_size") or cfg["block_size"])
-    n_spec = max(0, block_size - 1)
-    draft_fn = cfg["draft_fn"]
     t0 = time.perf_counter()
     tel: Dict[str, Any] = {
         "engine": "edge-draft",
@@ -173,10 +182,15 @@ def edge_generate(cfg: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
         "drafter_fp8_bytes": cfg["drafter_bytes"],
         "bf16_fp32_modules": list(spec.BF16_FP32_MATH_MODULES),
     }
-    prefix_ids: List[int] = [hash(prompt) & 0xFFFF]
-    out_tokens: List[int] = []
-    prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()[:16]
     try:
+        prompt = str(req.get("prompt") or "")
+        max_tokens = _optional_int(req, "max_tokens", "n_predict", default=64)
+        block_size = _optional_int(req, "block_size", default=cfg["block_size"])
+        n_spec = max(0, block_size - 1)
+        draft_fn = cfg["draft_fn"]
+        prefix_ids: List[int] = [hash(prompt) & 0xFFFF]
+        out_tokens: List[int] = []
+        prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()[:16]
         while len(out_tokens) < max_tokens:
             n_draft = min(n_spec, max_tokens - len(out_tokens))
             if n_draft <= 0:
@@ -202,7 +216,13 @@ def edge_generate(cfg: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
             tel["phases"].setdefault("verify_ms", 0.0)
             tel["phases"]["verify_ms"] += round((time.perf_counter() - t_v0) * 1e3, 3)
             tel["draft_blocks"] += 1
-            accepted = int(vres.get("accepted") or 0)
+            try:
+                accepted = int(vres.get("accepted") or 0)
+            except (TypeError, ValueError):
+                raise EdgeHubError(
+                    "verify",
+                    "invalid accepted: %r" % vres.get("accepted"),
+                ) from None
             verified = list(vres.get("verified_tokens") or draft_tokens[:accepted])
             if accepted > len(draft_tokens):
                 raise EdgeHubError("verify", "accepted %d > draft %d" % (accepted, len(draft_tokens)))
@@ -269,7 +289,8 @@ class HubHandler(BaseHTTPRequestHandler):
         try:
             return self._json(200, hub_verify(self.cfg, req))
         except EdgeHubError as e:
-            return self._json(502, {"error": str(e), "phase": e.phase})
+            code = 400 if e.phase == "request" else 502
+            return self._json(code, {"error": str(e), "phase": e.phase})
 
 
 class EdgeHandler(BaseHTTPRequestHandler):

@@ -73,7 +73,7 @@ def pack_tap_blob(
             raise ValueError(
                 f"position has {len(pos_vecs)} taps, expected {len(layers)}",
             )
-        for layer_id, vec in zip(layers, pos_vecs, strict=True):
+        for layer_id, vec in zip(layers, pos_vecs):
             if len(vec) != hidden_dim:
                 raise ValueError(
                     f"layer {layer_id} vec len {len(vec)} != hidden {hidden_dim}",

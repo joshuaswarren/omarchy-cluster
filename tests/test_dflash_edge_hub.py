@@ -97,6 +97,28 @@ def test_edge_generate_loopback(edge_hub_pair):
     assert res["telemetry"]["errors"] == []
 
 
+def test_edge_generate_rejects_bad_max_tokens(edge_hub_pair):
+    _hub_url, _edge_url, edge_cfg = edge_hub_pair
+    res = deh.edge_generate(edge_cfg, {"prompt": "hello", "max_tokens": "nope"})
+    assert res.get("error")
+    assert res["telemetry"]["errors"]
+
+
+def test_hub_verify_rejects_bad_block_index(edge_hub_pair):
+    hub_url, _edge_url, _cfg = edge_hub_pair
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        hub_url + "/verify",
+        data=json.dumps({"draft_tokens": [1], "block_index": "x"}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(req, timeout=5)
+    assert exc.value.code == 400
+
+
 def test_edge_health_and_status(edge_hub_pair):
     hub_url, edge_url, _cfg = edge_hub_pair
     import urllib.request
