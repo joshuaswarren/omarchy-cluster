@@ -66,7 +66,8 @@ client            gateway :8020          joint engine :8031        prefill llama
     `telemetry.kv_bytes`, `phases.transfer_ms`, `lan_mbps`. The hop also carries a digest: the
     engine hashes the bytes it sends, the agent's `kv_put` hashes the bytes it stored and returns
     that digest in its `POST /v1/kv` reply, and a mismatch stops the hop as a transport error
-    (`telemetry.kv_sha256`, `kv_sha256_ok`; `null` when the node agent is too old to digest, which
+    (`telemetry.kv_sha256`, `kv_sha256_ok`; `null` when this hop reports no digest - a node agent
+    from before the digest, or a transport that does not report one, such as the RoCE hop - which
     leaves the hop unchecked rather than failed). Visibility over the non-coherent
      state: `GET /v1/kv` with no `name` returns the node's own slot files (`kv_list_dir`: name,
      bytes, mtime — in-flight `.kv-*` writes and dotfiles hidden), and `GET /kv` on the joint

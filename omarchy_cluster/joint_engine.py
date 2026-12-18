@@ -29,7 +29,6 @@ import argparse
 import hashlib
 import json
 import os
-import hashlib
 import shutil
 import sys
 import tempfile
@@ -202,7 +201,11 @@ def transport_kv(name, src, dst, timeout=600):
     """Move slot file `name` from endpoint src to endpoint dst.
 
     Returns {"bytes", "seconds", "path"}: path is "loopback" for a same-host
-    copy and "lan" when the file crossed an agent link (possibly twice)."""
+    copy and "lan" when the file crossed an agent link (possibly twice). It
+    also returns "sha256" (the digest of the bytes that moved) and
+    "sha_verified" (True when the destination confirmed that digest, None
+    when the transport reported none: an agent from before the digest, or a
+    transport that does not report one)."""
     t0 = time.monotonic()
     sha = None
     verified = None

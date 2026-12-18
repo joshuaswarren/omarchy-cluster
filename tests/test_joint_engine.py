@@ -175,6 +175,93 @@ def test_a_kv_dir_shared_by_both_servers_keeps_the_slot_file(tmp_path):
     assert tr["sha_verified"] is True
 
 
+def test_a_two_agent_hop_reports_a_verified_digest(monkeypatch, llama_pair):
+    """The cross-node shape: the prefill node's agent publishes the slot, the
+    decode node's agent stores it in the dir its llama-server restores from.
+    The engine hashes what it sends, the decode agent answers with what it
+    stored, and the hop reports a verified digest."""
+    prefill, decode = llama_pair
+    source = prefill.kv_bytes
+    stored = {}
+
+    class _Resp:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, size=-1):
+            data, self.body = self.body, b""
+            return data
+
+    def fake_urlopen(req, timeout, pin=None):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+        name = query.get("name", [""])[0]
+        if req.get_method() == "POST":
+            body = req.data.read()  # urllib sends the body
+            stored[name] = body
+            with open(os.path.join(decode.slot_dir, name), "wb") as f:
+                f.write(body)  # the decode agent's kv dir IS the decode server's slot dir
+            return _Resp(json.dumps({"bytes": len(body),
+                                     "sha256": hashlib.sha256(body).hexdigest()}).encode())
+        if name:
+            return _Resp(source)  # the prefill agent serves the slot it published
+        rows = [{"name": n, "bytes": len(b), "mtime_s": 1.0} for n, b in stored.items()]
+        return _Resp(json.dumps({"kv": rows}).encode())
+
+    monkeypatch.setattr(je.client, "urlopen", fake_urlopen)
+    monkeypatch.setattr(je.client, "_headers", lambda extra=None, token=None: {})
+    cfg = cfg_for(prefill, decode, prefill_kv=je.AgentKv("10.0.0.9", 8025),
+                  decode_kv=je.AgentKv("10.0.0.10", 8025))
+    res = je.joint_generate(cfg, {"prompt": "x", "max_tokens": 4})
+    assert "error" not in res
+    assert res["telemetry"]["kv_sha256"] == hashlib.sha256(source).hexdigest()
+    assert res["telemetry"]["kv_sha256_ok"] is True
+    assert res["telemetry"]["kv_visible"]["checked"] is True
+
+
+def test_a_two_agent_hop_fails_on_a_digest_mismatch(monkeypatch, llama_pair):
+    """A decode agent that stores different bytes than the engine sent stops
+    the hop instead of restoring the wrong state."""
+    prefill, decode = llama_pair
+    source = prefill.kv_bytes
+
+    class _Resp:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, size=-1):
+            data, self.body = self.body, b""
+            return data
+
+    def fake_urlopen(req, timeout, pin=None):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+        name = query.get("name", [""])[0]
+        if req.get_method() == "POST":
+            body = req.data.read()
+            return _Resp(json.dumps({"bytes": len(body), "sha256": "wrong"}).encode())
+        if name:
+            return _Resp(source)
+        return _Resp(json.dumps({"kv": []}).encode())
+
+    monkeypatch.setattr(je.client, "urlopen", fake_urlopen)
+    monkeypatch.setattr(je.client, "_headers", lambda extra=None, token=None: {})
+    cfg = cfg_for(prefill, decode, prefill_kv=je.AgentKv("10.0.0.9", 8025),
+                  decode_kv=je.AgentKv("10.0.0.10", 8025))
+    res = je.joint_generate(cfg, {"prompt": "x", "max_tokens": 4})
+    assert "hashing to wrong" in res["error"]
+
+
 def test_a_copied_loopback_transport_carries_the_source_digest(tmp_path):
     """Two slot dirs on one host: the copy the decode side restores is the bytes
     the transport hashed, so the handoff descriptor is the source file's digest."""
