@@ -1,0 +1,368 @@
+"""Edge-draft / hub-verify engine for compact 3-layer DFlash2 drafters.
+
+The edge process drafts speculative tokens locally (FP8 drafter resident on
+the small host) and ships tap activations over HTTP to a hub verifier that
+runs the target model and returns how many draft tokens to accept.
+
+Both sides expose the cluster gateway's `POST /generate` on the edge engine;
+the hub exposes `POST /verify` for the edge loop and optional `GET /status`.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import hashlib
+import json
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+from . import dflash_spec as spec
+
+DraftFn = Callable[[Dict[str, Any], List[int], int], Dict[str, Any]]
+VerifyFn = Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, Any]]
+
+
+class EdgeHubError(Exception):
+    def __init__(self, phase: str, message: str):
+        super().__init__(message)
+        self.phase = phase
+
+
+def _post(url: str, payload: dict, timeout: float = 600) -> dict:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read()).get("error") or e.read().decode(errors="replace")
+        except (ValueError, OSError):
+            detail = str(e)
+        raise EdgeHubError(url, "%s: %s" % (e.code, detail)) from None
+    except OSError as e:
+        raise EdgeHubError(url, str(e)) from None
+
+
+def edge_cfg(
+    *,
+    hub_verify_url: str,
+    tap_layers: Sequence[int] | str | None = None,
+    hidden_dim: int = spec.DEFAULT_HIDDEN_DIM,
+    block_size: int = spec.DEFAULT_BLOCK_SIZE,
+    model: Optional[str] = None,
+    draft_fn: Optional[DraftFn] = None,
+) -> Dict[str, Any]:
+    layers = spec.parse_tap_layers(tap_layers)
+    return {
+        "hub_verify_url": hub_verify_url.rstrip("/"),
+        "tap_layers": layers,
+        "hidden_dim": int(hidden_dim),
+        "block_size": int(block_size),
+        "num_speculative": max(0, int(block_size) - 1),
+        "model": model,
+        "drafter_bytes": spec.DFLASH2_FP8_BYTES,
+        "tap_bytes_per_token": spec.tap_bytes_per_token(len(layers), hidden_dim),
+        "draft_fn": draft_fn or simulate_draft,
+    }
+
+
+def hub_cfg(
+    *,
+    verifier_url: Optional[str] = None,
+    tap_layers: Sequence[int] | str | None = None,
+    hidden_dim: int = spec.DEFAULT_HIDDEN_DIM,
+    block_size: int = spec.DEFAULT_BLOCK_SIZE,
+    model: Optional[str] = None,
+    verify_fn: Optional[VerifyFn] = None,
+) -> Dict[str, Any]:
+    layers = spec.parse_tap_layers(tap_layers)
+    return {
+        "verifier_url": (verifier_url.rstrip("/") if verifier_url else None),
+        "tap_layers": layers,
+        "hidden_dim": int(hidden_dim),
+        "block_size": int(block_size),
+        "model": model,
+        "verify_fn": verify_fn or simulate_verify,
+    }
+
+
+def simulate_draft(cfg: Dict[str, Any], prefix_ids: List[int], n_draft: int) -> Dict[str, Any]:
+    """Deterministic draft tokens + tap blob for unit tests (no MLX)."""
+    layers = cfg["tap_layers"]
+    hidden = cfg["hidden_dim"]
+    start = prefix_ids[-1] if prefix_ids else 0
+    draft_tokens = [start + i + 1 for i in range(n_draft)]
+    taps = []
+    for i, _tok in enumerate(draft_tokens):
+        pos = []
+        for layer in layers:
+            base = (layer * 17 + i * 3) & 0xFFFF
+            pos.append([(base + j) & 0xFFFF for j in range(hidden)])
+        taps.append(pos)
+    blob = spec.pack_tap_blob(taps, layers, hidden)
+    return {"draft_tokens": draft_tokens, "tap_blob": blob}
+
+
+def simulate_verify(cfg: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
+    """Accept all but the last draft token unless block_index is odd (test hook)."""
+    draft = list(body.get("draft_tokens") or [])
+    if not draft:
+        return {"accepted": 0, "verified_tokens": [], "reason": "empty-draft"}
+    block_index = int(body.get("block_index") or 0)
+    accept_n = max(1, len(draft) - (1 if block_index % 2 else 0))
+    accept_n = min(accept_n, len(draft))
+    verified = draft[:accept_n]
+    return {"accepted": accept_n, "verified_tokens": verified, "reason": "simulate"}
+
+
+def hub_verify(cfg: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
+    """Run verification on the hub (callable backend or HTTP verifier)."""
+    tap_b64 = body.get("tap_blob_b64") or body.get("tap_b64")
+    if tap_b64:
+        try:
+            blob = base64.b64decode(tap_b64, validate=True)
+        except (ValueError, binascii.Error) as e:
+            raise EdgeHubError("verify", "bad tap_blob_b64: %s" % e) from None
+        layers, hidden, _taps = spec.unpack_tap_blob(blob)
+        if tuple(layers) != tuple(cfg["tap_layers"]):
+            raise EdgeHubError("verify", "tap layers %s != configured %s" % (layers, cfg["tap_layers"]))
+        if hidden != cfg["hidden_dim"]:
+            raise EdgeHubError("verify", "tap hidden %d != configured %d" % (hidden, cfg["hidden_dim"]))
+        nbytes = spec.expected_tap_bytes(
+            len(body.get("draft_tokens") or []),
+            cfg["tap_layers"],
+            cfg["hidden_dim"],
+        )
+        if len(blob) < nbytes:
+            raise EdgeHubError("verify", "tap blob shorter than %d bytes expected" % nbytes)
+    if cfg.get("verifier_url"):
+        return _post(cfg["verifier_url"] + "/verify", body)
+    fn = cfg["verify_fn"]
+    return fn(cfg, body)
+
+
+def edge_generate(cfg: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
+    """Gateway-shaped generation: draft blocks on edge, verify on hub."""
+    prompt = str(req.get("prompt") or "")
+    max_tokens = int(req.get("max_tokens") or req.get("n_predict") or 64)
+    block_size = int(req.get("block_size") or cfg["block_size"])
+    n_spec = max(0, block_size - 1)
+    draft_fn = cfg["draft_fn"]
+    t0 = time.perf_counter()
+    tel: Dict[str, Any] = {
+        "engine": "edge-draft",
+        "phases": {},
+        "errors": [],
+        "tap_bytes_sent": 0,
+        "draft_blocks": 0,
+        "accepted_tokens": 0,
+        "rejected_tokens": 0,
+        "hub_verify_url": cfg["hub_verify_url"],
+        "tap_layers": list(cfg["tap_layers"]),
+        "tap_bytes_per_token": cfg["tap_bytes_per_token"],
+        "drafter_fp8_bytes": cfg["drafter_bytes"],
+        "bf16_fp32_modules": list(spec.BF16_FP32_MATH_MODULES),
+    }
+    prefix_ids: List[int] = [hash(prompt) & 0xFFFF]
+    out_tokens: List[int] = []
+    prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()[:16]
+    try:
+        while len(out_tokens) < max_tokens:
+            n_draft = min(n_spec, max_tokens - len(out_tokens))
+            if n_draft <= 0:
+                break
+            t_d0 = time.perf_counter()
+            draft_out = draft_fn(cfg, prefix_ids + out_tokens, n_draft)
+            tel["phases"].setdefault("draft_ms", 0.0)
+            tel["phases"]["draft_ms"] += round((time.perf_counter() - t_d0) * 1e3, 3)
+            draft_tokens = list(draft_out["draft_tokens"])
+            tap_blob = draft_out.get("tap_blob") or b""
+            tap_b64 = base64.b64encode(tap_blob).decode("ascii")
+            tel["tap_bytes_sent"] += len(tap_blob)
+            verify_body = {
+                "prompt_hash": prompt_hash,
+                "prefix_len": len(prefix_ids) + len(out_tokens),
+                "block_index": tel["draft_blocks"],
+                "draft_tokens": draft_tokens,
+                "tap_blob_b64": tap_b64,
+                "block_size": block_size,
+            }
+            t_v0 = time.perf_counter()
+            vres = _post(cfg["hub_verify_url"] + "/verify", verify_body)
+            tel["phases"].setdefault("verify_ms", 0.0)
+            tel["phases"]["verify_ms"] += round((time.perf_counter() - t_v0) * 1e3, 3)
+            tel["draft_blocks"] += 1
+            accepted = int(vres.get("accepted") or 0)
+            verified = list(vres.get("verified_tokens") or draft_tokens[:accepted])
+            if accepted > len(draft_tokens):
+                raise EdgeHubError("verify", "accepted %d > draft %d" % (accepted, len(draft_tokens)))
+            tel["accepted_tokens"] += accepted
+            tel["rejected_tokens"] += len(draft_tokens) - accepted
+            out_tokens.extend(verified[: max_tokens - len(out_tokens)])
+            if accepted == 0:
+                break
+        text = " ".join("t%d" % t for t in out_tokens) if out_tokens else ""
+        elapsed = time.perf_counter() - t0
+        tel["ttft_ms"] = round(elapsed * 1e3, 1)
+        tel["total_s"] = round(elapsed, 3)
+        return {
+            "text": text,
+            "prompt_tokens": len(prefix_ids),
+            "completion_tokens": len(out_tokens),
+            "tokps": round(len(out_tokens) / elapsed, 2) if elapsed > 0 and out_tokens else 0.0,
+            "finish_reason": "length" if len(out_tokens) >= max_tokens else "stop",
+            "telemetry": tel,
+        }
+    except EdgeHubError as e:
+        tel["errors"].append({"phase": e.phase, "message": str(e)})
+        tel["total_s"] = round(time.perf_counter() - t0, 3)
+        return {"error": str(e), "telemetry": tel}
+
+
+class HubHandler(BaseHTTPRequestHandler):
+    cfg: Dict[str, Any] = {}
+
+    def log_message(self, *args):
+        pass
+
+    def _json(self, code: int, obj: dict):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self._json(200, {"ok": True, "role": "hub-verify"})
+        if self.path == "/status":
+            return self._json(200, {
+                "engine": "hub-verify",
+                "model": self.cfg.get("model"),
+                "tap_layers": list(self.cfg["tap_layers"]),
+                "hidden_dim": self.cfg["hidden_dim"],
+                "block_size": self.cfg["block_size"],
+                "verifier_url": self.cfg.get("verifier_url"),
+                "bf16_fp32_modules": list(spec.BF16_FP32_MATH_MODULES),
+            })
+        return self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path != "/verify":
+            return self._json(404, {"error": "not found"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(n) or b"{}")
+        except (ValueError, json.JSONDecodeError) as e:
+            return self._json(400, {"error": str(e)})
+        try:
+            return self._json(200, hub_verify(self.cfg, req))
+        except EdgeHubError as e:
+            return self._json(502, {"error": str(e), "phase": e.phase})
+
+
+class EdgeHandler(BaseHTTPRequestHandler):
+    cfg: Dict[str, Any] = {}
+
+    def log_message(self, *args):
+        pass
+
+    def _json(self, code: int, obj: dict):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self._json(200, {"ok": True, "role": "edge-draft"})
+        if self.path == "/status":
+            return self._json(200, {
+                "engine": "edge-draft",
+                "model": self.cfg.get("model"),
+                "hub_verify_url": self.cfg["hub_verify_url"],
+                "tap_layers": list(self.cfg["tap_layers"]),
+                "hidden_dim": self.cfg["hidden_dim"],
+                "block_size": self.cfg["block_size"],
+                "drafter_fp8_bytes": self.cfg["drafter_bytes"],
+                "tap_bytes_per_token": self.cfg["tap_bytes_per_token"],
+                "bf16_fp32_modules": list(spec.BF16_FP32_MATH_MODULES),
+            })
+        return self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path != "/generate":
+            return self._json(404, {"error": "not found"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(n) or b"{}")
+        except (ValueError, json.JSONDecodeError) as e:
+            return self._json(400, {"error": str(e)})
+        return self._json(200, edge_generate(self.cfg, req))
+
+
+def serve_hub(cfg: Dict[str, Any], host: str, port: int) -> None:
+    HubHandler.cfg = cfg
+    srv = ThreadingHTTPServer((host, port), HubHandler)
+    srv.daemon_threads = True
+    print("hub-verify on %s:%d" % (host, port), flush=True)
+    srv.serve_forever()
+
+
+def serve_edge(cfg: Dict[str, Any], host: str, port: int) -> None:
+    EdgeHandler.cfg = cfg
+    srv = ThreadingHTTPServer((host, port), EdgeHandler)
+    srv.daemon_threads = True
+    print("edge-draft on %s:%d -> hub %s" % (host, port, cfg["hub_verify_url"]), flush=True)
+    srv.serve_forever()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="omarchy_cluster.dflash_edge_hub")
+    ap.add_argument("--role", choices=("edge", "hub"), required=True)
+    ap.add_argument("--port", type=int, default=8031)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--hub-verify-url", default=None, help="edge: hub base URL")
+    ap.add_argument("--verifier-url", default=None, help="hub: optional downstream verifier")
+    ap.add_argument("--tap-layers", default=None, help="comma-separated layer ids")
+    ap.add_argument("--hidden-dim", type=int, default=spec.DEFAULT_HIDDEN_DIM)
+    ap.add_argument("--block-size", type=int, default=spec.DEFAULT_BLOCK_SIZE)
+    ap.add_argument("--model", default=None)
+    args = ap.parse_args(argv)
+    if args.role == "edge":
+        if not args.hub_verify_url:
+            ap.error("--role edge needs --hub-verify-url")
+        cfg = edge_cfg(
+            hub_verify_url=args.hub_verify_url,
+            tap_layers=args.tap_layers,
+            hidden_dim=args.hidden_dim,
+            block_size=args.block_size,
+            model=args.model,
+        )
+        serve_edge(cfg, args.host, args.port)
+    else:
+        cfg = hub_cfg(
+            verifier_url=args.verifier_url,
+            tap_layers=args.tap_layers,
+            hidden_dim=args.hidden_dim,
+            block_size=args.block_size,
+            model=args.model,
+        )
+        serve_hub(cfg, args.host, args.port)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

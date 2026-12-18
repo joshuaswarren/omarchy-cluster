@@ -79,6 +79,22 @@ def cmd_hub(args):
     hub.main(["--port", str(args.port)])
 
 
+def cmd_hub_verify(args):
+    from . import dflash_edge_hub
+    argv = ["--role", "hub", "--port", str(args.port), "--host", args.host]
+    if args.verifier_url:
+        argv += ["--verifier-url", args.verifier_url]
+    if args.tap_layers:
+        argv += ["--tap-layers", args.tap_layers]
+    if args.hidden_dim is not None:
+        argv += ["--hidden-dim", str(args.hidden_dim)]
+    if args.block_size is not None:
+        argv += ["--block-size", str(args.block_size)]
+    if args.model:
+        argv += ["--model", args.model]
+    dflash_edge_hub.main(argv)
+
+
 def cmd_agent(args):
     from . import agent
     agent.main(["--port", str(args.port)] + (["--name", args.name] if args.name else [])
@@ -673,6 +689,8 @@ def cmd_serve(args):
         return _serve_sushi(args)
     if args.engine == "joint":
         return _serve_joint(args)
+    if args.engine == "edge-draft":
+        return _serve_edge_draft(args)
     explicit = bool(args.split and getattr(args, "nodes", None))
     plan = _explicit_plan(args) if explicit else cmd_place(args)
     if plan["mode"] == "none":
@@ -979,6 +997,40 @@ def _serve_joint(args):
     except (TimeoutError, RuntimeError) as e:
         sys.exit("joint engine failed (log: %s): %s" % (log, e))
     print("joint engine pid %s (log: %s)" % (engine.pid, log))
+    _start_gateway(state, args.port, engine_url, args.max_concurrent)
+
+
+def _serve_edge_draft(args):
+    """DFlash2 edge-draft: a compact FP8 drafter runs here; tap vectors go to
+    a remote hub-verify service over LAN/TB5. The engine speaks /generate like
+    joint/llamacpp so the gateway can front it unchanged."""
+    from . import dflash_edge_hub, llamacpp_engine
+    if not args.hub_verify_url:
+        sys.exit("--engine edge-draft needs --hub-verify-url http://HOST:PORT of the "
+                 "hub-verify service (omarchy-cluster hub-verify on the 128 GB node)")
+    os.makedirs(os.path.expanduser("~/.local/state/omarchy-cluster"), exist_ok=True)
+    state = {"engine": "edge-draft", "stages": [], "local_pids": [], "gateway_port": args.port,
+             "engine_port": args.engine_port, "hub_verify_url": args.hub_verify_url}
+    model_label = args.model or "dflash2-fp8"
+    argv = [sys.executable, "-m", "omarchy_cluster.dflash_edge_hub",
+            "--role", "edge", "--port", str(args.engine_port),
+            "--hub-verify-url", args.hub_verify_url, "--model", model_label]
+    if args.tap_layers:
+        argv += ["--tap-layers", args.tap_layers]
+    if args.dflash_hidden_dim is not None:
+        argv += ["--hidden-dim", str(args.dflash_hidden_dim)]
+    if args.dflash_block_size is not None:
+        argv += ["--block-size", str(args.dflash_block_size)]
+    engine, log = _spawn(argv, "edge-draft.log")
+    state["local_pids"].append(engine.pid)
+    _write_state(state)
+    engine_url = "http://127.0.0.1:%d" % args.engine_port
+    try:
+        llamacpp_engine.wait_http(engine_url + "/health", proc=engine)
+    except (TimeoutError, RuntimeError) as e:
+        sys.exit("edge-draft engine failed (log: %s): %s" % (log, e))
+    print("edge-draft engine pid %s -> hub %s (log: %s)"
+          % (engine.pid, args.hub_verify_url, log))
     _start_gateway(state, args.port, engine_url, args.max_concurrent)
 
 
@@ -1466,11 +1518,12 @@ def main(argv=None):
     p = sub.add_parser("serve", help="plan, launch ranks, serve OpenAI on :8020")
     p.add_argument("model", help="MLX model (HF id or path), or a .gguf file with --engine llamacpp; "
                                  "with --engine sushi it is a label only (the pack is --sushi-model)")
-    p.add_argument("--engine", choices=("mlx", "llamacpp", "sushi", "joint"), default="mlx",
+    p.add_argument("--engine", choices=("mlx", "llamacpp", "sushi", "joint", "edge-draft"), default="mlx",
                    help="mlx: pipeline ranks across nodes; llamacpp: llama-server on this "
                         "host, plus a USB iPhone RPC device when the model does not fit here; "
                         "joint: a remote llama-server prefills, this host's llama-server "
-                        "decodes from its saved slot KV")
+                        "decodes from its saved slot KV; "
+                        "edge-draft: local DFlash2 FP8 drafter, hub verifier over the network")
     p.add_argument("--llama-server", default="llama-server", help="llama-server binary (llamacpp)")
     p.add_argument("--sushi", default="sushi", help="sushi binary (sushi)")
     p.add_argument("--sushi-model", default=None,
@@ -1529,6 +1582,15 @@ def main(argv=None):
                         "keep other clients off it")
     p.add_argument("--joint-kv-name", default="joint-kv.bin",
                    help="joint: the slot file name inside the kv dirs (default %(default)s)")
+    p.add_argument("--hub-verify-url", default=None, metavar="URL",
+                   help="edge-draft: base URL of the hub-verify service on the verifier node")
+    p.add_argument("--tap-layers", default=None,
+                   help="edge-draft / hub-verify: comma-separated verifier tap layer ids "
+                        "(default DFlash2 Inkling: 0,41,42,47,48)")
+    p.add_argument("--dflash-hidden-dim", type=int, default=None,
+                   help="edge-draft: tap hidden size (default 2304 -> ~23 KiB/token at five taps)")
+    p.add_argument("--dflash-block-size", type=int, default=None,
+                   help="edge-draft: speculative block including the verified root (default 8)")
     p.add_argument("--ctx", type=int, default=2048)
     p.add_argument("--links", default=None)
     p.add_argument("--no-decode", action="append", default=[])
@@ -1620,6 +1682,19 @@ def main(argv=None):
     p = sub.add_parser("hub", help="run the heartbeat hub")
     p.add_argument("--port", type=int, default=8030)
     p.set_defaults(fn=cmd_hub)
+
+    p = sub.add_parser("hub-verify", help="DFlash2 hub verifier: accept tap vectors from edge-draft")
+    p.add_argument("--port", type=int, default=8032)
+    p.add_argument("--host", default="0.0.0.0",
+                   help="listen address (default all interfaces for LAN/TB5)")
+    p.add_argument("--verifier-url", default=None, metavar="URL",
+                   help="optional downstream verifier with POST /verify")
+    p.add_argument("--tap-layers", default=None,
+                   help="comma-separated tap layer ids (default 0,41,42,47,48)")
+    p.add_argument("--hidden-dim", type=int, default=None)
+    p.add_argument("--block-size", type=int, default=None)
+    p.add_argument("--model", default=None, help="label on GET /status")
+    p.set_defaults(fn=cmd_hub_verify)
 
     p = sub.add_parser("models", help="list, download, delete and load models for serve")
     msub = p.add_subparsers(dest="models_cmd", required=True)
