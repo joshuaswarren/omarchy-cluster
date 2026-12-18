@@ -44,7 +44,7 @@ def edge_hub_pair():
     hub_port = {}
     hub = _Srv("hub", hub_port, deh.hub_cfg())
     hub.start()
-    hub_url = "http://127.0.0.1:%d" % hub_port["port"]
+    hub_url = f"http://127.0.0.1:{hub_port['port']}"
     edge_port = {}
     edge = _Srv(
         "edge",
@@ -52,7 +52,7 @@ def edge_hub_pair():
         deh.edge_cfg(hub_verify_url=hub_url, block_size=4),
     )
     edge.start()
-    edge_url = "http://127.0.0.1:%d" % edge_port["port"]
+    edge_url = f"http://127.0.0.1:{edge_port['port']}"
     yield hub_url, edge_url, edge.cfg
     edge.stop()
     hub.stop()
@@ -79,7 +79,7 @@ def test_selective_quant_guard():
 
 
 def test_hub_verify_accepts_tap_blob(edge_hub_pair):
-    hub_url, _edge_url, edge_cfg = edge_hub_pair
+    _hub_url, _edge_url, edge_cfg = edge_hub_pair
     draft = deh.simulate_draft(edge_cfg, [100], 3)
     body = {"draft_tokens": draft["draft_tokens"], "tap_blob_b64": __import__("base64").b64encode(draft["tap_blob"]).decode()}
     res = deh.hub_verify(deh.hub_cfg(tap_layers=edge_cfg["tap_layers"], hidden_dim=edge_cfg["hidden_dim"]), body)
@@ -87,9 +87,9 @@ def test_hub_verify_accepts_tap_blob(edge_hub_pair):
 
 
 def test_edge_generate_loopback(edge_hub_pair):
-    _hub_url, edge_url, edge_cfg = edge_hub_pair
+    hub_url, _edge_url, edge_cfg = edge_hub_pair
     cfg = dict(edge_cfg)
-    cfg["hub_verify_url"] = _hub_url
+    cfg["hub_verify_url"] = hub_url
     res = deh.edge_generate(cfg, {"prompt": "hello", "max_tokens": 6, "block_size": 4})
     assert res["completion_tokens"] == 6
     assert res["telemetry"]["tap_bytes_sent"] > 0
