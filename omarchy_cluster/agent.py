@@ -23,6 +23,7 @@ from . import facts as facts_mod
 from . import roce_transport
 from . import tls
 from . import token as cluster_token
+from . import tract
 from .discover import advertise_start
 
 DEFAULT_HTTP_PORT = 8025
@@ -107,6 +108,59 @@ def kv_list_dir(base=None):
                         "mtime_s": round(st.st_mtime, 3)})
     out.sort(key=lambda r: r["name"])
     return out
+
+
+# TraCT shared-region KV (#262 wiring): OMARCHY_TRACT_REGION arms it with a
+# region file every participating host maps (mmap file here, DAX on real
+# CXL). OMARCHY_TRACT_NODE picks this agent's lock node id; node 0 also
+# hosts the lock manager. OMARCHY_TRACT_NODES sizes new regions;
+# OMARCHY_TRACT_MIB their chunk space. When armed, /v1/kv POSTs also
+# publish into the region (a peer host sees the slot through TraCT
+# coherence, no LAN copy), GETs fall back to a region fetch when the file
+# is not local, and listings merge. Any region failure leaves the file
+# behavior exactly as before - the region is additive visibility, never a
+# hard dependency.
+_TRACT = None
+_TRACT_MU = threading.Lock()
+
+
+def tract_kv_state():
+    """(region, node) for this agent, or None when TraCT is not armed or
+    the region cannot be opened."""
+    global _TRACT
+    path = os.environ.get("OMARCHY_TRACT_REGION")
+    if not path:
+        return None
+    with _TRACT_MU:
+        if _TRACT is None:
+            try:
+                reg = tract.open_or_create(
+                    path,
+                    n_nodes=int(os.environ.get("OMARCHY_TRACT_NODES", "4")),
+                    mib=int(os.environ.get("OMARCHY_TRACT_MIB", "64")))
+            except (OSError, tract.TractUnavailable):
+                return None
+            try:
+                node_id = int(os.environ.get("OMARCHY_TRACT_NODE", "0"))
+                node = tract.Node(reg, node_id)
+            except ValueError:
+                return None
+            if node_id == 0:
+                tract.LockManager(reg).start()
+            _TRACT = (reg, node)
+        return _TRACT
+
+
+def kv_list_tract():
+    """Region-held objects when TraCT is armed; [] when it is not. The
+    caller merges with the file listing - a file row wins the name."""
+    st = tract_kv_state()
+    if st is None:
+        return []
+    try:
+        return tract.kv_list(*st)
+    except tract.TractUnavailable:
+        return []
 
 
 def median(xs):
@@ -711,7 +765,10 @@ class Handler(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query,
                                              keep_blank_values=True)
             if "name" not in query:  # no name: the non-coherent KV inventory
-                return self._json(200, {"kv": kv_list_dir()})
+                rows = kv_list_dir()
+                held = {r["name"] for r in rows}
+                rows += [r for r in kv_list_tract() if r["name"] not in held]
+                return self._json(200, {"kv": rows})
             try:
                 path = kv_file_path(query["name"][0])
             except ValueError as e:
@@ -721,6 +778,22 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.path.isfile(path):
                     raise FileNotFoundError(path)
             except OSError:
+                st = None  # not a local file: try the shared region below
+            if st is None:
+                state = tract_kv_state()
+                if state is not None:
+                    try:
+                        data = tract.kv_fetch(*state, query["name"][0])
+                    except (KeyError, tract.TractUnavailable):
+                        data = None
+                    if data is not None:
+                        self.send_response(200)
+                        self.send_header("Content-Type",
+                                         "application/octet-stream")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
                 return self._json(404, {"error": "not found"})
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -822,9 +895,10 @@ class Handler(BaseHTTPRequestHandler):
             # keep-armed reuse: the shim stays open with the entry; the TTL
             # reaper and a superseding arm own the cleanup
         if self.path.startswith("/v1/kv"):
+            query_name = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query).get("name", [""])[0]
             try:
-                path = kv_file_path(urllib.parse.parse_qs(
-                    urllib.parse.urlparse(self.path).query).get("name", [""])[0])
+                path = kv_file_path(query_name)
             except ValueError as e:
                 return self._json(400, {"error": str(e)})
             n = int(self.headers.get("Content-Length") or 0)
@@ -832,11 +906,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "empty body"})
             try:
                 stored, sha = kv_put(path, self.rfile, n)
-                return self._json(200, {"bytes": stored, "sha256": sha})
             except ValueError as e:
                 return self._json(400, {"error": str(e)})
             except OSError as e:
                 return self._json(500, {"error": str(e)})
+            # The file is canonical; the region copy is additive visibility
+            # for hosts that map it. A failed publish never fails the POST.
+            published = False
+            state = tract_kv_state()
+            if state is not None:
+                try:
+                    tract.kv_publish_file(*state, query_name, path)
+                    published = True
+                except tract.TractUnavailable:
+                    pass
+            return self._json(200, {"bytes": stored, "sha256": sha,
+                                    "tract": published})
         if self.path in ("/v1/rank/start", "/v1/rank/stop", "/v1/rpc/start", "/v1/rpc/stop", "/v1/gpu-cap"):
             try:
                 req = self._body()
