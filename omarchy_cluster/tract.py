@@ -205,15 +205,18 @@ class Region:
         total = dummy.total
         if path is None:
             buf = bytearray(total)
+            f = None
         else:
             if not os.path.exists(path) or os.path.getsize(path) < total:
                 with open(path, "wb") as f:
                     f.truncate(total)
             f = open(path, "r+b")
             buf = mmap.mmap(f.fileno(), 0)
-            f.close()  # the mapping keeps its own reference
         mem = NonCoherentMemory(buf, n_nodes)
         reg = cls(mem, n_nodes, n_groups, n_chunks, chunk_size, n_dir)
+        # Keep the fd alive for the region's lifetime; some platforms
+        # touch it when the mapping is torn down.
+        reg._file = f
         header = struct.pack(_HEADER_FMT, _MAGIC, n_nodes, n_groups,
                              n_chunks, chunk_size, n_dir)
         mem.device_write(0, header + bytes(CACHELINE - len(header)))

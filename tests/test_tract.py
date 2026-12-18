@@ -102,17 +102,24 @@ def test_lock_mutual_exclusion_zero_lost_updates(world):
 
 
 def test_unlocked_counter_corrupts(world):
-    """Counterexample: the same increments without the lock lose updates."""
+    """Counterexample: the same increments without the lock lose updates.
+
+    Deterministic: a barrier guarantees every node reads the same value
+    before any writes, so each round commits exactly one increment.
+    """
     reg, _, nodes = world
     off = reg.chunks_off + 64
     reg.mem.fp_write(0, off, (0).to_bytes(8, "little"))
-    iters = 60
+    bar = threading.Barrier(3)
+    iters = 20
 
     def worker(node):
         for _ in range(iters):
+            bar.wait()
             cur = int.from_bytes(reg.mem.fp_read(node.id, off, 8), "little")
-            time.sleep(0)  # expose the read->write window
+            bar.wait()  # every node read the same v before any write
             reg.mem.fp_write(node.id, off, (cur + 1).to_bytes(8, "little"))
+            bar.wait()  # all writes committed before the next round
 
     threads = [threading.Thread(target=worker, args=(nodes[n],))
                for n in range(3)]
@@ -120,7 +127,7 @@ def test_unlocked_counter_corrupts(world):
         t.start()
     for t in threads:
         t.join()
-    assert int.from_bytes(reg.mem.device_read(off, 8), "little") < 3 * iters
+    assert int.from_bytes(reg.mem.device_read(off, 8), "little") == iters
 
 
 def test_release_ack_clears_grant(world):
