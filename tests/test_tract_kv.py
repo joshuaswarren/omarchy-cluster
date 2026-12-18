@@ -219,6 +219,25 @@ def test_reader_never_sees_torn_republish(region):
     assert seen.issubset(set(versions))  # only complete versions
 
 
+def test_node_id_bounds_checked(region):
+    """A node_id outside 0..n_nodes-1 would place req/granted writes past
+    the node slice onto directory space - rejected at construction."""
+    reg, _, _ = region
+    tract.Node(reg, reg.n_nodes - 1)  # the last valid id is fine
+    for bad in (-1, reg.n_nodes, 99):
+        with pytest.raises(ValueError):
+            tract.Node(reg, bad)
+
+
+def test_tractkv_node_id_out_of_range(region):
+    """The same check reaches TractKv endpoints through _tract_region."""
+    reg, path, _ = region
+    with pytest.raises(ValueError):
+        joint_engine._tract_region(path, reg.n_nodes)
+    with pytest.raises(ValueError):
+        joint_engine._tract_region(path, -3)
+
+
 def test_region_open_shared_file(region):
     """Region.open attaches a second mapper to the same file: what node 1
     publishes through its map is visible to node 2 through the other."""

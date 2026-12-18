@@ -347,6 +347,9 @@ class Node:
     """One host: local locks in DRAM plus its slice of the shared lock groups."""
 
     def __init__(self, region, node_id, acquire_timeout_s=30.0):
+        if not 0 <= node_id < region.n_nodes:
+            raise ValueError("node_id %r outside 0..%d"
+                             % (node_id, region.n_nodes - 1))
         self.reg = region
         self.id = node_id
         self.timeout = acquire_timeout_s

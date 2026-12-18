@@ -140,10 +140,14 @@ def tract_kv_state():
                     mib=int(os.environ.get("OMARCHY_TRACT_MIB", "64")))
             except (OSError, tract.TractUnavailable):
                 return None
-            node_id = int(os.environ.get("OMARCHY_TRACT_NODE", "0"))
+            try:
+                node_id = int(os.environ.get("OMARCHY_TRACT_NODE", "0"))
+                node = tract.Node(reg, node_id)
+            except ValueError:
+                return None
             if node_id == 0:
                 tract.LockManager(reg).start()
-            _TRACT = (reg, tract.Node(reg, node_id))
+            _TRACT = (reg, node)
         return _TRACT
 
 
