@@ -51,16 +51,23 @@ def _optional_int(obj: Dict[str, Any], *keys: str, default: int) -> int:
     return int(default)
 
 
-def _clamp_generation_params(max_tokens: int, block_size: int) -> tuple[int, int]:
+def _clamp_generation_params(
+    max_tokens: int,
+    block_size: int,
+    *,
+    tap_layers: Sequence[int] | None = None,
+    hidden_dim: int = spec.DEFAULT_HIDDEN_DIM,
+) -> tuple[int, int]:
     if max_tokens < 1 or max_tokens > spec.MAX_MAX_TOKENS:
         raise EdgeHubError(
             "request",
             "max_tokens must be between 1 and %d" % spec.MAX_MAX_TOKENS,
         )
-    if block_size < 2 or block_size > spec.MAX_BLOCK_SIZE:
+    block_cap = spec.http_limited_max_block_size(tap_layers, hidden_dim)
+    if block_size < 2 or block_size > block_cap:
         raise EdgeHubError(
             "request",
-            "block_size must be between 2 and %d" % spec.MAX_BLOCK_SIZE,
+            "block_size must be between 2 and %d" % block_cap,
         )
     return max_tokens, block_size
 
@@ -93,11 +100,18 @@ def _parse_verify_response(vres: Dict[str, Any], draft_tokens: List[int]) -> tup
     return accepted, verified
 
 
-def _post(url: str, payload: dict, timeout: float = 600) -> dict:
+def _post(
+    url: str,
+    payload: dict,
+    timeout: float = 600,
+    *,
+    use_cluster_bearer: bool = False,
+) -> dict:
     headers = {"Content-Type": "application/json"}
-    tok = cluster_token.read()
-    if tok:
-        headers["Authorization"] = "Bearer " + tok
+    if use_cluster_bearer:
+        tok = cluster_token.read()
+        if tok:
+            headers["Authorization"] = "Bearer " + tok
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
@@ -216,7 +230,7 @@ def hub_verify(cfg: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
         if hidden != cfg["hidden_dim"]:
             raise EdgeHubError("verify", "tap hidden %d != configured %d" % (hidden, cfg["hidden_dim"]))
     if cfg.get("verifier_url"):
-        return _post(cfg["verifier_url"] + "/verify", body)
+        return _post(cfg["verifier_url"] + "/verify", body, use_cluster_bearer=False)
     fn = cfg["verify_fn"]
     return fn(cfg, body)
 
@@ -242,7 +256,12 @@ def edge_generate(cfg: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
         prompt = str(req.get("prompt") or "")
         max_tokens = _optional_int(req, "max_tokens", "n_predict", default=64)
         block_size = _optional_int(req, "block_size", default=cfg["block_size"])
-        max_tokens, block_size = _clamp_generation_params(max_tokens, block_size)
+        max_tokens, block_size = _clamp_generation_params(
+            max_tokens,
+            block_size,
+            tap_layers=cfg["tap_layers"],
+            hidden_dim=cfg["hidden_dim"],
+        )
         n_spec = max(0, block_size - 1)
         draft_fn = cfg["draft_fn"]
         prompt_digest = hashlib.sha256(prompt.encode()).digest()
@@ -272,7 +291,11 @@ def edge_generate(cfg: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
                 "block_size": block_size,
             }
             t_v0 = time.perf_counter()
-            vres = _post(cfg["hub_verify_url"] + "/verify", verify_body)
+            vres = _post(
+                cfg["hub_verify_url"] + "/verify",
+                verify_body,
+                use_cluster_bearer=True,
+            )
             tel["phases"].setdefault("verify_ms", 0.0)
             tel["phases"]["verify_ms"] += round((time.perf_counter() - t_v0) * 1e3, 3)
             tel["draft_blocks"] += 1

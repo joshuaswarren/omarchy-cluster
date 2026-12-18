@@ -209,6 +209,130 @@ def test_hub_verify_rejects_bad_block_index(edge_hub_pair):
     assert exc.value.code == 400
 
 
+def test_edge_generate_rejects_negative_accepted(edge_hub_pair):
+    hub_url, _, edge_cfg = edge_hub_pair
+    cfg = dict(edge_cfg)
+    cfg["hub_verify_url"] = hub_url
+    with patch.object(deh, "_post", return_value={"accepted": -1, "verified_tokens": []}):
+        res = deh.edge_generate(cfg, {"prompt": "x", "max_tokens": 4, "block_size": 4})
+    assert res.get("error")
+    assert res["telemetry"]["draft_blocks"] == 1
+
+
+def test_edge_generate_rejects_verified_len_mismatch(edge_hub_pair):
+    hub_url, _, edge_cfg = edge_hub_pair
+    cfg = dict(edge_cfg)
+    cfg["hub_verify_url"] = hub_url
+    with patch.object(
+        deh,
+        "_post",
+        return_value={"accepted": 2, "verified_tokens": [1]},
+    ):
+        res = deh.edge_generate(cfg, {"prompt": "x", "max_tokens": 4, "block_size": 4})
+    assert res.get("error")
+    assert "verified_tokens len" in res["error"]
+
+
+def test_http_limited_max_block_size_default():
+    cap = spec.http_limited_max_block_size(spec.DEFAULT_TAP_LAYERS, spec.DEFAULT_HIDDEN_DIM)
+    assert cap >= 2
+    assert cap < spec.MAX_BLOCK_SIZE
+    assert spec.estimate_verify_json_bytes(cap - 1) <= spec.MAX_HTTP_BODY_BYTES
+    assert spec.estimate_verify_json_bytes(cap) > spec.MAX_HTTP_BODY_BYTES
+
+
+def test_edge_generate_rejects_block_size_over_http_cap(edge_hub_pair):
+    _hub_url, _edge_url, edge_cfg = edge_hub_pair
+    cap = spec.http_limited_max_block_size(edge_cfg["tap_layers"], edge_cfg["hidden_dim"])
+    res = deh.edge_generate(
+        edge_cfg,
+        {"prompt": "x", "max_tokens": 4, "block_size": cap + 1},
+    )
+    assert res.get("error")
+    assert "block_size" in res["error"]
+
+
+def test_edge_generate_rejects_oversized_block_size(edge_hub_pair):
+    _hub_url, _edge_url, edge_cfg = edge_hub_pair
+    res = deh.edge_generate(edge_cfg, {"prompt": "x", "max_tokens": 4, "block_size": 1500})
+    assert res.get("error")
+    assert "block_size" in res["error"]
+
+
+def test_hub_verifier_downstream_omits_cluster_bearer(monkeypatch, tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    token_path = tmp_path / ".config" / "omarchy-cluster" / "token"
+    token_path.parent.mkdir(parents=True)
+    token_path.write_text("cluster-secret\n")
+    seen: list[str | None] = []
+
+    class StubVerifier(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append(self.headers.get("Authorization"))
+            body = b'{"accepted":1,"verified_tokens":[1]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), StubVerifier)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cfg = deh.hub_cfg(verifier_url=f"http://127.0.0.1:{port}")
+        deh.hub_verify(cfg, {"draft_tokens": [1]})
+    finally:
+        srv.shutdown()
+    assert seen == [None]
+
+
+def test_remote_verify_requires_bearer(edge_hub_pair, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    hub_url, _edge_url, _cfg = edge_hub_pair
+    token_path = tmp_path / ".config" / "omarchy-cluster" / "token"
+    token_path.parent.mkdir(parents=True)
+    token_path.write_text("edge-hub-secret\n")
+    monkeypatch.setattr(deh.HubHandler, "_peer_is_local", lambda self: False)
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        hub_url + "/verify",
+        data=json.dumps({"draft_tokens": [1]}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(req, timeout=5)
+    assert exc.value.code == 401
+
+
+def test_remote_generate_requires_bearer(edge_hub_pair, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _hub_url, edge_url, _cfg = edge_hub_pair
+    token_path = tmp_path / ".config" / "omarchy-cluster" / "token"
+    token_path.parent.mkdir(parents=True)
+    token_path.write_text("edge-hub-secret\n")
+    monkeypatch.setattr(deh.EdgeHandler, "_peer_is_local", lambda self: False)
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        f"{edge_url}/generate",
+        data=json.dumps({"prompt": "x", "max_tokens": 2}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(req, timeout=5)
+    assert exc.value.code == 401
+
+
 def test_edge_health_and_status(edge_hub_pair):
     hub_url, edge_url, _cfg = edge_hub_pair
     import urllib.request

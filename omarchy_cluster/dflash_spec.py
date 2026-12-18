@@ -24,6 +24,8 @@ DEFAULT_NUM_SPECULATIVE = 7
 MAX_MAX_TOKENS = 4096
 MAX_BLOCK_SIZE = 128
 MAX_HTTP_BODY_BYTES = 1 << 20
+# Conservative JSON overhead for edge verify_body metadata (excludes tap_blob_b64).
+_VERIFY_JSON_OVERHEAD = 320
 
 # Modules that must not be FP8/INT4 (vllm#74266, Red Hat selective quant).
 BF16_FP32_MATH_MODULES: tuple[str, ...] = (
@@ -73,6 +75,36 @@ def wire_tap_blob_bytes(
     n_pos = int(num_positions)
     per_pos = n_layers * (2 + int(hidden_dim) * 2)
     return _WIRE_HEADER_BYTES + n_pos * per_pos
+
+
+def estimate_verify_json_bytes(
+    num_draft_tokens: int,
+    tap_layers: Sequence[int] | None = None,
+    hidden_dim: int = DEFAULT_HIDDEN_DIM,
+) -> int:
+    """Upper bound on POST /verify JSON size for one draft block."""
+    n = int(num_draft_tokens)
+    wire = wire_tap_blob_bytes(n, tap_layers, hidden_dim)
+    b64_len = ((wire + 2) // 3) * 4
+    return _VERIFY_JSON_OVERHEAD + b64_len + (6 * n)
+
+
+def http_limited_max_block_size(
+    tap_layers: Sequence[int] | None = None,
+    hidden_dim: int = DEFAULT_HIDDEN_DIM,
+    max_body: int = MAX_HTTP_BODY_BYTES,
+) -> int:
+    """Largest block_size where one edge->hub /verify body fits max_body."""
+    lo, hi = 2, MAX_BLOCK_SIZE
+    best = 2
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if estimate_verify_json_bytes(mid - 1, tap_layers, hidden_dim) <= max_body:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 def pack_tap_blob(
