@@ -111,6 +111,18 @@ def test_free_pages_rejects_foreign_and_locked_pages():
     p.check()
 
 
+def test_free_pages_with_a_duplicate_id_frees_it_once():
+    p = pool()
+    a = p.alloc_pages("a", 3)
+    p.free_pages("a", [a[0], a[0]])
+    assert p.used_pages == 2
+    assert p.table("a") == tuple(a[1:])
+    p.check()
+    p.free_pages("a", [a[1], a[2], a[1]])
+    assert p.used_pages == 0 and p.free_segment_count == p.n
+    p.check()
+
+
 def test_tables_are_per_request_and_layer():
     p = pool()
     p.alloc_pages(("r1", 0), 2)
@@ -304,6 +316,34 @@ def test_locks_are_counted_and_unlock_without_lock_is_an_error():
     p.check()
 
 
+def test_unlock_is_all_or_nothing():
+    p = pool()
+    a = p.alloc_pages("a", 2)
+    p.lock_pages(a[:1])
+    with pytest.raises(ValueError):
+        p.unlock_pages([a[0], a[1]])   # a[1] was never locked
+    p.unlock_pages(a[:1])              # a[0] is still locked exactly once
+    with pytest.raises(ValueError):
+        p.unlock_pages([a[0], a[0]])
+    p.lock_pages(a[:1])
+    p.lock_pages(a[:1])
+    p.unlock_pages([a[0], a[0]])       # two locks, two unlocks in one call
+    p.check()
+
+
+def test_deferred_retain_reports_the_segments_only_when_they_are_emptied():
+    p = pool()
+    p.alloc_pages("a", 4)
+    b = p.alloc_pages("b", 2)
+    p.lock_pages([b[0]])
+    r = p.recycle_segments([1], retain=True)
+    assert not r.done and r.retained == ()
+    assert p.reserved_segment_count == 0
+    (fin,) = p.unlock_pages([b[0]])
+    assert list(fin.retained) == [1] and p.reserved_segment_count == 1
+    p.check()
+
+
 def test_moving_pages_cannot_be_freed_until_the_recycle_finishes():
     p = pool()
     p.alloc_pages("a", 4)
@@ -352,6 +392,41 @@ def test_prefetch_buffers_hold_two_layers_not_all():
     assert b2 == 0                      # layer 2 reuses layer 0's buffer
     assert len(p.table(("r", 0))) == 2  # kept pages live in regular segments
     p.check()
+
+
+def test_fetch_needs_a_positive_segment_count():
+    p = pool(n=32)
+    bufs = PrefetchBuffers(p)
+    bufs.resize(2)
+    for n in (0, -1):
+        with pytest.raises(ValueError):
+            bufs.begin_fetch(0, n)
+    assert bufs.begin_fetch(0, 1)[0] == 0   # the refused calls claimed nothing
+
+
+def test_release_is_refused_while_a_fetch_is_in_flight():
+    p = pool(n=32)
+    bufs = PrefetchBuffers(p)
+    bufs.resize(2)
+    bufs.begin_fetch(0, 2)
+    with pytest.raises(BufferBusy):
+        bufs.release()
+    assert p.reserved_segment_count == 4
+    bufs.finish_layer(0, "k", 0)
+    bufs.release()
+    assert p.reserved_segment_count == 0
+    p.check()
+
+
+def test_finish_layer_returns_the_kept_page_ids():
+    p = pool(n=32)
+    bufs = PrefetchBuffers(p)
+    bufs.resize(2)
+    bufs.begin_fetch(0, 2)
+    kept = bufs.finish_layer(0, ("r", 0), 3)
+    assert kept == list(p.table(("r", 0))) and len(kept) == 3
+    bufs.begin_fetch(1, 1)
+    assert bufs.finish_layer(1, ("r", 1), 0) == []
 
 
 def test_fetch_larger_than_a_buffer_is_refused():

@@ -30,7 +30,7 @@ Not modelled: prefix-cache reference counts and hashes, the host KV pool, the
 bandwidth-aware request scheduler, and the migration GPU kernel itself.
 """
 import math
-from collections import namedtuple
+from collections import Counter, namedtuple
 
 PAGE_BYTES = 16 * 1024
 SEGMENT_TOKENS = 256
@@ -154,7 +154,7 @@ class LogKVPool:
         """Free `pages` (default: all) of `key`'s table. A page that attention
         has locked or that is mid-recycle cannot be freed."""
         table = self._tables.get(key, [])
-        victims = list(table) if pages is None else list(pages)
+        victims = list(table) if pages is None else list(dict.fromkeys(pages))
         have = set(table)
         for p in victims:
             if p not in have:
@@ -266,14 +266,15 @@ class LogKVPool:
 
     def unlock_pages(self, pages):
         """Release attention locks. Returns the recycles this let finish."""
-        for p in pages:
-            n = self._locks.get(p, 0)
-            if n <= 0:
+        pages = list(pages)
+        for p, times in Counter(pages).items():
+            if self._locks.get(p, 0) < times:
                 raise ValueError(f"page {p} is not locked")
-            if n == 1:
+        for p in pages:
+            if self._locks[p] == 1:
                 del self._locks[p]
             else:
-                self._locks[p] = n - 1
+                self._locks[p] -= 1
         done = [r for r in self._pending if not any(m in self._locks for m in r["moves"])]
         for rec in done:
             self._pending.remove(rec)
@@ -284,8 +285,9 @@ class LogKVPool:
 
         With retain=True the emptied segments are handed back in `.retained`
         (reserved for the caller) instead of joining the free list. `.done` is
-        False while a locked page defers the finish; the table update and the
-        free then happen in unlock_pages."""
+        False while a locked page defers the finish; `.retained` is then empty,
+        and the table update, the free and the retained segments come from the
+        result unlock_pages returns."""
         srcs = list(dict.fromkeys(srcs))
         for seg in srcs:
             if self._state[seg] not in (_PARTIAL, _FULL):
@@ -315,7 +317,7 @@ class LogKVPool:
         rec = {"moves": moves, "dests": frozenset(dests), "srcs": srcs, "retain": retain}
         if any(old in self._locks for old in moves):
             self._pending.append(rec)
-            return RecycleResult(moves, srcs if retain else (), False)
+            return RecycleResult(moves, (), False)
         return self._finish(rec)
 
     def _finish(self, rec):
@@ -425,6 +427,8 @@ class PrefetchBuffers:
     def begin_fetch(self, layer, segments):
         """Claim the next buffer for layer's fetch. Returns the buffer index and
         the segments the DMA lands in."""
+        if segments <= 0:
+            raise ValueError("a fetch needs at least one segment")
         b = self._next
         if self._layer[b] is not None:
             raise BufferBusy(f"buffer {b} still holds layer {self._layer[b]}")
@@ -439,16 +443,18 @@ class PrefetchBuffers:
         regular segments and free the buffer for the layer two ahead."""
         if layer not in self._layer:
             raise ValueError(f"layer {layer} is not in a buffer")
-        if keep_pages:
-            self._pool.alloc_pages(keep_key, keep_pages)
+        kept = self._pool.alloc_pages(keep_key, keep_pages) if keep_pages else []
         self._layer[self._layer.index(layer)] = None
-        return keep_pages
+        return kept
 
     def release(self):
+        """Return both buffers to the pool. Refused while a fetch is in flight."""
+        if any(layer is not None for layer in self._layer):
+            raise BufferBusy("release with a layer in flight")
         for buf in self._segs:
             self._pool.free_segments(buf)
             del buf[:]
-        self._layer = [None, None]
+        self._next = 0
 
 
 def prefetch_buffer_segments(per_layer_segments, buffers=2):
