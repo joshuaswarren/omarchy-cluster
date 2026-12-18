@@ -55,6 +55,9 @@ struct shim_ctx {
     uint64_t peer_vaddr;
     uint32_t peer_rkey;
     uint32_t self_psn;
+    void *stage_buf;
+    struct ibv_mr *stage_mr;
+    size_t stage_len;
 };
 
 static struct shim_ctx ctxs[ROCE_SHIM_MAX_CTX];
@@ -1096,6 +1099,147 @@ int32_t roce_shim_exchange_reduce(int32_t h, size_t tx_off, size_t rx_off,
     }
 }
 
+/* ---------- staged writes (CP-KV contiguous send-buffer staging) ----------
+ *
+ * The scatter-gather path posts one RDMA_WRITE per KV chunk; with chunks
+ * scattered across the registered buffer that is one ibv_post_send and one
+ * completion poll per chunk. Staging gathers up to a batch of chunk
+ * payloads into a second registered buffer (cheap host memcpys), then
+ * posts the packed batch as a single RDMA_WRITE into the peer's staged
+ * window: one post and one poll carry the whole batch. The peer consumes
+ * the staged window in the batch's chunk order (CP-KV staged framing;
+ * arXiv:2612.26616v2). */
+
+#define ROCE_SHIM_STAGE_MAX ((size_t)16 * 1024 * 1024)
+
+int32_t roce_shim_stage_alloc(int32_t h, size_t n)
+{
+    struct shim_ctx *g = ctx_take(h);
+    if (!g)
+        return -4;
+    if (!g->pd) {
+        ctx_put();
+        return -4;
+    }
+    if (n == 0 || n > ROCE_SHIM_STAGE_MAX) {
+        ctx_put();
+        return -1;
+    }
+    if (g->stage_buf) {
+        free(g->stage_buf);
+        g->stage_buf = NULL;
+    }
+    if (g->stage_mr && ibv_dereg_mr(g->stage_mr)) {
+        g->stage_mr = NULL;
+        ctx_put();
+        return -1;
+    }
+    g->stage_mr = NULL;
+    if (posix_memalign(&g->stage_buf, 4096, n)) {
+        ctx_put();
+        return -1;
+    }
+    memset(g->stage_buf, 0, n);
+    g->stage_len = n;
+    g->stage_mr = ibv_reg_mr(g->pd, g->stage_buf, n, IBV_ACCESS_LOCAL_WRITE);
+    if (!g->stage_mr) {
+        free(g->stage_buf);
+        g->stage_buf = NULL;
+        g->stage_len = 0;
+        ctx_put();
+        return -1;
+    }
+    ctx_put();
+    return 0;
+}
+
+int32_t roce_shim_stage_fill(int32_t h, size_t stage_off, size_t src_off,
+                             size_t n)
+{
+    struct shim_ctx *g = ctx_take(h);
+    if (!g)
+        return -4;
+    if (!g->stage_buf || !g->mr) {
+        ctx_put();
+        return -4;
+    }
+    if (!range_ok(g->stage_len, stage_off, n) ||
+        !range_ok(g->len, src_off, n)) {
+        ctx_put();
+        return -1;
+    }
+    memcpy((char *)g->stage_buf + stage_off, (char *)g->buf + src_off, n);
+    ctx_put();
+    return 0;
+}
+
+/* RDMA_WRITE of the staged buffer's [stage_off, stage_off+n) to the peer's
+ * staged window at dst_off, completed and status-checked. n carries the
+ * whole packed batch: one post and one poll per up-to-B chunks. */
+int32_t roce_shim_stage_write_to(int32_t h, size_t dst_off, size_t stage_off,
+                                 size_t n)
+{
+    struct shim_ctx *g = ctx_take(h);
+    if (!g)
+        return -4;
+    if (!g->qp || !g->stage_mr) {
+        ctx_put();
+        return -4;
+    }
+    if (!range_ok(g->stage_len, stage_off, n)) {
+        ctx_put();
+        return -1;
+    }
+    struct ibv_sge sge;
+    memset(&sge, 0, sizeof sge);
+    sge.addr = (uintptr_t)g->stage_buf + stage_off;
+    sge.length = n;
+    sge.lkey = g->stage_mr->lkey;
+    struct ibv_send_wr wr, *bad = NULL;
+    memset(&wr, 0, sizeof wr);
+    wr.wr_id = 3;
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+    wr.opcode = IBV_WR_RDMA_WRITE;
+    wr.send_flags = IBV_SEND_SIGNALED;
+    wr.wr.rdma.remote_addr = g->peer_vaddr + dst_off;
+    wr.wr.rdma.rkey = g->peer_rkey;
+    if (ibv_post_send(g->qp, &wr, &bad)) {
+        ctx_put();
+        return -1;
+    }
+    struct ibv_wc wc;
+    for (;;) {
+        int c = ibv_poll_cq(g->cq, 1, &wc);
+        if (c < 0) {
+            ctx_put();
+            return -2;
+        }
+        if (c == 1) {
+            ctx_put();
+            return wc.status == IBV_WC_SUCCESS ? 0 : (int32_t)wc.status;
+        }
+    }
+}
+
+int32_t roce_shim_stage_free(int32_t h)
+{
+    struct shim_ctx *g = ctx_take(h);
+    if (!g)
+        return -4;
+    if (g->stage_mr && ibv_dereg_mr(g->stage_mr)) {
+        g->stage_mr = NULL;
+        ctx_put();
+        return -1;
+    }
+    g->stage_mr = NULL;
+    free(g->stage_buf);
+    g->stage_buf = NULL;
+    g->stage_len = 0;
+    ctx_put();
+    return 0;
+}
+
 static int32_t close_internal(int32_t h, int detach_buf, void **out_buf)
 {
     struct shim_ctx *g;
@@ -1110,6 +1254,10 @@ static int32_t close_internal(int32_t h, int detach_buf, void **out_buf)
     int rc = 0;
     if (g->mr && ibv_dereg_mr(g->mr))
         rc = -1;
+    if (g->stage_mr && ibv_dereg_mr(g->stage_mr))
+        rc = -1;
+    free(g->stage_buf);
+    g->stage_buf = NULL;
     if (g->qp && ibv_destroy_qp(g->qp))
         rc = -1;
     if (g->cq && ibv_destroy_cq(g->cq))
