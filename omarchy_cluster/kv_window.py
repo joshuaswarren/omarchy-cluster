@@ -1,0 +1,300 @@
+"""TraCT's two-tiered lock + software visibility barrier over a shared KV
+slot window (OECP-1 §5.3 binding 2, arXiv:2612.13607).
+
+The joint handoff today publishes slot files by temp+rename and moves them by
+copy (`joint_engine.transport_kv`) — safe but it copies every byte. On a CXL
+pool or TB5 RDMA window the bytes are already shared and the problem becomes
+visibility: peers map the same window with no hardware cache coherence, so a
+writer must make its writes visible on purpose before anyone trusts them.
+OECP-1 mandates three invariants; this module implements all three over one
+mmap'ed file (the fabric is transport-agnostic — the same window file maps on
+every node):
+
+1. **Pointer-free offset directory** — every cross-reference in the window is
+   a base-relative ``uint64`` byte offset, never a host pointer, so peers with
+   independent address spaces traverse the pool safely.
+2. **Two-tiered inter-node lock** — a node-local lock guards all local work
+   (allocation, payload writes, reads); the coarse fabric lease is taken ONLY
+   for directory mutation and slot reclamation. The hot read path never
+   touches the fabric tier, keeping cross-interconnect atomic traffic off it.
+3. **Software visibility barrier** — a publisher flushes dirty payload lines
+   (msync; on hardware ``clwb`` / ``dc cvac``) BEFORE the directory write,
+   bumps the publish epoch only after the directory flush, and the epoch
+   write is the release point. Readers acquire the epoch, invalidate stale
+   lines (an ordering marker here; a real invalidate on hardware), then read.
+   Every slot carries a CRC; torn bytes raise instead of serving.
+
+The tests prove the protocol: flush-before-publish ordering, epoch
+monotonicity, lease exclusivity and lease-free reads, torn-write immunity,
+pointer-freeness. The hardware cache instructions are documented mapping
+points, not simulated.
+"""
+from __future__ import annotations
+
+import errno
+import fcntl
+import mmap
+import os
+import struct
+import threading
+import time
+import zlib
+
+MAGIC = b"OCKW1\x00"  # exactly the 6 bytes the 6s header field carries
+VERSION = 1
+HEADER_SIZE = 64
+# header layout: magic 6 | version u32 | header_size u32 | arena_offset u64 |
+# arena_size u64 | publish_epoch u64 | dir_epoch u64 | header_crc u64 | pad 10
+_HEAD_FMT = "<6sIIQQQQ"      # everything before the CRC: 46 bytes
+_CRC_OFFSET = struct.calcsize(_HEAD_FMT)  # 46
+_EPOCH_OFFSET = 30
+_DIR_ENTRY_FMT = "<QQQII8x"  # name_hash, offset, length, crc32, state
+_DIR_ENTRY_SIZE = struct.calcsize(_DIR_ENTRY_FMT)
+STATE_FREE = 0
+STATE_WRITING = 1
+STATE_READY = 2
+ARENA_ALIGN = 64
+DIR_OFFSET = HEADER_SIZE
+
+
+class WindowError(RuntimeError):
+    """The window file is not a SlotWindow (magic/version refuse)."""
+
+
+class SlotCorrupt(WindowError):
+    """A published slot failed its CRC: torn or half-flushed bytes were seen."""
+
+
+class LeaseHeld(WindowError):
+    """The fabric lease is held elsewhere and the wait budget ran out."""
+
+
+def _crc(data: bytes) -> int:
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def _name_hash(name: str) -> int:
+    return zlib.crc32(name.encode("utf-8")) & 0xFFFFFFFFFFFFFFFF
+
+
+class _FabricLease:
+    """Tier 2: the coarse cross-node lease. flock models the exclusive
+    fabric-level lock for co-located tests; on real hardware this is the
+    inter-node atomic/lease primitive."""
+
+    def __init__(self, path: str, timeout: float):
+        self._path = path
+        self._timeout = timeout
+        self._fd: int | None = None
+
+    def __enter__(self):
+        self._fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + self._timeout
+        while True:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError as e:
+                if e.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                if time.monotonic() > deadline:
+                    os.close(self._fd)
+                    self._fd = None
+                    raise LeaseHeld("fabric lease busy: %s" % self._path)
+                time.sleep(0.005)
+
+    def __exit__(self, *exc):
+        if self._fd is not None:
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+            os.close(self._fd)
+            self._fd = None
+        return False
+
+
+class SlotWindow:
+    """A mapped window with TraCT's two-tier lock and visibility barrier."""
+
+    def __init__(self, path: str, size: int = 4 << 20, n_slots: int = 64,
+                 lease_timeout: float = 5.0):
+        self.path = path
+        self.lease_path = path + ".lease"
+        self.n_slots = n_slots
+        self.dir_size = n_slots * _DIR_ENTRY_SIZE
+        self.arena_offset = (DIR_OFFSET + self.dir_size + ARENA_ALIGN - 1) \
+            & ~(ARENA_ALIGN - 1)
+        self.arena_size = size - self.arena_offset
+        if self.arena_size <= 0:
+            raise ValueError("window too small for its directory")
+        self.lease_timeout = lease_timeout
+        # Tier 1: node-local. Guards allocation and payload writes for all
+        # local threads; never leaves this host.
+        self._local = threading.RLock()
+        self._journal: list[str] = []  # barrier ordering proof (tests)
+        self._slot_stride = self.arena_size // max(self.n_slots, 1)
+
+        existed = os.path.exists(path)
+        if existed and os.path.getsize(path) not in (0, size):
+            # a foreign or wrong-sized file is never reformatted: refuse
+            raise WindowError("refusing to take over %s (%d bytes)"
+                              % (path, os.path.getsize(path)))
+        fresh = not existed or os.path.getsize(path) == 0
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if os.path.getsize(path) != size:
+                os.ftruncate(fd, size)
+            self._map = mmap.mmap(fd, size)
+        finally:
+            os.close(fd)
+        if fresh:
+            self._write_header(0)
+            self._map[self.dir_offset_clear():
+                      self.arena_offset] = bytes(self.arena_offset - DIR_OFFSET)
+            self._flush_range(DIR_OFFSET, self.arena_offset - DIR_OFFSET)
+            self._journal.append("format-flush")
+        else:
+            self._check_header()
+
+    # kept as a method so tests can patch the layout in one place
+    def dir_offset_clear(self) -> int:
+        return DIR_OFFSET
+
+    def _write_header(self, epoch: int) -> None:
+        head = struct.pack(_HEAD_FMT, MAGIC, VERSION, HEADER_SIZE,
+                           self.arena_offset, self.arena_size, epoch, 0)
+        body = head + struct.pack("<Q", _crc(head))
+        self._map[0:HEADER_SIZE] = body + bytes(HEADER_SIZE - len(body))
+
+    def _check_header(self) -> None:
+        if self._map[0:6] != MAGIC:
+            raise WindowError("not an omarchy-cluster slot window: bad magic")
+        magic, version, header_size, arena_offset, arena_size, epoch, dir_epoch = \
+            struct.unpack_from(_HEAD_FMT, self._map, 0)
+        (crc,) = struct.unpack_from("<Q", self._map, _CRC_OFFSET)
+        if version != VERSION or header_size != HEADER_SIZE:
+            raise WindowError("unsupported window version %d" % version)
+        if crc != _crc(self._map[0:_CRC_OFFSET]):
+            raise WindowError("window header CRC mismatch")
+        if arena_offset != self.arena_offset or arena_size != self.arena_size:
+            raise WindowError("window geometry mismatch: created with a different size/layout")
+
+    def _flush_range(self, offset: int, length: int) -> None:
+        """Software visibility barrier, write side: make dirty lines visible.
+        msync is the user-space stand-in for clwb / dc cvac + fabric fence."""
+        page = offset // mmap.PAGESIZE * mmap.PAGESIZE
+        end = min((offset + length + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+                  * mmap.PAGESIZE, len(self._map))
+        self._map.flush(page, end - page)
+        self._journal.append("flush:%d:%d" % (offset, length))
+
+    def barrier_reader_invalidate(self, epoch: int) -> None:
+        """Software visibility barrier, read side: drop stale lines before
+        trusting newly published offsets. User-space mmap on Linux needs no
+        actual invalidation, so this is an ordering marker; on hardware it
+        maps to a cache-line invalidate before the directory read."""
+        self._journal.append("invalidate:%d" % epoch)
+
+    def _read_entry(self, slot: int) -> tuple[int, int, int, int, int]:
+        return struct.unpack_from(_DIR_ENTRY_FMT, self._map,
+                                  DIR_OFFSET + slot * _DIR_ENTRY_SIZE)
+
+    def _write_entry(self, slot: int, name_hash: int, offset: int,
+                     length: int, crc: int, state: int) -> None:
+        struct.pack_into(_DIR_ENTRY_FMT, self._map,
+                         DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
+                         name_hash, offset, length, crc, state)
+
+    def _find_slot(self, name: str) -> int | None:
+        h = _name_hash(name)
+        for slot in range(self.n_slots):
+            entry = self._read_entry(slot)
+            if entry[0] == h and entry[4] in (STATE_READY, STATE_WRITING):
+                return slot
+        return None
+
+    def _epoch(self) -> int:
+        return struct.unpack_from("<Q", self._map, _EPOCH_OFFSET)[0]
+
+    def _fabric_lease(self) -> _FabricLease:
+        """Tier 2 handle: the coarse cross-node lease (flock stand-in for the
+        fabric atomic). The acquire is journaled so the tests can prove the
+        read path never takes it."""
+        self._journal.append("lease:acquire")
+        return _FabricLease(self.lease_path, self.lease_timeout)
+
+    # -- the protocol ------------------------------------------------------
+    def publish(self, name: str, payload: bytes) -> int:
+        """Publish one slot: reserve, write payload, flush it, then under the
+        fabric lease mark READY in the directory, flush it, and release a new
+        publish epoch. Returns the new epoch. Idempotent per name (replaces).
+        """
+        crc = _crc(payload)
+        with self._local:  # tier 1: all local work under the node-local lock
+            slot = self._find_slot(name)
+            if slot is None:
+                slot = next((s for s in range(self.n_slots)
+                             if self._read_entry(s)[4] == STATE_FREE), None)
+                if slot is None:
+                    raise WindowError("window full: no free slot for %r" % name)
+            offset = self.arena_offset + slot * self._slot_stride
+            if len(payload) > self._slot_stride:
+                raise WindowError("payload %d exceeds slot stride %d"
+                                  % (len(payload), self._slot_stride))
+            # Reserve (WRITING), write, flush — all before any cross-node tier.
+            self._write_entry(slot, _name_hash(name), offset, len(payload),
+                              crc, STATE_WRITING)
+            self._map[offset:offset + len(payload)] = payload
+            self._journal.append("payload-written:%s" % name)
+            self._flush_range(offset, len(payload))
+            # Tier 2: directory mutation under the fabric lease only.
+            with self._fabric_lease():
+                self._write_entry(slot, _name_hash(name), offset, len(payload),
+                                  crc, STATE_READY)
+                self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
+                                  _DIR_ENTRY_SIZE)
+                # Release point: the epoch is written after the directory
+                # flush, so an epoch a reader observes implies the payload
+                # and directory bytes are visible behind it.
+                epoch = self._epoch() + 1
+                self._map[_EPOCH_OFFSET:_EPOCH_OFFSET + 8] = struct.pack("<Q", epoch)
+                self._flush_range(_EPOCH_OFFSET, 8)
+                self._journal.append("epoch:%d" % epoch)
+            return epoch
+
+    def read(self, name: str) -> bytes:
+        """Read one published slot. Takes ONLY the node-local tier and the
+        epoch acquire; the fabric lease is never touched on this path."""
+        with self._local:
+            epoch = self._epoch()
+            self.barrier_reader_invalidate(epoch)
+            slot = self._find_slot(name)
+            if slot is None:
+                raise KeyError(name)
+            name_hash, offset, length, crc, state = self._read_entry(slot)
+            if state != STATE_READY:
+                raise KeyError(name)
+            if offset < self.arena_offset \
+                    or offset + length > self.arena_offset + self.arena_size:
+                raise SlotCorrupt("%s: directory offset outside the arena" % name)
+            payload = self._map[offset:offset + length]
+            if _crc(payload) != crc:
+                raise SlotCorrupt("%s: payload CRC mismatch" % name)
+            return bytes(payload)
+
+    def epoch(self) -> int:
+        return self._epoch()
+
+    def reclaim(self, name: str) -> bool:
+        """Free a slot: directory mutation, so the fabric lease is required."""
+        with self._local:
+            with self._fabric_lease():
+                slot = self._find_slot(name)
+                if slot is None:
+                    return False
+                self._write_entry(slot, 0, 0, 0, 0, STATE_FREE)
+                self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
+                                  _DIR_ENTRY_SIZE)
+                self._journal.append("reclaim:%s" % name)
+                return True
+
+    def close(self) -> None:
+        self._map.close()
