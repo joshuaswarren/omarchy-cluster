@@ -66,8 +66,11 @@ def _clamp_generation_params(max_tokens: int, block_size: int) -> tuple[int, int
 
 
 def _parse_verify_response(vres: Dict[str, Any], draft_tokens: List[int]) -> tuple[int, List[int]]:
+    accepted_raw: Any = vres.get("accepted")
+    if accepted_raw is None:
+        accepted_raw = 0
     try:
-        accepted = int(vres.get("accepted") if vres.get("accepted") is not None else 0)
+        accepted = int(accepted_raw)
     except (TypeError, ValueError):
         raise EdgeHubError("verify", "invalid accepted: %r" % vres.get("accepted")) from None
     if accepted < 0:
