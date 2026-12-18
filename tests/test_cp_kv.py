@@ -193,3 +193,63 @@ def test_stage_gather_write_covers_the_same_bytes_as_scatter():
     scatter_write_chunks(scatter, dst, chunks)
     assert bytes(rx.wire[dst:dst + 16 * 128]) == \
         bytes(scatter.peer.wire[dst:dst + 16 * 128])
+
+class _StageCountingLib:
+    """Pure-python shim lib that counts calls per export — enough for the
+    real Shim's stage_* ctypes path (every fn returns success)."""
+
+    def __init__(self):
+        self.counts = {}
+
+    def __getattr__(self, name):
+        def fn(*args):
+            self.counts[name] = self.counts.get(name, 0) + 1
+            return 0
+        return fn
+
+
+def test_real_shim_stage_free_forces_realloc_on_reuse():
+    """w71 on #266: Shim.stage_free dropped the C staging MR but left
+    shim._stage_len set, so the next stage_gather_write skipped stage_alloc
+    and stage_fill'd freed memory. FakeShim resets its own _stage_len and
+    hid it — this drives the REAL Shim over a counting lib: alloc must run
+    again after stage_free."""
+    from omarchy_cluster import roce_transport
+    lib = _StageCountingLib()
+    shim = roce_transport.Shim(lib)
+    shim.open(0)
+    chunks = [(i * 4096, 256) for i in range(16)]
+    stage_gather_write(shim, 0, chunks, batch=16)
+    assert lib.counts.get("roce_shim_stage_alloc") == 1
+    shim.stage_free()
+    stage_gather_write(shim, 0, chunks, batch=16)
+    assert lib.counts.get("roce_shim_stage_alloc") == 2
+
+
+def test_bench_roce_stage_has_no_undefined_names():
+    """w71 on #266: a stage_batches NameError shipped because nothing
+    scanned the tool. ruff F821/F811 is the check; skipped without ruff."""
+    import shutil
+    import subprocess
+    ruff = shutil.which("ruff")
+    if ruff is None:
+        pytest.skip("ruff not installed")
+    tool = os.path.join(os.path.dirname(__file__), "..", "tools",
+                        "bench_roce_stage.py")
+    r = subprocess.run([ruff, "check", "--select", "F821,F811", tool],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_route_head_group_2x_latency_split_is_about_75_25():
+    """w71 on #266: score = weight/latency, so a 2x-faster peer wins on
+    score 2:1 — for uniform rendezvous weights that is ~75/25, not 'twice
+    as often'. Pin the measured split (2.93:1 on the live bench)."""
+    peers = ["slow", "fast"]
+    lat = {"slow": 200.0, "fast": 100.0}
+    keys = ["hg-%d" % i for i in range(4000)]
+    wins = sum(1 for k in keys
+               if route_head_group(k, peers, lat) == "fast")
+    frac = wins / len(keys)
+    assert 0.72 <= frac <= 0.78, frac
+

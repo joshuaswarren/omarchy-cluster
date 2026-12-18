@@ -137,13 +137,13 @@ def main(argv=None):
 
         shim.wait_u64(flag_off, 1)
         verify("scatter")
-        answer(2)
-        # clear the landed window: scatter and staged write the SAME bytes
-        # to the SAME offsets, so without this the staged verify passes on
-        # scatter's leftovers even if every staged write dropped (w71 on
-        # #266). The sender waits for ack 2 before its staged leg, so this
-        # zero lands before any staged byte can arrive.
+        # clear the landed window BEFORE acking: scatter and staged write
+        # the SAME bytes to the SAME offsets, so without this the staged
+        # verify passes on scatter's leftovers even if every staged write
+        # dropped (w71 on #266). The ack releases the sender's staged leg,
+        # so the zero must land first or early batches get wiped.
         shim.write_local(0, b"\x00" * staged_span)
+        answer(2)
         shim.wait_u64(flag_off, 3)
         verify("staged")
         answer(4)
