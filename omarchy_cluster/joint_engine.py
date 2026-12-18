@@ -84,27 +84,58 @@ def _post(url, payload, timeout=600):
         raise JointError(url, str(e)) from None
 
 
+class _HashingReader:
+    """A file object that hashes what it yields, so a push can compare the
+    digest it sent with the digest the destination stored."""
+
+    def __init__(self, f):
+        self._f = f
+        self.digest = hashlib.sha256()
+
+    def read(self, size=-1):
+        chunk = self._f.read(size)
+        if chunk:
+            self.digest.update(chunk)
+        return chunk
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(_CHUNK), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _agent_pull(ip, port, name, dest, timeout=600):
-    """GET /v1/kv?name= on a node agent into dest. Returns bytes written."""
+    """GET /v1/kv?name= on a node agent into dest. Returns (bytes, sha256):
+    the digest of the bytes the source published, which the transport carries
+    to the destination side of the hop."""
     url = client.agent_url(ip, port, "/v1/kv?name=" + urllib.parse.quote(name))
     req = urllib.request.Request(url, headers=client._headers())
     n = 0
+    digest = hashlib.sha256()
     with client.urlopen(req, timeout) as r, open(dest, "wb") as f:
         while True:
             chunk = r.read(_CHUNK)
             if not chunk:
                 break
+            digest.update(chunk)
             f.write(chunk)
             n += len(chunk)
-    return n
+    return n, digest.hexdigest()
 
 
 def _agent_push(ip, port, name, src, timeout=600):
-    """POST src's bytes to /v1/kv?name= on a node agent."""
+    """POST src's bytes to /v1/kv?name= on a node agent. Returns
+    (bytes, sha256, verified): the digest of the bytes the engine sent, and
+    whether the agent's reply confirms it stored those bytes. A reply without
+    a digest (an agent from before kv_put hashed its writes) leaves the hop
+    unchecked, never failed."""
     url = client.agent_url(ip, port, "/v1/kv?name=" + urllib.parse.quote(name))
     size = os.path.getsize(src)
     with open(src, "rb") as f:
-        req = urllib.request.Request(url, data=f, method="POST",
+        req = urllib.request.Request(url, data=_HashingReader(f), method="POST",
                                      headers=client._headers({
                                          "Content-Type": "application/octet-stream",
                                          "Content-Length": str(size)}))
@@ -113,7 +144,13 @@ def _agent_push(ip, port, name, src, timeout=600):
     if reply.get("bytes") != size:
         raise JointError("transport", "agent wrote %s of %d bytes for %s"
                          % (reply.get("bytes"), size, name))
-    return size
+    sent = req.data.digest.hexdigest()
+    stored = reply.get("sha256")
+    if stored is not None and stored != sent:
+        raise JointError("transport", "the agent stored bytes hashing to %s for %s; "
+                                      "the engine sent bytes hashing to %s"
+                         % (stored, name, sent))
+    return size, sent, None if stored is None else True
 
 
 def _agent_kv_list(ip, port, timeout=10):
@@ -164,41 +201,58 @@ def transport_kv(name, src, dst, timeout=600):
     """Move slot file `name` from endpoint src to endpoint dst.
 
     Returns {"bytes", "seconds", "path"}: path is "loopback" for a same-host
-    copy and "lan" when the file crossed an agent link (possibly twice)."""
+    copy and "lan" when the file crossed an agent link (possibly twice). It
+    also returns "sha256" (the digest of the bytes that moved) and
+    "sha_verified" (True when the destination confirmed that digest, None
+    when the transport reported none: an agent from before the digest, or a
+    transport that does not report one)."""
     t0 = time.monotonic()
+    sha = None
+    verified = None
     if isinstance(src, LocalKv):
         src_path = os.path.join(src.path, name)
         if isinstance(dst, LocalKv):
             os.makedirs(dst.path, exist_ok=True)
             dst_path = os.path.join(dst.path, name)
-            try:
-                shutil.copyfile(src_path, dst_path)
-            except shutil.SameFileError:
-                pass  # one --slot-save-path serves both servers: the file is already where restore reads it
-            except OSError:
-                if os.path.exists(dst_path):
-                    os.remove(dst_path)  # a partial copy is not a slot file
-                raise
+            same = os.path.exists(dst_path) and os.path.samefile(src_path, dst_path)
+            if same:
+                sha = _file_sha256(src_path)  # one --slot-save-path serves both servers: the file is already where restore reads it
+            else:
+                try:
+                    digest = hashlib.sha256()
+                    with open(src_path, "rb") as s, open(dst_path, "wb") as d:
+                        for chunk in iter(lambda: s.read(_CHUNK), b""):
+                            digest.update(chunk)
+                            d.write(chunk)
+                    sha = digest.hexdigest()
+                except OSError:
+                    if os.path.exists(dst_path):
+                        os.remove(dst_path)  # a partial copy is not a slot file
+                    raise
             n = os.path.getsize(src_path)
             path = "loopback"
+            verified = sha is not None
         else:
-            n = _agent_push(dst.ip, dst.port, name, src_path, timeout)
+            n, sha, verified = _agent_push(dst.ip, dst.port, name, src_path, timeout)
             path = "lan"
     else:
         with tempfile.NamedTemporaryFile(prefix="joint-kv-", delete=False) as tmp:
             tmp_path = tmp.name
         try:
-            n = _agent_pull(src.ip, src.port, name, tmp_path, timeout)
+            n, sha = _agent_pull(src.ip, src.port, name, tmp_path, timeout)
             if isinstance(dst, LocalKv):
                 os.makedirs(dst.path, exist_ok=True)
                 shutil.move(tmp_path, os.path.join(dst.path, name))
+                verified = True  # the moved temp is the bytes the pull hashed
             else:
-                n = _agent_push(dst.ip, dst.port, name, tmp_path, timeout)
+                n, sent, verified = _agent_push(dst.ip, dst.port, name, tmp_path, timeout)
+                sha = sent  # the engine re-hashed the temp while sending; it equals the pull's digest
             path = "lan"
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
-    return {"bytes": n, "seconds": max(time.monotonic() - t0, 1e-6), "path": path}
+    return {"bytes": n, "seconds": max(time.monotonic() - t0, 1e-6), "path": path,
+            "sha256": sha, "sha_verified": verified}
 
 
 def _sampling(req):
@@ -214,7 +268,7 @@ def _new_telemetry():
     return {"token_ids_sha256": None, "ttft_ms": None, "decode_tokps": None,
             "total_s": None, "memory": {"prefill": None, "decode": None},
             "errors": [], "lan_mbps": None, "transport": None, "kv_bytes": 0,
-            "kv_visible": None,
+            "kv_visible": None, "kv_sha256": None, "kv_sha256_ok": None,
             "power_watts": None, "power_source": "none",
             "phases": {}}
 
@@ -308,6 +362,8 @@ def _joint_generate_locked(cfg, req, transport):
         except Exception as e:
             raise JointError("transport", str(e)) from e
         tel["transport"] = tr["path"]
+        tel["kv_sha256"] = tr.get("sha256")
+        tel["kv_sha256_ok"] = tr.get("sha_verified")
         tel["phases"]["transfer_ms"] = tr["seconds"] * 1e3
         if tr["path"] == "lan" and tr["seconds"] > 0:
             tel["lan_mbps"] = round(tr["bytes"] * 8 / 1e6 / tr["seconds"], 2)

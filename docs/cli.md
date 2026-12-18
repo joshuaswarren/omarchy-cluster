@@ -240,8 +240,11 @@ own GPU backend (no `-dev none`), and warns when the prefill server's `/props`
 names a different model. Each `/generate` reply carries a `telemetry` object:
 the SHA-256 of the decoded token ids, TTFT, decode tok/s, total time, per-node
 memory facts, errors, the KV hop's throughput (`lan_mbps`, `null` on a loopback
-copy), and power (`null` — no agent power probe exists yet). The engine runs
-one joint request at a time; the slot file is shared state.
+copy), the SHA-256 of the KV that crossed the hop (`kv_sha256`) and whether the
+destination confirmed that digest (`kv_sha256_ok`; `null` when the hop reports no
+digest - a node agent from before the digest, or a transport that does not
+report one), and power (`null` — no agent power probe exists yet). The
+engine runs one joint request at a time; the slot file is shared state.
 
 iPhone node flags: `--ios-bundle`, `--pm3`, `--phone-cap-gb`, `--rpc-layers`,
 `--rpc-port`. See [ios/README.md](../ios/README.md).
