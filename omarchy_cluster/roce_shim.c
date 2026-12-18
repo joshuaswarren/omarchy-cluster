@@ -1125,20 +1125,25 @@ int32_t roce_shim_stage_alloc(int32_t h, size_t n)
         ctx_put();
         return -1;
     }
-    if (g->stage_buf) {
-        free(g->stage_buf);
-        g->stage_buf = NULL;
-    }
-    if (g->stage_mr && ibv_dereg_mr(g->stage_mr)) {
+    /* dereg the old MR BEFORE freeing its buf — freeing first leaves the
+       MR pointing at released memory, and a dereg failure must keep both
+       so the old staging stays usable (w71 on #266) */
+    if (g->stage_mr) {
+        if (ibv_dereg_mr(g->stage_mr)) {
+            ctx_put();
+            return -1;
+        }
         g->stage_mr = NULL;
+    }
+    free(g->stage_buf);
+    g->stage_buf = NULL;
+    g->stage_len = 0;
+    void *nb = NULL;
+    if (posix_memalign(&nb, 4096, n)) {
         ctx_put();
         return -1;
     }
-    g->stage_mr = NULL;
-    if (posix_memalign(&g->stage_buf, 4096, n)) {
-        ctx_put();
-        return -1;
-    }
+    g->stage_buf = nb;
     memset(g->stage_buf, 0, n);
     g->stage_len = n;
     g->stage_mr = ibv_reg_mr(g->pd, g->stage_buf, n, IBV_ACCESS_LOCAL_WRITE);

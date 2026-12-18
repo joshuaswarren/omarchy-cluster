@@ -337,6 +337,10 @@ class Shim:
     def stage_free(self):
         if self.h >= 0 and getattr(self.lib, "roce_shim_stage_free", None):
             self._i("roce_shim_stage_free")(self.h)
+        # the C side freed the staging MR; drop the cached length so the
+        # next stage_gather_write re-allocs instead of stage_fill'ing a
+        # freed buffer (FakeShim already resets its own _stage_len)
+        self._stage_len = 0
 
     def send_tensor(self, tx_off, rx_off, ack_off, flag_rel, payload_bytes,
                     seq, timeout_us=10_000_000, src=None):

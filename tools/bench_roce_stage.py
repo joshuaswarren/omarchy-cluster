@@ -31,7 +31,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 from omarchy_cluster import roce_transport  # noqa: E402
 from omarchy_cluster.roce_transport import (  # noqa: E402
-    resolve_gid_index, scatter_write_chunks, stage_gather_write)
+    resolve_gid_index, scatter_write_chunks, stage_batches,
+    stage_gather_write)
 
 FLAG_OFF_FROM_END = 64
 
@@ -137,6 +138,12 @@ def main(argv=None):
         shim.wait_u64(flag_off, 1)
         verify("scatter")
         answer(2)
+        # clear the landed window: scatter and staged write the SAME bytes
+        # to the SAME offsets, so without this the staged verify passes on
+        # scatter's leftovers even if every staged write dropped (w71 on
+        # #266). The sender waits for ack 2 before its staged leg, so this
+        # zero lands before any staged byte can arrive.
+        shim.write_local(0, b"\x00" * staged_span)
         shim.wait_u64(flag_off, 3)
         verify("staged")
         answer(4)
