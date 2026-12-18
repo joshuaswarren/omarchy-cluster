@@ -40,7 +40,7 @@ def test_crc32_name_collision_does_not_overwrite(window):
     assert window.read(a) == pa
     assert window.read(b) == pb
     slots = {s for s in range(window.n_slots)
-             if window._read_entry(s)[4] == kw.STATE_READY}
+             if window._read_entry(s)[6] == kw.STATE_READY}
     assert len(slots) == 2, "two distinct names must occupy two slots"
 
 
@@ -100,13 +100,15 @@ class TestInvariants:
         window — no host pointer can ever be stored."""
         window.publish("big", b"z" * 1000)
         window.publish("small", b"x")
-        for h, offset, length, crc, state in _dir_entries(window):
+        for h, off_a, off_b, cur, length, crc, state in _dir_entries(window):
             if state == kw.STATE_FREE:
-                assert (h, offset, length, crc) == (0, 0, 0, 0)
+                assert (h, off_a, off_b, cur, length, crc) == (0, 0, 0, 0, 0, 0)
                 continue
-            assert offset < 1 << 40  # an offset, not an address
-            assert window.arena_offset <= offset < window.arena_offset + window.arena_size
-            assert offset + length <= window.arena_offset + window.arena_size
+            for offset in (off_a, off_b):  # an offset, not an address
+                assert offset < 1 << 40
+                assert window.arena_offset <= offset < window.arena_offset + window.arena_size
+            active = off_b if cur == 1 else off_a
+            assert active + length <= window.arena_offset + window.arena_size
 
     def test_flush_before_publish_epoch(self, window):
         """Invariant 3 order: payload write -> payload flush -> directory
@@ -160,23 +162,27 @@ class TestInvariants:
         slot in WRITING; the reader must not serve half-written bytes."""
         window.publish("good", b"previous")
         slot = window._find_slot("good")
-        _h, offset, length, _crc, _state = window._read_entry(slot)
-        # simulate the crash: overwrite payload bytes, never publish
+        _h, off_a, _off_b, cur, length, _crc, _state = window._read_entry(slot)
+        offset = _off_b if cur == 1 else off_a
+        # simulate the crash: overwrite the live buffer, never publish
         window._map[offset:offset + length] = b"X" * length
         with pytest.raises(kw.SlotCorrupt):
             window.read("good")
-        # the honest crash path: reservation made, epoch never released
-        window._write_entry(slot, kw._name_hash("good"), offset, 4, 0, kw.STATE_WRITING)
+        # the honest crash path: a first-publish reservation orphaned mid-WRITING
+        window._write_entry(slot, kw._name_hash("good"), off_a, _off_b, 0, 4, 0,
+                            kw.STATE_WRITING)  # orphaned: lease died with the crash
         with pytest.raises(KeyError):
             window.read("good")
-        # and a clean re-publish repairs it
+        # and a clean publish repairs it (the orphan sweep frees the slot)
         window.publish("good", b"repaired")
         assert window.read("good") == b"repaired"
 
     def test_crc_mismatch_raises(self, window):
         window.publish("a", b"payload")
-        _h, offset, _length, _crc, _state = window._read_entry(window._find_slot("a"))
-        window._map[offset] ^= 0xFF  # flip a payload byte in the arena
+        _h, off_a, off_b, cur, _length, _crc, _state = \
+            window._read_entry(window._find_slot("a"))
+        offset = off_b if cur == 1 else off_a
+        window._map[offset] ^= 0xFF  # flip a payload byte in the live buffer
         with pytest.raises(kw.SlotCorrupt):
             window.read("a")
 
@@ -266,50 +272,88 @@ class TestW71Regressions:
             window.publish("j-%d" % (i % 4), b"x" * 16)
         assert len(window._journal) <= window._journal.maxlen
 
-    def test_stale_writing_slot_is_reclaimed_and_window_recovers(self, tmp_path):
-        """A publisher that dies between WRITING and READY leaves a slot no
-        reader can find and no free-scan can take. The next publish under
-        the lease reclaims provably-dead reservations (reservation epoch
-        older than the publish epoch) so a full window recovers."""
-        window = kw.SlotWindow(str(tmp_path / "small.window"),
+    def test_full_window_of_crashed_reservations_recovers(self, tmp_path):
+        """w71's probe: a publisher dying after its WRITING reservation never
+        bumps the epoch, so epoch-heuristic reclamation never fired — a full
+        window of crashed reservations stayed dead. Lease-hold evidence
+        fixes it: under the lease no publisher is alive, so every WRITING
+        slot is an orphan and the very next publish recovers the window."""
+        window = kw.SlotWindow(str(tmp_path / "crash.window"),
                                size=1 << 18, n_slots=4)
         try:
-            self._stale_recovery(window)
+            self._crash_recovery(window)
         finally:
             window.close()
 
     @staticmethod
-    def _stale_recovery(window):
+    def _crash_recovery(window):
         for i in range(3):
             window.publish("live-%d" % i, b"x")
-        # hand-craft the crash: a WRITING reservation with an old epoch
-        # (reservation epoch 1 < the publish epoch 3: that publisher died)
         dead_hash = kw._name_hash("dead-request")
-        offset = window.arena_offset + 3 * window._slot_stride
-        window._write_entry(3, dead_hash, offset, 32, 1, kw.STATE_WRITING)
-        with pytest.raises(KeyError):
-            window.read("dead-request")  # WRITING is never served
-        # window is full (3 READY + 1 stale WRITING), yet the next publish
-        # succeeds: the opportunistic stale reclaim under the lease frees
-        # the dead reservation. Pre-fix code raised WindowError here.
+        for slot in range(window.n_slots):
+            off_a, off_b = window._buffer_offsets(slot)
+            window._write_entry(slot, dead_hash, off_a, off_b, 0, 32, 0,
+                                kw.STATE_WRITING)  # crash all four
+        for name in ("live-0", "live-1", "live-2", "dead-request"):
+            with pytest.raises(KeyError):
+                window.read(name)  # nothing is servable: all four crashed
+        # one publish sweeps every orphan and lands
         window.publish("new", b"x")
         assert window.read("new") == b"x"
-        with pytest.raises(KeyError):
-            window.read("dead-request")  # and stays gone
+        # every crashed reservation stays gone; the sweep only freed WRITING
+        for name in ("live-0", "live-1", "live-2", "dead-request"):
+            with pytest.raises(KeyError):
+                window.read(name)
 
-    def test_live_writing_reservation_is_never_reclaimed(self, window):
-        """A WRITING entry whose reservation epoch equals the publish epoch
-        belongs to a live publisher (the lease covers reservation -> epoch
-        release); the stale scan must leave it alone."""
-        window.publish("live", b"x")  # epoch 1
-        offset = window.arena_offset + 1 * window._slot_stride
-        window._write_entry(1, kw._name_hash("in-flight"), offset, 16,
-                            window.epoch(), kw.STATE_WRITING)
-        window.publish("more", b"y")  # runs the stale scan
-        entry = window._read_entry(1)
-        assert entry[4] == kw.STATE_WRITING, "a live reservation was reclaimed"
-        with pytest.raises(KeyError):
-            window.read("in-flight")  # still unpublished, still hidden
+    def test_republish_never_hides_the_value(self, tmp_path):
+        """w71's open finding: on the old single-buffer slots a reader on a
+        second mapping saw KeyError for most of a 3-second republish loop
+        (8124 good / 33498 missing) because the slot flipped READY ->
+        WRITING -> READY. Double-buffered slots keep state READY through a
+        republish, so every read returns a complete payload."""
+        p = str(tmp_path / "hot.window")
+        w1 = kw.SlotWindow(p, size=1 << 20, n_slots=8)
+        w2 = kw.SlotWindow(p, size=1 << 20, n_slots=8)
+        errors = []
+        stop = threading.Event()
+        try:
+            w1.publish("hot", b"v0" * 128)
+
+            def writer():
+                for i in range(300):
+                    w1.publish("hot", ("v%d" % (i + 1)).encode() * 128)
+                stop.set()
+
+            def reader():
+                while not stop.is_set():
+                    try:
+                        data = w2.read("hot")
+                    except KeyError as e:
+                        errors.append(e)  # the old bug: value hidden mid-republish
+                        return
+                    except kw.SlotCorrupt as e:
+                        errors.append(e)
+                        return
+                    payloads = [(b"v0",) + tuple(("v%d" % k).encode() * 128 for k in range(1, 301))] and [b"v0" * 128] + [("v%d" % k).encode() * 128 for k in range(1, 301)]
+                    if data not in payloads:
+                        errors.append(AssertionError("hybrid %r" % data[:8]))
+                        return
+
+            wt = threading.Thread(target=writer)
+            rts = [threading.Thread(target=reader) for _ in range(2)]
+            for t in rts:
+                t.start()
+            wt.start()
+            wt.join()
+            stop.set()
+            for t in rts:
+                t.join()
+            assert not errors, errors[:3]
+            assert w2.read("hot").startswith(b"v")
+        finally:
+            w1.close()
+            w2.close()
+
 
 class TestTwoTierContention:
     def test_publishers_serialize_on_one_window(self, window):
@@ -412,8 +456,9 @@ class TestTwoTierContention:
         """The window header decodes to plain JSON-able fields (an /v1/kv-style
         listing can expose it without touching payload bytes)."""
         window.publish("a", b"x")
-        version, header_size, arena_offset, arena_size, epoch, _dir, crc = \
-            struct.unpack_from("<IIQQQQQ", window._map, 6)
+        version, header_size, arena_offset, arena_size = \
+            struct.unpack_from(kw._HEAD_FMT, window._map, 0)[1:]
+        epoch = window.epoch()
         blob = json.dumps({"version": version, "header_size": header_size,
                            "arena_offset": arena_offset, "arena_size": arena_size,
                            "epoch": epoch})

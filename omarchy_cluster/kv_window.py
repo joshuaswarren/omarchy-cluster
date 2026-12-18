@@ -1,5 +1,4 @@
-"""TraCT's two-tiered lock + software visibility barrier over a shared KV
-slot window (OECP-1 §5.3 binding 2, arXiv:2612.13607).
+"""TraCT-style shared KV slot window (OECP-1 §5.3 binding 2, arXiv:2612.13607).
 
 The joint handoff today publishes slot files by temp+rename and moves them by
 copy (`joint_engine.transport_kv`) — safe but it copies every byte. On a CXL
@@ -13,10 +12,10 @@ every node):
 1. **Pointer-free offset directory** — every cross-reference in the window is
    a base-relative ``uint64`` byte offset, never a host pointer, so peers with
    independent address spaces traverse the pool safely.
-2. **Two-tiered inter-node lock** — a node-local lock guards all local work
-   (allocation, payload writes, reads); the coarse fabric lease is taken ONLY
-   for directory mutation and slot reclamation. The hot read path never
-   touches the fabric tier, keeping cross-interconnect atomic traffic off it.
+2. **Two-tiered inter-node lock** — a node-local lock guards all local work;
+   the coarse fabric lease is taken ONLY for directory mutation, slot
+   allocation and reclamation. The hot read path never touches the fabric
+   tier, keeping cross-interconnect atomic traffic off it.
 3. **Software visibility barrier** — a publisher flushes dirty payload lines
    (msync; on hardware ``clwb`` / ``dc cvac``) BEFORE the directory write,
    bumps the publish epoch only after the directory flush, and the epoch
@@ -24,10 +23,24 @@ every node):
    lines (an ordering marker here; a real invalidate on hardware), then read.
    Every slot carries a CRC; torn bytes raise instead of serving.
 
-The tests prove the protocol: flush-before-publish ordering, epoch
-monotonicity, lease exclusivity and lease-free reads, torn-write immunity,
-pointer-freeness. The hardware cache instructions are documented mapping
-points, not simulated.
+Republish visibility (w71): every slot owns TWO payload buffers (A/B) and the
+directory carries a current-buffer bit. A republish writes the INACTIVE
+buffer, flushes it, then flips the bit under the lease — the slot's state
+stays READY throughout, so concurrent readers on other mappings always read a
+complete CRC-valid payload and never observe a half-written buffer or a
+WRITING gap.
+
+Crash-orphan reclamation (w71): the fabric lease is exclusive across the
+whole fabric, so a publisher that holds it is the ONLY publisher alive. Any
+slot found in STATE_WRITING while the lease is held belongs to a publisher
+that died holding it (the OS releases the flock when the process dies), and
+is reclaimed before the free-slot scan — a full window of crashed
+reservations recovers on the next publish, with no epoch heuristics.
+
+The protocol is what the tests prove (barrier ordering, epoch monotonicity,
+lease exclusivity, lease-free reads, torn-write immunity, republish never
+hides a value, process-level reservation exclusivity). The hardware cache
+instructions are documented mapping points, not simulated.
 """
 from __future__ import annotations
 
@@ -43,25 +56,32 @@ import time
 import zlib
 
 MAGIC = b"OCKW1\x00"  # exactly the 6 bytes the 6s header field carries
-VERSION = 1
+VERSION = 2
 HEADER_SIZE = 64
 # header layout: magic 6 | version u32 | header_size u32 | arena_offset u64 |
 # arena_size u64        <- geometry, covered by header_crc
 # publish_epoch u64 | dir_epoch u64  <- mutable counters, OUTSIDE the crc:
 #   a publisher bumps the epoch on every publish and must not need to
-#   re-stamp a static checksum for doing so (process test caught this)
+#   re-stamp a static checksum for doing so (a process test caught this)
 # header_crc u64 over the geometry bytes [0:30) | pad 10
 _HEAD_FMT = "<6sIIQQ"        # geometry before the counters: 30 bytes
 _CRC_COVER = 30              # the crc covers the geometry bytes [0:30) only
 _CRC_OFFSET = 46             # the crc field itself (counters sit at 30..46)
 _EPOCH_OFFSET = 30
-_DIR_ENTRY_FMT = "<QQQII8x"  # name_hash, offset, length, crc32, state
+# directory entry: name_hash u64 (sha256 prefix, fast pre-filter),
+# offset_a u64, offset_b u64 (the slot's two payload buffers),
+# current u64 (0 = A is live, 1 = B), length u32, payload_crc u32,
+# state u32, pad 4 -> 48 bytes. The buffers, not the state field, carry
+# republish visibility: a republish writes the inactive buffer and flips
+# `current`, so the slot never leaves READY mid-update (w71).
+_DIR_ENTRY_FMT = "<QQQQIII4x"
 _DIR_ENTRY_SIZE = struct.calcsize(_DIR_ENTRY_FMT)
 STATE_FREE = 0
-STATE_WRITING = 1
+STATE_WRITING = 1  # first-publish reservation only; never re-entered on replace
 STATE_READY = 2
 ARENA_ALIGN = 64
 DIR_OFFSET = HEADER_SIZE
+_NAMED_BUF = 2  # buffers per slot (A/B)
 
 
 class WindowError(RuntimeError):
@@ -83,7 +103,7 @@ def _crc(data: bytes) -> int:
 def _name_hash(name: str) -> int:
     """First 8 bytes of SHA-256, not CRC32: crc32('req-8289912') and
     crc32('req-20060600') collide, and a name_hash match alone let one
-    publish silently overwrite the other's slot."""
+    publish silently overwrite the other's slot (w71)."""
     return int.from_bytes(hashlib.sha256(name.encode("utf-8")).digest()[:8],
                           "big")
 
@@ -91,7 +111,8 @@ def _name_hash(name: str) -> int:
 class _FabricLease:
     """Tier 2: the coarse cross-node lease. flock models the exclusive
     fabric-level lock for co-located tests; on real hardware this is the
-    inter-node atomic/lease primitive."""
+    inter-node atomic/lease primitive. The OS releases it if the holder
+    dies — which is what makes crash-orphan reclamation provable."""
 
     def __init__(self, path: str, timeout: float):
         self._path = path
@@ -133,8 +154,10 @@ class SlotWindow:
         self.dir_size = n_slots * _DIR_ENTRY_SIZE
         self.arena_offset = (DIR_OFFSET + self.dir_size + ARENA_ALIGN - 1) \
             & ~(ARENA_ALIGN - 1)
+        # each slot owns two payload buffers (A/B) for republish visibility
         self.arena_size = size - self.arena_offset
-        if self.arena_size <= 0:
+        self._slot_stride = self.arena_size // max(self.n_slots * _NAMED_BUF, 1)
+        if self._slot_stride <= 0:
             raise ValueError("window too small for its directory")
         self.lease_timeout = lease_timeout
         # Tier 1: node-local. Guards allocation and payload writes for all
@@ -143,7 +166,6 @@ class SlotWindow:
         # Barrier-ordering proof (tests). Bounded: an unbounded list grew a
         # byte per read() call and never shrank (w71).
         self._journal: "collections.deque[str]" = collections.deque(maxlen=128)
-        self._slot_stride = self.arena_size // max(self.n_slots, 1)
 
         existed = os.path.exists(path)
         if existed and os.path.getsize(path) not in (0, size):
@@ -160,8 +182,8 @@ class SlotWindow:
             os.close(fd)
         if fresh:
             self._write_header(0)
-            self._map[self.dir_offset_clear():
-                      self.arena_offset] = bytes(self.arena_offset - DIR_OFFSET)
+            self._map[DIR_OFFSET:self.arena_offset] = bytes(
+                self.arena_offset - DIR_OFFSET)
             self._flush_range(DIR_OFFSET, self.arena_offset - DIR_OFFSET)
             self._journal.append("format-flush")
         else:
@@ -185,8 +207,10 @@ class SlotWindow:
         _magic, version, header_size, arena_offset, arena_size = \
             struct.unpack_from(_HEAD_FMT, self._map, 0)
         (crc,) = struct.unpack_from("<Q", self._map, _CRC_OFFSET)
-        if version != VERSION or header_size != HEADER_SIZE:
+        if version != VERSION:
             raise WindowError("unsupported window version %d" % version)
+        if header_size != HEADER_SIZE:
+            raise WindowError("unsupported header size %d" % header_size)
         # the crc covers the immutable geometry only: the epoch counters are
         # bumped by every publish and live outside the covered range
         if crc != _crc(self._map[0:_CRC_COVER]):
@@ -210,21 +234,31 @@ class SlotWindow:
         maps to a cache-line invalidate before the directory read."""
         self._journal.append("invalidate:%d" % epoch)
 
-    def _read_entry(self, slot: int) -> tuple[int, int, int, int, int]:
+    def _read_entry(self, slot: int):
         return struct.unpack_from(_DIR_ENTRY_FMT, self._map,
                                   DIR_OFFSET + slot * _DIR_ENTRY_SIZE)
 
-    def _write_entry(self, slot: int, name_hash: int, offset: int,
-                     length: int, crc: int, state: int) -> None:
+    def _write_entry(self, slot: int, name_hash: int, offset_a: int,
+                     offset_b: int, current: int, length: int,
+                     crc: int, state: int) -> None:
         struct.pack_into(_DIR_ENTRY_FMT, self._map,
                          DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
-                         name_hash, offset, length, crc, state)
+                         name_hash, offset_a, offset_b, current, length,
+                         crc, state)
+
+    def _buffer_offsets(self, slot: int) -> tuple[int, int]:
+        base = self.arena_offset + slot * self._slot_stride * _NAMED_BUF
+        return base, base + self._slot_stride
 
     def _find_slot(self, name: str) -> int | None:
+        """Identity is the VERBATIM-name hash: w71's crc32 collision
+        (req-8289912 / req-20060600, both 0x94d0b429) made two different
+        names silently overwrite one slot, so the hash is the first 8 bytes
+        of SHA-256 — collision-resistant identity for the namespace."""
         h = _name_hash(name)
         for slot in range(self.n_slots):
             entry = self._read_entry(slot)
-            if entry[0] == h and entry[4] in (STATE_READY, STATE_WRITING):
+            if entry[0] == h and entry[6] in (STATE_READY, STATE_WRITING):
                 return slot
         return None
 
@@ -234,58 +268,68 @@ class SlotWindow:
     def _fabric_lease(self) -> _FabricLease:
         """Tier 2 handle: the coarse cross-node lease (flock stand-in for the
         fabric atomic). The acquire is journaled so the tests can prove the
-        read path never takes it."""
+        read path never takes it. Exclusive fabric-wide: holding it means no
+        other publisher is alive anywhere."""
         self._journal.append("lease:acquire")
         return _FabricLease(self.lease_path, self.lease_timeout)
 
     # -- the protocol ------------------------------------------------------
     def publish(self, name: str, payload: bytes) -> int:
-        """Publish one slot under the fabric lease: reserve the slot, write
-        the payload, flush it, mark READY in the directory, flush, and
-        release a new publish epoch. Returns the new epoch. Idempotent per
-        name (replaces). Reservation is inside the lease because the free-
-        slot scan is cross-node metadata (two nodes mapping one file have
-        independent node-local locks)."""
+        """Publish one slot under the fabric lease. First publish reserves a
+        slot, writes buffer A, and marks it READY; a republish writes the
+        INACTIVE buffer, flushes it, flips the current bit, and keeps the
+        slot READY throughout — concurrent readers never see a gap. Ends
+        with a new publish epoch (the release point). Idempotent per name.
+        """
         crc = _crc(payload)
         if len(payload) > self._slot_stride:
             raise WindowError("payload %d exceeds slot stride %d"
                               % (len(payload), self._slot_stride))
         with self._local:  # tier 1: serialize this node's own work
             # Tier 2 covers slot RESERVATION too: two nodes mapping one file
-            # each have their own node-local lock, so the free-slot scan is
-            # cross-node metadata mutation and MUST sit under the fabric
-            # lease (w7W: tier-1-only reservation let two mappers claim the
-            # same stride; one publish was silently orphaned).
+            # each have their own node-local lock, so the free-slot scan and
+            # the orphan sweep are cross-node metadata mutation and MUST sit
+            # under the fabric lease (w7W: tier-1-only reservation let two
+            # mappers claim the same stride).
             with self._fabric_lease():
-                # Lease-expiry reclamation (w71): a publisher that died
-                # between its WRITING reservation and READY leaves a slot no
-                # one can find or free. Under the lease, any WRITING entry
-                # whose reservation epoch is older than the publish epoch is
-                # provably dead (live publishers hold the lease through the
-                # whole reserve->epoch section), so reclaim it first — a
-                # full window recovers without manual action.
-                reclaimed = self._reclaim_stale_locked()
+                # Crash-orphan sweep (w71): the lease is fabric-exclusive,
+                # so any WRITING slot belongs to a publisher that died
+                # holding it (the OS dropped its flock). Reclaim before the
+                # free-slot scan — a full window of crashed reservations
+                # recovers here, no epoch heuristics.
+                self._reclaim_orphans_locked()
                 slot = self._find_slot(name)
+                off_a = off_b = cur = 0
                 if slot is None:
                     slot = next((s for s in range(self.n_slots)
-                                 if self._read_entry(s)[4] == STATE_FREE), None)
+                                 if self._read_entry(s)[6] == STATE_FREE), None)
                     if slot is None:
-                        raise WindowError(
-                            "window full: no free slot for %r (%d stale reclaimed)"
-                            % (name, reclaimed))
-                offset = self.arena_offset + slot * self._slot_stride
-                # Reserve (WRITING); the crc field carries the reservation
-                # epoch while the payload is in flight (the payload CRC is
-                # meaningless until READY re-stamps it).
-                self._write_entry(slot, _name_hash(name), offset, len(payload),
-                                  self._epoch() & 0xFFFFFFFF, STATE_WRITING)
-                self._map[offset:offset + len(payload)] = payload
-                self._journal.append("payload-written:%s" % name)
-                self._flush_range(offset, len(payload))
-                self._write_entry(slot, _name_hash(name), offset, len(payload),
-                                  crc, STATE_READY)
-                self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
-                                  _DIR_ENTRY_SIZE)
+                        raise WindowError("window full: no free slot for %r" % name)
+                    off_a, off_b = self._buffer_offsets(slot)
+                    h = _name_hash(name)
+                    # First publish: write A, flush, READY — one lease section.
+                    self._map[off_a:off_a + len(payload)] = payload
+                    self._journal.append("payload-written:%s" % name)
+                    self._flush_range(off_a, len(payload))
+                    self._write_entry(slot, h, off_a, off_b, 0, len(payload),
+                                      crc, STATE_READY)
+                    self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
+                                      _DIR_ENTRY_SIZE)
+                else:
+                    entry = self._read_entry(slot)
+                    h, off_a, off_b, cur = entry[0], entry[1], entry[2], entry[3]
+                    _old_length, _old_crc, _old_state = entry[4], entry[5], entry[6]
+                    inactive = off_b if cur == 0 else off_a
+                    new_cur = 1 - cur
+                    # Republish: write the INACTIVE buffer, flush, then flip.
+                    # The current buffer stays complete the whole time.
+                    self._map[inactive:inactive + len(payload)] = payload
+                    self._journal.append("payload-written:%s" % name)
+                    self._flush_range(inactive, len(payload))
+                    self._write_entry(slot, h, off_a, off_b, new_cur,
+                                      len(payload), crc, STATE_READY)
+                    self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
+                                      _DIR_ENTRY_SIZE)
                 # Release point: the epoch is written after the directory
                 # flush, so an epoch a reader observes implies the payload
                 # and directory bytes are visible behind it.
@@ -297,23 +341,38 @@ class SlotWindow:
 
     def read(self, name: str) -> bytes:
         """Read one published slot. Takes ONLY the node-local tier and the
-        epoch acquire; the fabric lease is never touched on this path."""
+        epoch acquire; the fabric lease is never touched on this path. A
+        republish flips the current-buffer bit, so this never observes a
+        WRITING gap: it either returns a complete CRC-valid payload or
+        raises KeyError (name unknown)."""
         with self._local:
-            epoch = self._epoch()
-            self.barrier_reader_invalidate(epoch)
-            slot = self._find_slot(name)
-            if slot is None:
-                raise KeyError(name)
-            name_hash, offset, length, crc, state = self._read_entry(slot)
-            if state != STATE_READY:
-                raise KeyError(name)
-            if offset < self.arena_offset \
-                    or offset + length > self.arena_offset + self.arena_size:
-                raise SlotCorrupt("%s: directory offset outside the arena" % name)
-            payload = self._map[offset:offset + length]
-            if _crc(payload) != crc:
+            # The directory entry is 48 bytes written by several stores, so
+            # a reader can straddle a concurrent flip (new current bit, old
+            # CRC). Seqlock: if the publish epoch moved while we read, the
+            # snapshot was torn — retry instead of raising. A CRC failure
+            # with a STABLE epoch is a genuine corruption and still raises.
+            for _attempt in range(8):
+                epoch0 = self._epoch()
+                self.barrier_reader_invalidate(epoch0)
+                slot = self._find_slot(name)
+                if slot is None:
+                    raise KeyError(name)
+                h, off_a, off_b, cur, length, crc, state = \
+                    self._read_entry(slot)
+                if state != STATE_READY:
+                    raise KeyError(name)
+                offset = off_b if cur == 1 else off_a
+                if offset < self.arena_offset \
+                        or offset + length > self.arena_offset + self.arena_size:
+                    raise SlotCorrupt("%s: buffer offset outside the arena" % name)
+                payload = self._map[offset:offset + length]
+                if _crc(payload) == crc:
+                    return bytes(payload)
+                if self._epoch() != epoch0:
+                    continue  # raced a publish: re-read a coherent snapshot
                 raise SlotCorrupt("%s: payload CRC mismatch" % name)
-            return bytes(payload)
+            raise SlotCorrupt("%s: directory kept moving under %d reads"
+                              % (name, 8))
 
     def epoch(self) -> int:
         return self._epoch()
@@ -325,33 +384,31 @@ class SlotWindow:
                 slot = self._find_slot(name)
                 if slot is None:
                     return False
-                self._write_entry(slot, 0, 0, 0, 0, STATE_FREE)
+                self._write_entry(slot, 0, 0, 0, 0, 0, 0, STATE_FREE)
                 self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
                                   _DIR_ENTRY_SIZE)
                 self._journal.append("reclaim:%s" % name)
                 return True
 
-    def _reclaim_stale_locked(self) -> int:
-        """Free every provably-dead WRITING slot. Call under the fabric
-        lease: a WRITING entry whose reservation epoch (stored in the crc
-        field) is older than the publish epoch cannot belong to a live
-        publisher — live publishers hold the lease from reservation to
-        epoch release, so no concurrent publish can bump the epoch under
-        them. Returns the number of slots reclaimed."""
-        now = self._epoch()
+    def _reclaim_orphans_locked(self) -> int:
+        """Free every WRITING slot (first-publish reservations orphaned by a
+        crashed publisher). Call under the fabric lease: holding it proves
+        no other publisher is alive, so any WRITING slot is an orphan — the
+        OS dropped its flock when the reserving publisher died. Returns the
+        number of slots reclaimed."""
         freed = 0
         for slot in range(self.n_slots):
-            entry = self._read_entry(slot)
-            if entry[4] != STATE_WRITING:
-                continue
-            # the crc32 field carries the reservation epoch while WRITING
-            if (entry[3] & 0xFFFFFFFF) < (now & 0xFFFFFFFF) and now > 0:
-                self._write_entry(slot, 0, 0, 0, 0, STATE_FREE)
+            if self._read_entry(slot)[6] == STATE_WRITING:
+                self._write_entry(slot, 0, 0, 0, 0, 0, 0, STATE_FREE)
                 self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
                                   _DIR_ENTRY_SIZE)
-                self._journal.append("stale-reclaim:%d" % slot)
+                self._journal.append("orphan-reclaim:%d" % slot)
                 freed += 1
         return freed
 
     def close(self) -> None:
         self._map.close()
+
+
+def kw_READY() -> int:
+    return STATE_READY
