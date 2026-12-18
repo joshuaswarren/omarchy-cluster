@@ -42,6 +42,8 @@ Pieces:
 """
 from __future__ import annotations
 
+from omarchy_cluster.cp_kv import stage_batches
+
 import ctypes
 import http.client
 import json
@@ -311,6 +313,35 @@ class Shim:
         if rc != 0:
             raise RoceUnavailable("wait_u64 failed: %d" % rc)
 
+    def stage_alloc(self, n):
+        """Register the staging MR (CP-KV contiguous send-buffer staging).
+        Re-allocating replaces the previous staging buffer."""
+        if self._i("roce_shim_stage_alloc", ctypes.c_size_t)(self.h, n) != 0:
+            raise RoceUnavailable("stage alloc failed")
+
+    def stage_fill(self, stage_off, src_off, n):
+        """Gather [src_off, src_off+n) of the data MR into the staging MR."""
+        if self._i("roce_shim_stage_fill", ctypes.c_size_t, ctypes.c_size_t,
+                   ctypes.c_size_t)(self.h, stage_off, src_off, n) != 0:
+            raise RoceUnavailable("stage fill failed")
+
+    def stage_write_to(self, dst_off, stage_off, n):
+        """One RDMA_WRITE of the staged batch to the peer's staged window:
+        a whole batch of up to 16 chunks rides one post and one poll."""
+        rc = self._i("roce_shim_stage_write_to", ctypes.c_size_t,
+                     ctypes.c_size_t, ctypes.c_size_t)(self.h, dst_off,
+                                                       stage_off, n)
+        if rc != 0:
+            raise RoceUnavailable("completion status %d" % rc)
+
+    def stage_free(self):
+        if self.h >= 0 and getattr(self.lib, "roce_shim_stage_free", None):
+            self._i("roce_shim_stage_free")(self.h)
+        # the C side freed the staging MR; drop the cached length so the
+        # next stage_gather_write re-allocs instead of stage_fill'ing a
+        # freed buffer (FakeShim already resets its own _stage_len)
+        self._stage_len = 0
+
     def send_tensor(self, tx_off, rx_off, ack_off, flag_rel, payload_bytes,
                     seq, timeout_us=10_000_000, src=None):
         c_ack = ctypes.c_size_t(-1).value if ack_off is None else ack_off
@@ -477,16 +508,17 @@ def load_shim_lib():
         return None
 
 
-def load_shim():
+def load_shim(device_index=0):
     """A Shim with its device opened, or None. OMARCHY_ROCE_SHIM names an
     explicit path; otherwise the package default libroce_shim.so is used
-    (build it with tools/build-roce-shim.sh)."""
+    (build it with tools/build-roce-shim.sh). device_index picks the RDMA
+    device on multi-HCA hosts (the bench's --device-index)."""
     lib = load_shim_lib()
     if lib is None:
         return None
     try:
         shim = Shim(lib)
-        shim.open()
+        shim.open(index=device_index)
         return shim
     except (OSError, RoceUnavailable):
         return None
@@ -526,6 +558,53 @@ def resolve_gid_index(shim, local_ip=None, explicit=None, port=_PORT):
         return last_mapped
     raise RoceUnavailable("no RoCEv2 GID entry%s" %
                           (" for %s" % local_ip if local_ip else ""))
+
+
+def connect_endpoint(shim, ep, gid_index, mtu_enum=3):
+    """Drive a Shim's connect from an exchanged endpoint record. The peer's
+    rkey/vaddr come from the RECORD, never from shim.rkey()/shim.vaddr()
+    (those are our own buffer's — passing them targets our own memory, the
+    swe2high catch on #266); self_psn and sgid_index stay OUR OWN (the
+    source port GID we resolved, not the peer's published one)."""
+    shim.connect(ep["gid"], ep["qp"], ep["psn"], mtu_enum,
+                 ep["rkey"], ep["vaddr"], shim.psn(), gid_index)
+
+
+def scatter_write_chunks(shim, dst_base, chunks):
+    """The pre-staging path: one RDMA_WRITE per chunk (kept as the
+    comparison arm for stage_gather_write)."""
+    dst = dst_base
+    for src_off, n in chunks:
+        shim.post_write_to(dst, src_off, n)
+        dst += n
+    return len(chunks)
+
+
+def stage_gather_write(shim, dst_base, chunks, batch=16, stage_len=None):
+    """CP-KV staged send: gather scattered [(src_off, n), ...] chunks into
+    the shim's staging MR in list order and post one RDMA_WRITE per batch
+    to dst_base + (sum of earlier batch totals) — the peer's staged window
+    keeps the chunks in list order. Returns the post count (the
+    scatter-gather path needs len(chunks) posts for the same bytes)."""
+    batches = stage_batches(chunks, batch=batch, stage_len=stage_len)
+    if not batches:
+        return 0
+    need = max(b["total"] for b in batches)
+    allocated = getattr(shim, "_stage_len", 0)
+    if allocated < need:
+        shim.stage_alloc(need)
+        shim._stage_len = need
+    posts = 0
+    dst = dst_base
+    for b in batches:
+        stage_off = 0
+        for src_off, n in b["chunks"]:
+            shim.stage_fill(stage_off, src_off, n)
+            stage_off += n
+        shim.stage_write_to(dst, 0, b["total"])
+        dst += b["total"]
+        posts += 1
+    return posts
 
 
 class FakeShim:
@@ -621,6 +700,36 @@ class FakeShim:
         if self.peer is not None:
             self.peer.wire[dst_off:dst_off + n] = \
                 self.wire[src_off:src_off + n]
+
+    def stage_alloc(self, n):
+        if not self.opened:
+            raise RoceUnavailable("register before open")
+        self.calls.append(("stage_alloc", n))
+        self._stage = bytearray(n)
+        self._stage_len = n
+
+    def stage_fill(self, stage_off, src_off, n):
+        if getattr(self, "_stage", None) is None:
+            raise RoceUnavailable("stage not allocated")
+        if src_off + n > len(self.wire) or stage_off + n > self._stage_len:
+            raise RoceUnavailable("stage fill out of bounds")
+        self._stage[stage_off:stage_off + n] = self.wire[src_off:src_off + n]
+
+    def stage_write_to(self, dst_off, stage_off, n):
+        if self.qp_state != "RTS":
+            raise RoceUnavailable("QP %s is not RTS: WRITE refused"
+                                  % self.qp_state)
+        self.calls.append(("stage_write", dst_off, stage_off, n))
+        if self.write_status:
+            raise RoceUnavailable("completion status %d" % self.write_status)
+        if self.peer is not None:
+            self.peer.wire[dst_off:dst_off + n] = \
+                self._stage[stage_off:stage_off + n]
+
+    def stage_free(self):
+        self.calls.append("stage_free")
+        self._stage = None
+        self._stage_len = 0
 
     def wait_u64(self, off, expected, timeout_us=10_000_000):
         deadline = time.monotonic() + timeout_us / 1e6
@@ -733,6 +842,10 @@ class FakeShim:
         self.peer_gid = peer_gid_hex
         self.peer_qp = peer_qp
         self.sgid_index = sgid_index
+        self.connect_args = {"gid": peer_gid_hex, "qp": peer_qp,
+                             "psn": peer_psn, "mtu": mtu_enum,
+                             "rkey": peer_rkey, "vaddr": peer_vaddr,
+                             "self_psn": self_psn, "sgid_index": sgid_index}
         self.qp_state = "RTS"
 
     def close(self):
