@@ -7,10 +7,10 @@ selector stay in BF16/FP32 math even when the backbone is FP8-block quantized.
 from __future__ import annotations
 
 import struct
-from typing import Iterable, List, Sequence
+from collections.abc import Iterable, Sequence
 
 # Red Hat Inkling-2-Mini-speculator.dflash2-FP8 on-disk footprint (measured card).
-DFLASH2_FP8_BYTES = int(474 * 1024 * 1024)
+DFLASH2_FP8_BYTES = 474 * 1024 * 1024
 
 # Five verifier tap layers at H=2304 in bf16: 5 * 2304 * 2 ~= 23 KiB/token.
 DEFAULT_HIDDEN_DIM = 2304
@@ -70,10 +70,14 @@ def pack_tap_blob(
     body = bytearray()
     for pos_vecs in taps_by_position:
         if len(pos_vecs) != len(layers):
-            raise ValueError("position has %d taps, expected %d" % (len(pos_vecs), len(layers)))
-        for layer_id, vec in zip(layers, pos_vecs):
+            raise ValueError(
+                f"position has {len(pos_vecs)} taps, expected {len(layers)}",
+            )
+        for layer_id, vec in zip(layers, pos_vecs, strict=True):
             if len(vec) != hidden_dim:
-                raise ValueError("layer %d vec len %d != hidden %d" % (layer_id, len(vec), hidden_dim))
+                raise ValueError(
+                    f"layer {layer_id} vec len {len(vec)} != hidden {hidden_dim}",
+                )
             body += struct.pack("<H", int(layer_id))
             body += struct.pack("<" + "H" * hidden_dim, *vec)
     return header + struct.pack("<I", n_pos) + bytes(body)
@@ -87,16 +91,16 @@ def unpack_tap_blob(blob: bytes) -> tuple[tuple[int, ...], int, list[list[list[i
         raise ValueError("bad tap magic")
     version, n_layers, hidden = struct.unpack_from("<BHH", blob, len(_WIRE_MAGIC))
     if version != _WIRE_VERSION:
-        raise ValueError("unsupported tap wire version %d" % version)
+        raise ValueError(f"unsupported tap wire version {version}")
     off = len(_WIRE_MAGIC) + 5
     (n_pos,) = struct.unpack_from("<I", blob, off)
     off += 4
-    tap_layer_ids: List[int] = []
-    taps: List[List[List[int]]] = []
+    tap_layer_ids: list[int] = []
+    taps: list[list[list[int]]] = []
     for _ in range(n_pos):
-        pos_layers: List[List[int]] = []
-        pos_layer_ids: List[int] = []
-        for _l in range(n_layers):
+        pos_layers: list[list[int]] = []
+        pos_layer_ids: list[int] = []
+        for _ in range(n_layers):
             if off + 2 > len(blob):
                 raise ValueError("truncated tap blob")
             (layer_id,) = struct.unpack_from("<H", blob, off)
