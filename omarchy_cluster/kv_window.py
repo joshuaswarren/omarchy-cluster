@@ -431,6 +431,15 @@ class SlotWindow:
                 slot = self._find_slot(name)
                 if slot is None:
                     return False
+                # Torn-entry safety (w71 nit): no odd/even seqlock is
+                # needed here. (a) The fabric lease we hold is exclusive —
+                # no publisher can be mid-entry-write anywhere. (b) The
+                # state field is written LAST and only ever goes READY ->
+                # FREE, so a concurrent reader either sees the old READY
+                # entry (payload CRC still valid, serves the old value) or
+                # the post-write FREE (skip: KeyError) — no intermediate
+                # servable state, and the epoch stays even so readers do
+                # not spin.
                 self._write_entry(slot, 0, 0, 0, 0, 0, 0, STATE_FREE)
                 self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
                                   _DIR_ENTRY_SIZE)
@@ -445,6 +454,11 @@ class SlotWindow:
         number of slots reclaimed."""
         freed = 0
         for slot in range(self.n_slots):
+            # Torn-entry safety (w71 nit): same argument as reclaim() —
+            # under the lease no publisher can race us, and the WRITING
+            # entries we zero were never servable (readers skip WRITING),
+            # so the state-LAST write cannot expose an intermediate
+            # servable state; the epoch stays even throughout.
             if self._read_entry(slot)[6] == STATE_WRITING:
                 self._write_entry(slot, 0, 0, 0, 0, 0, 0, STATE_FREE)
                 self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
