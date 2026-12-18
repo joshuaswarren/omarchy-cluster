@@ -1,12 +1,13 @@
 """Gateway wiring for ReasoningLRU on /v1/chat/completions."""
+from __future__ import annotations
+
 import json
 import os
 import sys
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-import pytest
+from typing import Any, ClassVar
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -15,9 +16,9 @@ from omarchy_cluster.reasoning_lru import ReasoningLRU
 
 
 class CaptureEngine(BaseHTTPRequestHandler):
-    last_body = None
+    last_body: ClassVar[dict[str, Any] | None] = None
 
-    def log_message(self, *args):
+    def log_message(self, format, *args):
         pass
 
     def do_GET(self):
@@ -47,21 +48,22 @@ class CaptureEngine(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def _servers(monkeypatch):
+def _servers():
     engine = ThreadingHTTPServer(("127.0.0.1", 0), CaptureEngine)
     engine.daemon_threads = True
     threading.Thread(target=engine.serve_forever, daemon=True).start()
     gw = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
     gw.daemon_threads = True
     Gateway.engine = f"http://127.0.0.1:{engine.server_address[1]}"
-    Gateway.reasoning_cache = ReasoningLRU(16)
-    Gateway.reasoning_cache.put("aid-1", "preserved-thought")
+    cache = ReasoningLRU(16)
+    Gateway.reasoning_cache = cache
+    cache.put("aid-1", "preserved-thought")
     threading.Thread(target=gw.serve_forever, daemon=True).start()
     return f"http://127.0.0.1:{gw.server_address[1]}"
 
 
-def test_gateway_hydrates_before_generate(monkeypatch):
-    url = _servers(monkeypatch)
+def test_gateway_hydrates_before_generate():
+    url = _servers()
     payload = json.dumps({
         "model": "omarchy-cluster",
         "max_tokens": 8,
@@ -74,6 +76,15 @@ def test_gateway_hydrates_before_generate(monkeypatch):
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=5) as r:
         assert r.status == 200
+    assert CaptureEngine.last_body is not None
     msgs = CaptureEngine.last_body["messages"]
     asst = next(m for m in msgs if m.get("id") == "aid-1")
     assert asst["reasoning_content"] == "preserved-thought"
+
+
+def test_gateway_metrics_endpoint():
+    url = _servers()
+    req = urllib.request.Request(url + "/metrics")
+    with urllib.request.urlopen(req, timeout=5) as r:
+        assert r.status == 200
+        assert "omarchy_reasoning_lru_cache_hits_total" in r.read().decode()

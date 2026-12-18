@@ -26,6 +26,15 @@ Capacity: ``OMARCHY_REASONING_LRU_SIZE`` (default 256 ids).
 ``omarchy_cluster/reasoning_lru.py`` — ``ReasoningLRU``, ``prepare_chat_request``,
 ``record_chat_completion``. Usable without the gateway for harness middleware.
 
+## Telemetry
+
+Gateway ``GET /metrics`` (and ``/v1/metrics``) exports Prometheus counters and a
+hit-rate gauge: cache hits/misses, restored reasoning tokens (whitespace token
+estimate), prefix-cache hydrations, zero-reasoning decay lookups, and LRU evictions.
+Each chat request that runs ReasoningLRU logs one JSON line with cumulative snapshot
+plus per-request ``ingested`` / ``hydrated`` counts.
+
 ## Tests
 
-``tests/test_reasoning_lru.py``, ``tests/test_gateway_reasoning_lru.py``.
+``tests/test_reasoning_lru.py``, ``tests/test_gateway_reasoning_lru.py``,
+``tests/test_reasoning_lru_telemetry.py``.

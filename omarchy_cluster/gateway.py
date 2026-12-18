@@ -20,7 +20,14 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import token as cluster_token
-from .reasoning_lru import default_cache, prepare_chat_request, record_chat_completion
+from .reasoning_lru import (
+    ReasoningLRU,
+    default_cache,
+    prepare_chat_request,
+    prometheus_metrics,
+    record_chat_completion,
+    structured_log,
+)
 
 GATEWAY_PORT = 8020
 MAX_CONCURRENT = 4  # llama-server's default slot count; the MLX ranks queue behind their own worker
@@ -97,8 +104,8 @@ class Slots:
 
 
 class Gateway(BaseHTTPRequestHandler):
-    engine = None  # base url of rank-0 engine
-    reasoning_cache = None  # ReasoningLRU; set in serve()
+    engine: str | None = None  # base url of rank-0 engine
+    reasoning_cache: ReasoningLRU | None = None  # set in serve()
     max_concurrent = MAX_CONCURRENT
     slots = Slots(MAX_CONCURRENT)  # engine calls in flight at once
     queue_wait_s = QUEUE_WAIT_S  # how long a request waits for a slot before the 503
@@ -204,6 +211,13 @@ class Gateway(BaseHTTPRequestHandler):
                 return self._json(503, {"ok": False})
         if not self._authorized():
             return self._refuse()
+        if self.path in ("/metrics", "/v1/metrics"):
+            body = prometheus_metrics(self.reasoning_cache).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return self.wfile.write(body)
         if self.path == "/v1/models":
             return self._json(200, {"object": "list", "data": [
                 {"id": "omarchy-cluster", "object": "model", "owned_by": "omarchy-cluster"}]})
@@ -261,9 +275,11 @@ class Gateway(BaseHTTPRequestHandler):
             if sampling:
                 payload["sampling"] = sampling
             if isinstance(payload.get("messages"), list):
-                prepared, _rs = prepare_chat_request(
+                prepared, rs = prepare_chat_request(
                     {"messages": payload["messages"]}, self.reasoning_cache)
                 payload["messages"] = prepared["messages"]
+                if not rs.get("skipped"):
+                    print(structured_log("prepare", self.reasoning_cache, request_stats=rs), flush=True)
                 aid = req.get("assistant_message_id")
                 arc = req.get("assistant_reasoning_content")
                 if isinstance(aid, str) and isinstance(arc, str) and arc:
