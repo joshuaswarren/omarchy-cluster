@@ -147,18 +147,25 @@ def hub_verify(cfg: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
             blob = base64.b64decode(tap_b64, validate=True)
         except (ValueError, binascii.Error) as e:
             raise EdgeHubError("verify", "bad tap_blob_b64: %s" % e) from None
-        layers, hidden, _taps = spec.unpack_tap_blob(blob)
-        if tuple(layers) != tuple(cfg["tap_layers"]):
-            raise EdgeHubError("verify", "tap layers %s != configured %s" % (layers, cfg["tap_layers"]))
-        if hidden != cfg["hidden_dim"]:
-            raise EdgeHubError("verify", "tap hidden %d != configured %d" % (hidden, cfg["hidden_dim"]))
-        nbytes = spec.expected_tap_bytes(
-            len(body.get("draft_tokens") or []),
+        n_pos = len(body.get("draft_tokens") or [])
+        nbytes = spec.wire_tap_blob_bytes(
+            n_pos,
             cfg["tap_layers"],
             cfg["hidden_dim"],
         )
         if len(blob) < nbytes:
-            raise EdgeHubError("verify", "tap blob shorter than %d bytes expected" % nbytes)
+            raise EdgeHubError(
+                "verify",
+                "tap blob shorter than %d bytes expected (wire)" % nbytes,
+            )
+        try:
+            layers, hidden, _taps = spec.unpack_tap_blob(blob)
+        except ValueError as e:
+            raise EdgeHubError("verify", str(e)) from None
+        if tuple(layers) != tuple(cfg["tap_layers"]):
+            raise EdgeHubError("verify", "tap layers %s != configured %s" % (layers, cfg["tap_layers"]))
+        if hidden != cfg["hidden_dim"]:
+            raise EdgeHubError("verify", "tap hidden %d != configured %d" % (hidden, cfg["hidden_dim"]))
     if cfg.get("verifier_url"):
         return _post(cfg["verifier_url"] + "/verify", body)
     fn = cfg["verify_fn"]
@@ -188,9 +195,12 @@ def edge_generate(cfg: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
         block_size = _optional_int(req, "block_size", default=cfg["block_size"])
         n_spec = max(0, block_size - 1)
         draft_fn = cfg["draft_fn"]
-        prefix_ids: List[int] = [hash(prompt) & 0xFFFF]
+        prompt_digest = hashlib.sha256(prompt.encode()).digest()
+        prompt_hash = prompt_digest.hex()[:16]
+        prefix_ids: List[int] = [
+            int.from_bytes(prompt_digest[:2], "big") & 0xFFFF,
+        ]
         out_tokens: List[int] = []
-        prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()[:16]
         while len(out_tokens) < max_tokens:
             n_draft = min(n_spec, max_tokens - len(out_tokens))
             if n_draft <= 0:
@@ -223,9 +233,10 @@ def edge_generate(cfg: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
                     "verify",
                     "invalid accepted: %r" % vres.get("accepted"),
                 ) from None
-            verified = list(vres.get("verified_tokens") or draft_tokens[:accepted])
             if accepted > len(draft_tokens):
                 raise EdgeHubError("verify", "accepted %d > draft %d" % (accepted, len(draft_tokens)))
+            verified = list(vres.get("verified_tokens") or draft_tokens[:accepted])
+            verified = verified[:accepted]
             tel["accepted_tokens"] += accepted
             tel["rejected_tokens"] += len(draft_tokens) - accepted
             out_tokens.extend(verified[: max_tokens - len(out_tokens)])
@@ -247,6 +258,14 @@ def edge_generate(cfg: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
         tel["errors"].append({"phase": e.phase, "message": str(e)})
         tel["total_s"] = round(time.perf_counter() - t0, 3)
         return {"error": str(e), "telemetry": tel}
+
+
+def _http_status_for_generate(res: Dict[str, Any]) -> int:
+    if not res.get("error"):
+        return 200
+    errs = (res.get("telemetry") or {}).get("errors") or []
+    phase = errs[0].get("phase") if errs else "generate"
+    return 400 if phase == "request" else 502
 
 
 class HubHandler(BaseHTTPRequestHandler):
@@ -332,7 +351,8 @@ class EdgeHandler(BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(n) or b"{}")
         except (ValueError, json.JSONDecodeError) as e:
             return self._json(400, {"error": str(e)})
-        return self._json(200, edge_generate(self.cfg, req))
+        res = edge_generate(self.cfg, req)
+        return self._json(_http_status_for_generate(res), res)
 
 
 def serve_hub(cfg: Dict[str, Any], host: str, port: int) -> None:

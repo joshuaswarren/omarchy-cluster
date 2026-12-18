@@ -76,6 +76,21 @@ def test_selective_quant_guard():
     bad = spec.validate_selective_quant(["layers.0.conv.kernel_projection.weight"])
     assert bad
     assert spec.validate_selective_quant(["layers.0.mlp.gate"]) == []
+    assert spec.validate_selective_quant(["layers.0.candidate_selector_head"]) == []
+
+
+def test_wire_blob_size_matches_pack():
+    layers = (0, 41)
+    hidden = 8
+    taps = [[[(i + j) & 0xFFFF for j in range(hidden)] for i in layers] for _ in range(3)]
+    blob = spec.pack_tap_blob(taps, layers, hidden)
+    assert len(blob) == spec.wire_tap_blob_bytes(3, layers, hidden)
+    assert len(blob) > spec.expected_tap_bytes(3, layers, hidden)
+
+
+def test_unpack_short_blob_raises_value_error():
+    with pytest.raises(ValueError, match="too short"):
+        spec.unpack_tap_blob(b"DFT1" + b"\x00" * 8)
 
 
 def test_hub_verify_accepts_tap_blob(edge_hub_pair):
@@ -102,6 +117,80 @@ def test_edge_generate_rejects_bad_max_tokens(edge_hub_pair):
     res = deh.edge_generate(edge_cfg, {"prompt": "hello", "max_tokens": "nope"})
     assert res.get("error")
     assert res["telemetry"]["errors"]
+
+
+def test_hub_verify_rejects_truncated_tap_blob(edge_hub_pair):
+    _hub_url, _edge_url, edge_cfg = edge_hub_pair
+    draft = deh.simulate_draft(edge_cfg, [42], 3)
+    need = spec.wire_tap_blob_bytes(
+        len(draft["draft_tokens"]),
+        edge_cfg["tap_layers"],
+        edge_cfg["hidden_dim"],
+    )
+    blob = draft["tap_blob"][: need - 1]
+    body = {
+        "draft_tokens": draft["draft_tokens"],
+        "tap_blob_b64": __import__("base64").b64encode(blob).decode(),
+    }
+    with pytest.raises(deh.EdgeHubError, match="shorter"):
+        deh.hub_verify(
+            deh.hub_cfg(tap_layers=edge_cfg["tap_layers"], hidden_dim=edge_cfg["hidden_dim"]),
+            body,
+        )
+
+
+def test_generate_http_502_when_hub_unreachable():
+    port_holder = {}
+    edge = _Srv(
+        "edge",
+        port_holder,
+        deh.edge_cfg(hub_verify_url="http://127.0.0.1:1", block_size=4),
+    )
+    edge.start()
+    try:
+        import urllib.error
+        import urllib.request
+
+        url = f"http://127.0.0.1:{port_holder['port']}/generate"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"prompt": "x", "max_tokens": 4}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc.value.code == 502
+        payload = json.loads(exc.value.read())
+        assert payload.get("error")
+    finally:
+        edge.stop()
+
+
+def test_generate_http_400_on_bad_max_tokens(edge_hub_pair):
+    _hub_url, edge_url, _edge_cfg = edge_hub_pair
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        f"{edge_url}/generate",
+        data=json.dumps({"prompt": "hello", "max_tokens": "nope"}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(req, timeout=5)
+    assert exc.value.code == 400
+
+
+def test_prefix_seed_stable_from_sha256():
+    import hashlib
+
+    p = "hello"
+    digest = hashlib.sha256(p.encode()).digest()
+    seed = int.from_bytes(digest[:2], "big") & 0xFFFF
+    cfg = deh.edge_cfg(hub_verify_url="http://127.0.0.1:1", block_size=4)
+    d1 = deh.simulate_draft(cfg, [seed], 3)
+    d2 = deh.simulate_draft(cfg, [seed], 3)
+    assert d1["draft_tokens"] == d2["draft_tokens"]
 
 
 def test_hub_verify_rejects_bad_block_index(edge_hub_pair):

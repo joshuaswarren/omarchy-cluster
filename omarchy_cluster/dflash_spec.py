@@ -28,6 +28,7 @@ BF16_FP32_MATH_MODULES: tuple[str, ...] = (
 
 _WIRE_MAGIC = b"DFT1"
 _WIRE_VERSION = 1
+_WIRE_HEADER_BYTES = len(_WIRE_MAGIC) + 5 + 4  # magic + version/layers/hidden + n_pos
 
 
 def parse_tap_layers(value: str | Sequence[int] | None) -> tuple[int, ...]:
@@ -51,8 +52,22 @@ def expected_tap_bytes(
     tap_layers: Sequence[int] | None = None,
     hidden_dim: int = DEFAULT_HIDDEN_DIM,
 ) -> int:
+    """Payload lane bytes only (bf16 tap data); excludes DFT1 wire framing."""
     layers = tap_layers or DEFAULT_TAP_LAYERS
     return int(num_positions) * tap_bytes_per_token(len(layers), hidden_dim)
+
+
+def wire_tap_blob_bytes(
+    num_positions: int,
+    tap_layers: Sequence[int] | None = None,
+    hidden_dim: int = DEFAULT_HIDDEN_DIM,
+) -> int:
+    """Full on-wire blob size from pack_tap_blob (header + layer ids + payloads)."""
+    layers = tap_layers or DEFAULT_TAP_LAYERS
+    n_layers = len(layers)
+    n_pos = int(num_positions)
+    per_pos = n_layers * (2 + int(hidden_dim) * 2)
+    return _WIRE_HEADER_BYTES + n_pos * per_pos
 
 
 def pack_tap_blob(
@@ -85,7 +100,7 @@ def pack_tap_blob(
 
 def unpack_tap_blob(blob: bytes) -> tuple[tuple[int, ...], int, list[list[list[int]]]]:
     """Inverse of pack_tap_blob; returns (tap_layers, hidden_dim, taps_by_position)."""
-    if len(blob) < len(_WIRE_MAGIC) + 7:
+    if len(blob) < _WIRE_HEADER_BYTES:
         raise ValueError("tap blob too short")
     if blob[: len(_WIRE_MAGIC)] != _WIRE_MAGIC:
         raise ValueError("bad tap magic")
@@ -120,11 +135,20 @@ def unpack_tap_blob(blob: bytes) -> tuple[tuple[int, ...], int, list[list[list[i
     return tuple(tap_layer_ids), hidden, taps
 
 
+def _bf16_module_match(name: str, keep: str) -> bool:
+    if name == keep or name.endswith("." + keep):
+        return True
+    if name.startswith(keep + ".") or ("." + keep + ".") in name:
+        return True
+    return False
+
+
 def validate_selective_quant(quantized_modules: Iterable[str]) -> list[str]:
     """Return bf16/fp32 modules incorrectly listed as quantized."""
     bad = []
     for name in quantized_modules:
         for keep in BF16_FP32_MATH_MODULES:
-            if keep in name or name.endswith(keep.split(".")[-1]):
+            if _bf16_module_match(name, keep):
                 bad.append(name)
+                break
     return bad
