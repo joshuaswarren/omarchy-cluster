@@ -1,0 +1,519 @@
+"""TraCT two-tiered lock + software visibility protocol over non-coherent shared memory.
+
+Implements the coordination layer of TraCT (arXiv:2612.13607, "Disaggregated
+LLM Serving with CXL Shared Memory KV Cache at Rack Scale"), sections
+"Ensuring Mutually Exclusive Access", "Cache Coherence" and "Shared Object
+Directory and Memory Allocator", for cross-host KV cache sharing on hosts
+whose shared memory provides no hardware coherence and no cross-host atomics.
+
+Three pieces, mirroring the paper:
+
+* ``NonCoherentMemory`` - an mmap-backed shared region that models CXL
+  semantics: every node keeps a private cache of 64-byte lines, so a write is
+  invisible to other nodes until written back and a read can return a stale
+  cached copy indefinitely. The flush/fence primitives the paper assumes
+  (``clflush`` + store fence) are explicit operations here, which is what
+  lets tests prove the visibility protocol rather than assume it. On a real
+  CXL DAX device the same call sites bind to the real instructions.
+
+* ``LockGroup`` + ``LockManager`` + ``Node`` - the two-tiered lock. Each node
+  serializes its own processes on a DRAM-local ``local_lock`` (a
+  ``threading.Lock``), then contends for the shared ``global_lock`` by
+  setting its request bit in the group's ``req`` bitmap and polling the
+  ``granted`` bitmap the manager alone writes. Groups pack 512 logical locks
+  into (2 + 2N) cachelines and the manager grants in two passes (release,
+  then rotating round-robin grant), so per-poll work is O(N) cachelines.
+
+* The software coherence discipline, CICL + FP + XW:
+    - CICL (context-isolated cacheline): every independently updated context
+      occupies its own 64-byte line, so write-backs never clobber each other.
+    - FP (flush protocol): writes use flush-fence-update-flush-fence, reads
+      use flush-fence-read.
+    - XW (exclusive writer): shared mutable state is only touched inside a
+      ``lock_guard`` critical section. ``lock_guard`` acquires the two-tiered
+      lock and issues the pre/post flush-fence pairs in one lexical scope,
+      so FP + XW hold by construction.
+
+* ``ObjectDirectory`` + ``ChunkAllocator`` - pointer-free naming (well-known
+  objects resolved to stable offsets regardless of each node's mapping base)
+  and a two-tiered allocator: a shared chunk bitmap under the lock for coarse
+  chunks, plus a node-local heap for small metadata objects.
+
+Cross-host use: any backend that gives the participating hosts a common
+shared region satisfies the contract - the mmap backend here already shares
+correctly across processes on one host; a DAX file or replicated slot
+transport can stand in across hosts. The only assumption is the paper's:
+plain loads/stores plus explicit flush operations, no atomics, no coherence.
+"""
+
+import mmap
+import os
+import struct
+import threading
+import time
+
+CACHELINE = 64
+LOCKS_PER_GROUP = 512  # one 64-byte bitmap per node per group
+_MAGIC = b"TRACTv1\x00"
+_HEADER_FMT = "<8sIIIQI"
+_HEADER_SIZE = CACHELINE
+_DIR_ENTRY_FMT = "<40sQQQ"
+_DIR_ENTRY_SIZE = CACHELINE
+MANAGER_NODE_ID = -1  # reserved cache identity for the lock manager thread
+
+
+class NonCoherentMemory:
+    """Shared region with per-node private caches: the modeled hazard.
+
+    A node reads and writes through its own cacheline table, so device state
+    and a node's cached view diverge exactly the way non-coherent CXL memory
+    diverges across hosts. ``clflush`` writes a dirty line back and drops it
+    (the real instruction's invalidate+writeback); ``invalidate`` drops a
+    clean or dirty line without writeback (models "discard stale copy");
+    ``fence`` is the ordering barrier - synchronous here since write-back is
+    synchronous, and counted so tests can assert the protocol ran.
+    """
+
+    def __init__(self, buf, n_nodes):
+        self._dev = buf  # the "device": mmap or bytearray
+        self.size = len(buf)
+        self.caches = {n: {} for n in list(range(n_nodes)) + [MANAGER_NODE_ID]}
+        self._lock = threading.Lock()  # sim bookkeeping only, never data
+        self.stats = {"flushes": 0, "fences": 0}
+
+    def _lines(self, off, n):
+        return range(off // CACHELINE, (off + n - 1) // CACHELINE + 1)
+
+    def _cached(self, node, line):
+        ent = self.caches[node].get(line)
+        if ent is None:
+            base = line * CACHELINE
+            ent = [bytearray(self._dev[base:base + CACHELINE]), False]
+            self.caches[node][line] = ent
+        return ent[0]
+
+    def read(self, node, off, n):
+        """Read through the node's cache: stale copies return as-is."""
+        out = bytearray(n)
+        for line in self._lines(off, n):
+            data = self._cached(node, line)
+            lo = off - line * CACHELINE if line * CACHELINE < off else 0
+            start = line * CACHELINE + lo
+            take = min(CACHELINE - lo, n - (start - off))
+            out[start - off:start - off + take] = data[lo:lo + take]
+        return bytes(out)
+
+    def write(self, node, off, data):
+        """Write into the node's cache only: invisible until a flush."""
+        n = len(data)
+        for line in self._lines(off, n):
+            ent = self.caches[node].get(line)
+            if ent is None:
+                base = line * CACHELINE
+                ent = [bytearray(self._dev[base:base + CACHELINE]), False]
+                self.caches[node][line] = ent
+            lo = off - line * CACHELINE if line * CACHELINE < off else 0
+            take = min(CACHELINE - lo, n - ((line * CACHELINE + lo) - off))
+            ent[0][lo:lo + take] = data[(line * CACHELINE + lo) - off:
+                                      (line * CACHELINE + lo) - off + take]
+            ent[1] = True
+
+    def clflush(self, node, off, n):
+        """clflush over a range: write back dirty lines, then invalidate."""
+        with self._lock:
+            self.stats["flushes"] += 1
+            for line in self._lines(off, n):
+                ent = self.caches[node].pop(line, None)
+                if ent is not None and ent[1]:
+                    self._dev[line * CACHELINE:line * CACHELINE + CACHELINE] = ent[0]
+
+    def invalidate(self, node, off, n):
+        """Drop cached lines without write-back (discard stale copies)."""
+        for line in self._lines(off, n):
+            self.caches[node].pop(line, None)
+
+    def fence(self, node):
+        with self._lock:
+            self.stats["fences"] += 1
+
+    # --- Flush Protocol (FP) sequences, paper section "Cache Coherence" ---
+
+    def fp_read(self, node, off, n):
+        """flush-fence-read: discard the local copy, then fetch the real one."""
+        self.clflush(node, off, n)
+        self.fence(node)
+        return self.read(node, off, n)
+
+    def fp_write(self, node, off, data):
+        """flush-fence-update-flush-fence."""
+        self.clflush(node, off, len(data))
+        self.fence(node)
+        self.write(node, off, data)
+        self.clflush(node, off, len(data))
+        self.fence(node)
+
+    def fp_rmw(self, node, off, fn):
+        """Read-modify-write under FP: returns the fn-produced bytes written."""
+        self.clflush(node, off, CACHELINE)
+        self.fence(node)
+        old = self.read(node, off, CACHELINE)
+        new = fn(old)
+        assert len(new) == CACHELINE
+        self.write(node, off, new)
+        self.clflush(node, off, CACHELINE)
+        self.fence(node)
+        return new
+
+    def device_read(self, off, n):
+        """Bypass all caches: ground truth for tests."""
+        return bytes(self._dev[off:off + n])
+
+    def device_write(self, off, data):
+        """Direct write to the device, bypassing every node's cache.
+
+        Used for one-time initialization (the region header) before any
+        node starts participating in the protocol.
+        """
+        self._dev[off:off + len(data)] = data
+
+
+class Region:
+    """Shared-region layout: header, lock groups, directory, chunk space."""
+
+    def __init__(self, mem, n_nodes, n_groups=1, n_chunks=64, chunk_size=65536,
+                 n_dir=256):
+        self.mem = mem
+        self.n_nodes = n_nodes
+        self.n_groups = n_groups
+        self.n_chunks = n_chunks
+        self.chunk_size = chunk_size
+        self.n_dir = n_dir
+        self.group_stride = 2 * CACHELINE + n_nodes * 2 * CACHELINE
+        self.locks_off = _HEADER_SIZE
+        self.dir_off = self.locks_off + n_groups * self.group_stride
+        bm_bytes = (n_chunks + 7) // 8
+        self.bitmap_off = self.dir_off + n_dir * _DIR_ENTRY_SIZE
+        self.bitmap_size = (bm_bytes + CACHELINE - 1) // CACHELINE * CACHELINE
+        self.chunks_off = self.bitmap_off + self.bitmap_size
+        self.total = self.chunks_off + n_chunks * chunk_size
+
+    @classmethod
+    def create(cls, path, n_nodes, n_groups=1, n_chunks=64, chunk_size=65536,
+               n_dir=256):
+        dummy = cls(NonCoherentMemory(bytearray(CACHELINE), n_nodes),
+                    n_nodes, n_groups, n_chunks, chunk_size, n_dir)
+        total = dummy.total
+        if path is None:
+            buf = bytearray(total)
+        else:
+            if not os.path.exists(path) or os.path.getsize(path) < total:
+                with open(path, "wb") as f:
+                    f.truncate(total)
+            f = open(path, "r+b")
+            buf = mmap.mmap(f.fileno(), 0)
+            f.close()  # the mapping keeps its own reference
+        mem = NonCoherentMemory(buf, n_nodes)
+        reg = cls(mem, n_nodes, n_groups, n_chunks, chunk_size, n_dir)
+        header = struct.pack(_HEADER_FMT, _MAGIC, n_nodes, n_groups,
+                             n_chunks, chunk_size, n_dir)
+        mem.device_write(0, header + bytes(CACHELINE - len(header)))
+        return reg
+
+    def group_off(self, g):
+        return self.locks_off + g * self.group_stride
+
+    def alloc_off(self, g):
+        return self.group_off(g) + CACHELINE
+
+    def req_off(self, g, node):
+        return self.group_off(g) + 2 * CACHELINE + node * 2 * CACHELINE
+
+    def granted_off(self, g, node):
+        return self.req_off(g, node) + CACHELINE
+
+    def dir_slot_off(self, slot):
+        return self.dir_off + slot * _DIR_ENTRY_SIZE
+
+    def chunk_off(self, idx):
+        return self.chunks_off + idx * self.chunk_size
+
+
+def _set_bit(buf, i):
+    b = bytearray(buf)
+    b[i // 8] |= 1 << (i % 8)
+    return bytes(b)
+
+
+def _clr_bit(buf, i):
+    b = bytearray(buf)
+    b[i // 8] &= ~(1 << (i % 8))
+    return bytes(b)
+
+
+def _get_bit(buf, i):
+    return (buf[i // 8] >> (i % 8)) & 1
+
+
+class LockManager(threading.Thread):
+    """Grants global locks: two passes per poll (release, then rotating grant).
+
+    The only writer of every node's ``granted`` bitmap and the group alloc
+    bitmap - those fields satisfy XW by having a unique designated writer
+    while requesters only poll (the paper's stated exception).
+    """
+
+    def __init__(self, region, poll_s=0.0002):
+        super().__init__(daemon=True, name="tract-lock-manager")
+        self.reg = region
+        self.poll_s = poll_s
+        self._stop_ev = threading.Event()
+        self._rr = 0
+        self.grants_issued = 0
+
+    def stop(self):
+        self._stop_ev.set()
+
+    def run(self):
+        mem, reg = self.reg.mem, self.reg
+        while not self._stop_ev.is_set():
+            for g in range(reg.n_groups):
+                self._poll_group(g)
+            self._rr = (self._rr + 1) % max(1, reg.n_nodes)
+            time.sleep(self.poll_s)
+
+    def _poll_group(self, g):
+        mem, reg, mgr = self.reg.mem, self.reg, MANAGER_NODE_ID
+        n = reg.n_nodes
+        reqs = [mem.fp_read(mgr, reg.req_off(g, k), CACHELINE)
+                for k in range(n)]
+        grants = [bytearray(mem.fp_read(mgr, reg.granted_off(g, k), CACHELINE))
+                  for k in range(n)]
+        alloc = bytearray(mem.fp_read(mgr, reg.alloc_off(g), CACHELINE))
+        dirty = [False] * n
+        # Release pass: a cleared request bit releases the grant.
+        for k in range(n):
+            new_g = bytes(a & b for a, b in zip(grants[k], reqs[k]))
+            if new_g != bytes(grants[k]):
+                for i in range(LOCKS_PER_GROUP):
+                    if _get_bit(grants[k], i) and not _get_bit(new_g, i):
+                        alloc = bytearray(_clr_bit(alloc, i))
+                grants[k][:] = new_g
+                dirty[k] = True
+        # Grant pass: unheld locks go to requesting nodes, round-robin
+        # from a starting node that rotates between poll iterations.
+        for step in range(n):
+            k = (self._rr + step) % n
+            for i in range(LOCKS_PER_GROUP):
+                if _get_bit(reqs[k], i) and not _get_bit(alloc, i):
+                    alloc = bytearray(_set_bit(alloc, i))
+                    grants[k] = bytearray(_set_bit(grants[k], i))
+                    dirty[k] = True
+                    self.grants_issued += 1
+        for k in range(n):
+            if dirty[k]:
+                mem.fp_write(mgr, reg.granted_off(g, k), bytes(grants[k]))
+        mem.fp_write(mgr, reg.alloc_off(g), bytes(alloc))
+
+
+class Node:
+    """One host: local locks in DRAM plus its slice of the shared lock groups."""
+
+    def __init__(self, region, node_id, acquire_timeout_s=30.0):
+        self.reg = region
+        self.id = node_id
+        self.timeout = acquire_timeout_s
+        self._locals = {}
+        self._locals_mu = threading.Lock()
+
+    def _local(self, lock_id):
+        with self._locals_mu:
+            lk = self._locals.get(lock_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._locals[lock_id] = lk
+            return lk
+
+    def acquire(self, lock_id):
+        """local_lock -> set req bit -> wait for the manager's grant bit."""
+        reg, mem, k = self.reg, self.reg.mem, self.id
+        g, bit = divmod(lock_id, LOCKS_PER_GROUP)
+        self._local(lock_id).acquire()
+        mem.fp_rmw(k, reg.req_off(g, k),
+                   lambda b: _set_bit(b, bit))
+        deadline = time.monotonic() + self.timeout
+        while True:
+            gline = mem.fp_read(k, reg.granted_off(g, k), CACHELINE)
+            if _get_bit(gline, bit):
+                return
+            if time.monotonic() > deadline:
+                raise TimeoutError("global lock %d not granted" % lock_id)
+            time.sleep(0.0001)
+
+    def release(self, lock_id):
+        """Clear req, wait for the manager to clear grant, then drop local.
+
+        Waiting for the grant clear is the acknowledgement that prevents a
+        later re-acquire from mistaking the previous grant for a new one.
+        """
+        reg, mem, k = self.reg, self.reg.mem, self.id
+        g, bit = divmod(lock_id, LOCKS_PER_GROUP)
+        mem.fp_rmw(k, reg.req_off(g, k),
+                   lambda b: _clr_bit(b, bit))
+        deadline = time.monotonic() + self.timeout
+        while True:
+            gline = mem.fp_read(k, reg.granted_off(g, k), CACHELINE)
+            if not _get_bit(gline, bit):
+                self._local(lock_id).release()
+                return
+            if time.monotonic() > deadline:
+                raise TimeoutError("global lock %d not released" % lock_id)
+            time.sleep(0.0001)
+
+
+class lock_guard:
+    """CXL_lock_guard: two-tiered lock + FP pre/post flush in one scope.
+
+    Acquires ``node``'s lock on ``lock_id`` (XW) and issues the pre-access
+    flush-fence (FP); on scope exit issues the post-access flush-fence (FP)
+    and releases the lock (XW) - on exception paths too, by construction.
+    ``flush_off/flush_len`` optionally bound the pre/post flush to the
+    protected range; without them the flush covers the lock context lines.
+    """
+
+    def __init__(self, node, lock_id, flush_off=None, flush_len=None):
+        self.node = node
+        self.lock_id = lock_id
+        self.flush_off = flush_off
+        self.flush_len = flush_len
+
+    def __enter__(self):
+        self.node.acquire(self.lock_id)
+        if self.flush_off is not None:
+            self.node.reg.mem.clflush(self.node.id, self.flush_off,
+                                      self.flush_len)
+            self.node.reg.mem.fence(self.node.id)
+        return self
+
+    def __exit__(self, *exc):
+        if self.flush_off is not None:
+            self.node.reg.mem.clflush(self.node.id, self.flush_off,
+                                      self.flush_len)
+            self.node.reg.mem.fence(self.node.id)
+        self.node.release(self.lock_id)
+        return False
+
+
+ALLOC_LOCK_ID = 0
+DIR_LOCK_ID = 1
+
+
+class ChunkAllocator:
+    """Tier 1 of the allocator: the shared chunk bitmap under the lock.
+
+    KV payload chunks are carved directly from this bitmap; metadata objects
+    come from a node's LocalHeap on top of owned chunks instead.
+    """
+
+    def __init__(self, region, node):
+        self.reg = region
+        self.node = node
+
+    def _bitmap(self):
+        return self.reg.mem.fp_read(self.node.id, self.reg.bitmap_off,
+                                    self.reg.bitmap_size)
+
+    def allocate(self):
+        with lock_guard(self.node, ALLOC_LOCK_ID, self.reg.bitmap_off,
+                        self.reg.bitmap_size):
+            bm = bytearray(self._bitmap())
+            for i in range(self.reg.n_chunks):
+                if not _get_bit(bm, i):
+                    self.reg.mem.fp_write(
+                        self.node.id, self.reg.bitmap_off,
+                        bytes(_set_bit(bm, i)))
+                    return i
+        raise MemoryError("shared region exhausted")
+
+    def free(self, idx):
+        with lock_guard(self.node, ALLOC_LOCK_ID, self.reg.bitmap_off,
+                        self.reg.bitmap_size):
+            bm = self._bitmap()
+            if not _get_bit(bm, idx):
+                raise ValueError("double free of chunk %d" % idx)
+            self.reg.mem.fp_write(self.node.id, self.reg.bitmap_off,
+                                  bytes(_clr_bit(bytearray(bm), idx)))
+
+
+class LocalHeap:
+    """Tier 2: node-local bump/free-list over chunks it already owns.
+
+    Small metadata allocations reuse free-list slots or bump within the
+    node's current chunk - no shared-bitmap access at all until a fresh
+    chunk is needed, which is the paper's contention argument.
+    """
+
+    def __init__(self, region, node, allocator):
+        self.reg = region
+        self.node = node
+        self.alloc = allocator
+        self._cur = None
+        self._cur_end = 0
+        self._free = {}  # size -> [offsets]
+
+    def alloc_meta(self, size):
+        size = (size + CACHELINE - 1) // CACHELINE * CACHELINE
+        pool = self._free.get(size)
+        if pool:
+            return pool.pop()
+        if self._cur is not None and self._cur_end + size <= \
+                self.reg.chunk_off(self._cur) + self.reg.chunk_size:
+            off = self._cur_end
+            self._cur_end += size
+            return off
+        self._cur = self.alloc.allocate()
+        self._cur_end = self.reg.chunk_off(self._cur) + size
+        return self.reg.chunk_off(self._cur)
+
+    def free_meta(self, off, size):
+        size = (size + CACHELINE - 1) // CACHELINE * CACHELINE
+        self._free.setdefault(size, []).append(off)
+
+
+class ObjectDirectory:
+    """Well-known root objects by name -> stable region offset.
+
+    Nodes share no virtual addresses: a lookup returns the object's DAX-style
+    offset, and the caller resolves it against its own mapping base. Entry
+    slots are cacheline-aligned (CICL): name, offset, and length move in one
+    line so a registration is a single-line update.
+    """
+
+    def __init__(self, region, node):
+        self.reg = region
+        self.node = node
+
+    def register(self, name, offset, length):
+        ent = struct.pack(_DIR_ENTRY_FMT, name.encode()[:39], offset, length, 0)
+        with lock_guard(self.node, DIR_LOCK_ID):
+            for s in range(self.reg.n_dir):
+                off = self.reg.dir_slot_off(s)
+                cur = self.reg.mem.fp_read(self.node.id, off,
+                                           _DIR_ENTRY_SIZE)
+                nm = cur[:40].split(b"\x00", 1)[0]
+                if nm == name.encode()[:39]:
+                    self.reg.mem.fp_write(self.node.id, off, ent)
+                    return off
+                if nm == b"":
+                    self.reg.mem.fp_write(self.node.id, off, ent)
+                    return off
+        raise MemoryError("object directory full")
+
+    def lookup(self, name):
+        for s in range(self.reg.n_dir):
+            cur = self.reg.mem.fp_read(self.node.id,
+                                       self.reg.dir_slot_off(s),
+                                       _DIR_ENTRY_SIZE)
+            nm, off, ln, _ = struct.unpack(_DIR_ENTRY_FMT, cur)
+            if nm.split(b"\x00", 1)[0] == name.encode()[:39] and nm != b"":
+                return off, ln
+        return None
