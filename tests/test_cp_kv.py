@@ -10,6 +10,7 @@ import pytest
 
 from omarchy_cluster.cp_kv import route_head_group, stage_batches
 from omarchy_cluster.roce_transport import (FakeShim, RoceUnavailable,
+                                           connect_endpoint,
                                            scatter_write_chunks,
                                            stage_gather_write)
 
@@ -160,6 +161,25 @@ def test_scatter_write_chunks_sends_one_post_per_chunk():
     for i in range(16):
         off = 70000 + i * 128
         assert rx.wire[off:off + 128] == bytes([i % 256]) * 128
+
+
+def test_connect_endpoint_passes_the_peer_rkey_and_vaddr():
+    """swe2high catch on #266: the bench passed shim.rkey()/shim.vaddr()
+    (our own buffer) to connect, so RDMA WRITEs targeted our own memory
+    instead of the peer's staged window. The record's values must win."""
+    shim = FakeShim(qp=1, wire=bytearray(1 << 20))
+    shim.open()
+    shim.register(1 << 20)
+    ep = {"gid": "aa" * 16, "gid_index": 3, "qp": 9, "psn": 7,
+          "rkey": 0xBEEF, "vaddr": 0xDEAD0000, "len": 1 << 20}
+    connect_endpoint(shim, ep, gid_index=3, mtu_enum=3)
+    assert shim.connect_args["rkey"] == 0xBEEF
+    assert shim.connect_args["vaddr"] == 0xDEAD0000
+    assert shim.connect_args["qp"] == 9
+    assert shim.connect_args["gid"] == "aa" * 16
+    assert shim.connect_args["self_psn"] == shim.psn()
+    assert shim.connect_args["sgid_index"] == 3  # OUR gid, not the peer's
+    assert shim.qp_state == "RTS"
 
 
 def test_stage_gather_write_covers_the_same_bytes_as_scatter():

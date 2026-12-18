@@ -97,7 +97,7 @@ def main(argv=None):
     my_len = max(scatter_span, staged_span) + FLAG_OFF_FROM_END + 4096
     flag_off = my_len - FLAG_OFF_FROM_END  # our own buffer's flag slot
 
-    shim = roce_transport.load_shim()
+    shim = roce_transport.load_shim(device_index=args.device_index)
     if shim is None:
         raise SystemExit(
             "libroce_shim.so missing (run tools/build-roce-shim.sh)")
@@ -112,8 +112,8 @@ def main(argv=None):
 
     ep, gid_index = exchange(shim, args.role, args.ep, args.port, local_ip,
                              sgid_index=args.sgid_index)
-    shim.connect(ep["gid"], ep["qp"], ep["psn"], args.mtu_enum,
-                 shim.rkey(), shim.vaddr(), shim.psn(), gid_index)
+    roce_transport.connect_endpoint(shim, ep, gid_index,
+                                           mtu_enum=args.mtu_enum)
     print("%s: connected (peer buffer %d bytes, gid index %d)"
           % (args.role, ep["len"], gid_index))
 
@@ -121,8 +121,11 @@ def main(argv=None):
     if args.role == "peer":
         def verify(fill):
             for i in range(n_chunks):
+                # both modes land chunk i contiguously at dst_base + i*chunk
+                # (the source offsets are scattered at i*gap, the landing is
+                # not); reading i*gap here asserted a layout nobody writes.
                 want = bytes([i % 256]) * chunk
-                off = i * gap if fill == "scatter" else i * chunk
+                off = i * chunk
                 if shim.read(off, chunk) != want:
                     raise SystemExit("peer verify FAILED: %s chunk %d"
                                      % (fill, i))
@@ -162,11 +165,16 @@ def main(argv=None):
             times.append(time.monotonic() - t0)
         return times[args.warmup:]
 
-    post_flag(1)
+    # the flag must be posted only after its leg's writes have completed —
+    # the peer verifies on seeing the flag, and an early flag races the
+    # not-yet-posted data writes (swe2high catch on #266). timed() returns
+    # after every write of that mode was posted AND polled, so posting the
+    # flag here orders it behind the whole leg on the same QP.
     scatter_t = timed("scatter")
+    post_flag(1)
     shim.wait_u64(flag_off, 2, timeout_us=30_000_000)
-    post_flag(3)
     staged_t = timed("staged")
+    post_flag(3)
     shim.wait_u64(flag_off, 4, timeout_us=30_000_000)
     print("peer verified both layouts lossless")
 
