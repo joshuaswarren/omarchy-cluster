@@ -20,7 +20,13 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import token as cluster_token
-from .reasoning_lru import default_cache, prepare_chat_request, record_chat_completion
+from .reasoning_lru import (
+    default_cache,
+    prepare_chat_request,
+    prometheus_metrics,
+    record_chat_completion,
+    structured_log,
+)
 
 GATEWAY_PORT = 8020
 MAX_CONCURRENT = 4  # llama-server's default slot count; the MLX ranks queue behind their own worker
@@ -202,6 +208,13 @@ class Gateway(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True})
             except Exception:  # noqa: BLE001 - health check reports failure, not stack
                 return self._json(503, {"ok": False})
+        if self.path in ("/metrics", "/v1/metrics"):
+            body = prometheus_metrics(self.reasoning_cache).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return self.wfile.write(body)
         if not self._authorized():
             return self._refuse()
         if self.path == "/v1/models":
@@ -261,9 +274,11 @@ class Gateway(BaseHTTPRequestHandler):
             if sampling:
                 payload["sampling"] = sampling
             if isinstance(payload.get("messages"), list):
-                prepared, _rs = prepare_chat_request(
+                prepared, rs = prepare_chat_request(
                     {"messages": payload["messages"]}, self.reasoning_cache)
                 payload["messages"] = prepared["messages"]
+                if not rs.get("skipped"):
+                    print(structured_log("prepare", self.reasoning_cache, request_stats=rs), flush=True)
                 aid = req.get("assistant_message_id")
                 arc = req.get("assistant_reasoning_content")
                 if isinstance(aid, str) and isinstance(arc, str) and arc:

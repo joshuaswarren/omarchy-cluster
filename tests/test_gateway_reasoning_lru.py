@@ -77,3 +77,11 @@ def test_gateway_hydrates_before_generate(monkeypatch):
     msgs = CaptureEngine.last_body["messages"]
     asst = next(m for m in msgs if m.get("id") == "aid-1")
     assert asst["reasoning_content"] == "preserved-thought"
+
+
+def test_gateway_metrics_endpoint(monkeypatch):
+    url = _servers(monkeypatch)
+    req = urllib.request.Request(url + "/metrics")
+    with urllib.request.urlopen(req, timeout=5) as r:
+        assert r.status == 200
+        assert "omarchy_reasoning_lru_cache_hits_total" in r.read().decode()

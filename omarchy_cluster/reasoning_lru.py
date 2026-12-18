@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import os
+import threading
 from collections import OrderedDict
 from typing import Any
 
@@ -21,6 +22,10 @@ REASONING_KEY = "reasoning_content"
 def _enabled() -> bool:
     raw = os.environ.get("OMARCHY_REASONING_LRU", "1")
     return raw not in ("0", "false", "False", "no", "off")
+
+
+def _token_estimate(text: str) -> int:
+    return len(text.split())
 
 
 def _max_entries() -> int:
@@ -38,6 +43,13 @@ class ReasoningLRU:
     def __init__(self, max_entries: int = 256):
         self.max_entries = max(1, int(max_entries))
         self._data: OrderedDict[str, str] = OrderedDict()
+        self._lock = threading.Lock()
+        self._cache_hits = 0
+        self._cache_misses = 0
+        self._restored_reasoning_tokens = 0
+        self._prefix_cache_hits = 0
+        self._zero_reasoning_decay = 0
+        self._evictions = 0
 
     def __len__(self) -> int:
         return len(self._data)
@@ -55,8 +67,13 @@ class ReasoningLRU:
             return
         self._data[message_id] = reasoning
         self._data.move_to_end(message_id)
+        evicted = 0
         while len(self._data) > self.max_entries:
             self._data.popitem(last=False)
+            evicted += 1
+        if evicted:
+            with self._lock:
+                self._evictions += evicted
 
     def ingest_messages(self, messages: list[dict[str, Any]]) -> int:
         stored = 0
@@ -80,16 +97,44 @@ class ReasoningLRU:
             mid = msg.get("id")
             if not isinstance(mid, str) or not mid:
                 continue
-            cached = self.get(mid)
+            cur = msg.get(REASONING_KEY)
+            missing = not isinstance(cur, str) or not cur
+            if mid in self._data:
+                with self._lock:
+                    self._cache_hits += 1
+                cached = self.get(mid)
+            else:
+                with self._lock:
+                    self._cache_misses += 1
+                    if missing:
+                        self._zero_reasoning_decay += 1
+                cached = None
             if cached is None:
                 continue
-            cur = msg.get(REASONING_KEY)
             if only_if_missing and isinstance(cur, str) and cur:
                 continue
             if cur != cached:
                 msg[REASONING_KEY] = cached
+                with self._lock:
+                    self._prefix_cache_hits += 1
+                    self._restored_reasoning_tokens += _token_estimate(cached)
                 filled += 1
         return filled
+
+    def telemetry_snapshot(self) -> dict[str, int | float]:
+        with self._lock:
+            hits, misses = self._cache_hits, self._cache_misses
+            lookups = hits + misses
+            return {
+                "cache_hits": hits,
+                "cache_misses": misses,
+                "hit_rate": (hits / lookups) if lookups else 0.0,
+                "restored_reasoning_tokens": self._restored_reasoning_tokens,
+                "prefix_cache_hits": self._prefix_cache_hits,
+                "zero_reasoning_decay_count": self._zero_reasoning_decay,
+                "eviction_count": self._evictions,
+                "entries": len(self._data),
+            }
 
     def prepare_messages(self, messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, int]]:
         msgs = copy.deepcopy(messages)
@@ -156,3 +201,56 @@ def default_cache() -> ReasoningLRU:
     if _default_cache is None:
         _default_cache = ReasoningLRU(_max_entries())
     return _default_cache
+
+
+def prometheus_metrics(cache: ReasoningLRU | None) -> str:
+    snap = cache.telemetry_snapshot() if cache is not None else {
+        "cache_hits": 0,
+        "cache_misses": 0,
+        "hit_rate": 0.0,
+        "restored_reasoning_tokens": 0,
+        "prefix_cache_hits": 0,
+        "zero_reasoning_decay_count": 0,
+        "eviction_count": 0,
+        "entries": 0,
+    }
+    lines = [
+        "# HELP omarchy_reasoning_lru_cache_hits_total Reasoning LRU hydrate lookups that found an entry.",
+        "# TYPE omarchy_reasoning_lru_cache_hits_total counter",
+        f"omarchy_reasoning_lru_cache_hits_total {snap['cache_hits']}",
+        "# HELP omarchy_reasoning_lru_cache_misses_total Reasoning LRU hydrate lookups with no entry.",
+        "# TYPE omarchy_reasoning_lru_cache_misses_total counter",
+        f"omarchy_reasoning_lru_cache_misses_total {snap['cache_misses']}",
+        "# HELP omarchy_reasoning_lru_hit_rate Ratio of hydrate cache hits to lookups.",
+        "# TYPE omarchy_reasoning_lru_hit_rate gauge",
+        f"omarchy_reasoning_lru_hit_rate {snap['hit_rate']}",
+        "# HELP omarchy_reasoning_lru_restored_reasoning_tokens_total Whitespace token estimate restored from LRU.",
+        "# TYPE omarchy_reasoning_lru_restored_reasoning_tokens_total counter",
+        f"omarchy_reasoning_lru_restored_reasoning_tokens_total {snap['restored_reasoning_tokens']}",
+        "# HELP omarchy_reasoning_lru_prefix_cache_hits_total Assistant turns re-hydrated before engine templating.",
+        "# TYPE omarchy_reasoning_lru_prefix_cache_hits_total counter",
+        f"omarchy_reasoning_lru_prefix_cache_hits_total {snap['prefix_cache_hits']}",
+        "# HELP omarchy_reasoning_lru_zero_reasoning_decay_total Missing reasoning with no LRU entry on hydrate.",
+        "# TYPE omarchy_reasoning_lru_zero_reasoning_decay_total counter",
+        f"omarchy_reasoning_lru_zero_reasoning_decay_total {snap['zero_reasoning_decay_count']}",
+        "# HELP omarchy_reasoning_lru_evictions_total LRU evictions by entry count.",
+        "# TYPE omarchy_reasoning_lru_evictions_total counter",
+        f"omarchy_reasoning_lru_evictions_total {snap['eviction_count']}",
+        "# HELP omarchy_reasoning_lru_entries Current LRU size.",
+        "# TYPE omarchy_reasoning_lru_entries gauge",
+        f"omarchy_reasoning_lru_entries {snap['entries']}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def structured_log(event: str, cache: ReasoningLRU | None, *, request_stats: dict[str, Any] | None = None) -> str:
+    import json
+
+    payload: dict[str, Any] = {
+        "event": event,
+        "component": "reasoning_lru",
+        **(cache.telemetry_snapshot() if cache is not None else {}),
+    }
+    if request_stats:
+        payload["request"] = request_stats
+    return json.dumps(payload, separators=(",", ":"))
