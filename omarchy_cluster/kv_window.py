@@ -71,9 +71,13 @@ _EPOCH_OFFSET = 30
 # directory entry: name_hash u64 (sha256 prefix, fast pre-filter),
 # offset_a u64, offset_b u64 (the slot's two payload buffers),
 # current u64 (0 = A is live, 1 = B), length u32, payload_crc u32,
-# state u32, pad 4 -> 48 bytes. The buffers, not the state field, carry
-# republish visibility: a republish writes the inactive buffer and flips
-# `current`, so the slot never leaves READY mid-update (w71).
+# state u32, pad 4 -> 48 bytes. The buffers carry republish visibility:
+# a republish writes the inactive buffer, then flips `current`/
+# length/crc in the directory — and the whole 48-byte write is guarded
+# by the WINDOW-LEVEL odd/even epoch seqlock (w71 round 3, Main
+# 09:03): the epoch goes odd + flush BEFORE the entry bytes move and
+# even + flush AFTER, so readers that see an even epoch and a stable
+# epoch across their snapshot can trust every byte of it.
 _DIR_ENTRY_FMT = "<QQQQIII4x"
 _DIR_ENTRY_SIZE = struct.calcsize(_DIR_ENTRY_FMT)
 STATE_FREE = 0
@@ -299,45 +303,51 @@ class SlotWindow:
                 # recovers here, no epoch heuristics.
                 self._reclaim_orphans_locked()
                 slot = self._find_slot(name)
-                off_a = off_b = cur = 0
-                if slot is None:
+                first = slot is None
+                cur = 0
+                if first:
                     slot = next((s for s in range(self.n_slots)
                                  if self._read_entry(s)[6] == STATE_FREE), None)
                     if slot is None:
                         raise WindowError("window full: no free slot for %r" % name)
-                    off_a, off_b = self._buffer_offsets(slot)
-                    h = _name_hash(name)
-                    # First publish: write A, flush, READY — one lease section.
+                else:
+                    cur = self._read_entry(slot)[3]
+                off_a, off_b = self._buffer_offsets(slot)
+                inactive = off_b if cur == 0 else off_a
+                h = _name_hash(name)
+                # Seqlock, write side (w71 round 3): the epoch goes ODD
+                # before the 48-byte entry moves and EVEN after, each step
+                # flushed. Readers retry while odd or while it moves under
+                # them, so a cross-process reader never trusts a torn entry.
+                epoch = self._epoch()
+                odd = epoch | 1
+                self._map[_EPOCH_OFFSET:_EPOCH_OFFSET + 8] = struct.pack("<Q", odd)
+                self._flush_range(_EPOCH_OFFSET, 8)
+                self._journal.append("epoch-odd:%d" % odd)
+                if first:
                     self._map[off_a:off_a + len(payload)] = payload
                     self._journal.append("payload-written:%s" % name)
                     self._flush_range(off_a, len(payload))
                     self._write_entry(slot, h, off_a, off_b, 0, len(payload),
                                       crc, STATE_READY)
-                    self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
-                                      _DIR_ENTRY_SIZE)
                 else:
-                    entry = self._read_entry(slot)
-                    h, off_a, off_b, cur = entry[0], entry[1], entry[2], entry[3]
-                    _old_length, _old_crc, _old_state = entry[4], entry[5], entry[6]
-                    inactive = off_b if cur == 0 else off_a
-                    new_cur = 1 - cur
-                    # Republish: write the INACTIVE buffer, flush, then flip.
-                    # The current buffer stays complete the whole time.
+                    # Republish: write the INACTIVE buffer, flush it, then
+                    # the flip rides this entry write. The live buffer is
+                    # never touched, so readers keep a complete payload.
                     self._map[inactive:inactive + len(payload)] = payload
                     self._journal.append("payload-written:%s" % name)
                     self._flush_range(inactive, len(payload))
-                    self._write_entry(slot, h, off_a, off_b, new_cur,
+                    self._write_entry(slot, h, off_a, off_b, 1 - cur,
                                       len(payload), crc, STATE_READY)
-                    self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
-                                      _DIR_ENTRY_SIZE)
-                # Release point: the epoch is written after the directory
-                # flush, so an epoch a reader observes implies the payload
-                # and directory bytes are visible behind it.
-                epoch = self._epoch() + 1
-                self._map[_EPOCH_OFFSET:_EPOCH_OFFSET + 8] = struct.pack("<Q", epoch)
+                self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
+                                  _DIR_ENTRY_SIZE)
+                # Release point: even epoch after the directory flush, so a
+                # reader holding an even epoch sees every byte behind it.
+                even = odd + 1
+                self._map[_EPOCH_OFFSET:_EPOCH_OFFSET + 8] = struct.pack("<Q", even)
                 self._flush_range(_EPOCH_OFFSET, 8)
-                self._journal.append("epoch:%d" % epoch)
-            return epoch
+                self._journal.append("epoch-even:%d" % even)
+            return even
 
     def read(self, name: str) -> bytes:
         """Read one published slot. Takes ONLY the node-local tier and the
@@ -346,33 +356,49 @@ class SlotWindow:
         WRITING gap: it either returns a complete CRC-valid payload or
         raises KeyError (name unknown)."""
         with self._local:
-            # The directory entry is 48 bytes written by several stores, so
-            # a reader can straddle a concurrent flip (new current bit, old
-            # CRC). Seqlock: if the publish epoch moved while we read, the
-            # snapshot was torn — retry instead of raising. A CRC failure
-            # with a STABLE epoch is a genuine corruption and still raises.
-            for _attempt in range(8):
-                epoch0 = self._epoch()
-                self.barrier_reader_invalidate(epoch0)
-                slot = self._find_slot(name)
-                if slot is None:
-                    raise KeyError(name)
-                h, off_a, off_b, cur, length, crc, state = \
-                    self._read_entry(slot)
-                if state != STATE_READY:
-                    raise KeyError(name)
-                offset = off_b if cur == 1 else off_a
-                if offset < self.arena_offset \
-                        or offset + length > self.arena_offset + self.arena_size:
-                    raise SlotCorrupt("%s: buffer offset outside the arena" % name)
-                payload = self._map[offset:offset + length]
-                if _crc(payload) == crc:
+            # Seqlock read (Main 09:03): spin while the epoch is odd (an
+            # entry write is in flight) and retry while it moves across the
+            # snapshot. An even epoch that holds still across the whole
+            # read guarantees the entry bytes are complete; a CRC failure
+            # on such a snapshot is genuine corruption and raises.
+            deadline = time.monotonic() + 2.0
+            while True:
+                e1 = self._epoch()
+                if e1 & 1:
+                    self.barrier_reader_invalidate(e1)
+                    if time.monotonic() > deadline:
+                        raise SlotCorrupt(
+                            "%s: the window stayed mid-publish for %ds" % (name, 2))
+                    continue
+                self.barrier_reader_invalidate(e1)
+                h = _name_hash(name)
+                found = None
+                for slot in range(self.n_slots):
+                    entry = self._read_entry(slot)
+                    if entry[0] == h and entry[6] == STATE_READY:
+                        found = entry
+                        break
+                if found is not None:
+                    _h, off_a, off_b, cur, length, crc, _state = found
+                    offset = off_b if cur == 1 else off_a
+                    if offset < self.arena_offset \
+                            or offset + length > self.arena_offset + self.arena_size:
+                        raise SlotCorrupt(
+                            "%s: buffer offset outside the arena" % name)
+                    payload = self._map[offset:offset + length]
+                    e2 = self._epoch()
+                    if e2 != e1 or e2 & 1:
+                        # the entry moved under the snapshot: retry
+                        if time.monotonic() > deadline:
+                            raise SlotCorrupt(
+                                "%s: entry kept moving under the reader" % name)
+                        continue
+                    if _crc(payload) != crc:
+                        raise SlotCorrupt("%s: payload CRC mismatch" % name)
                     return bytes(payload)
-                if self._epoch() != epoch0:
-                    continue  # raced a publish: re-read a coherent snapshot
-                raise SlotCorrupt("%s: payload CRC mismatch" % name)
-            raise SlotCorrupt("%s: directory kept moving under %d reads"
-                              % (name, 8))
+                if time.monotonic() > deadline:
+                    raise KeyError(name)
+                self.barrier_reader_invalidate(e1)
 
     def epoch(self) -> int:
         return self._epoch()
