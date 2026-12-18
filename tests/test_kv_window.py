@@ -16,12 +16,32 @@ import os
 import struct
 import sys
 import threading
+import zlib
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from omarchy_cluster import kv_window as kw
+
+
+def test_crc32_name_collision_does_not_overwrite(window):
+    """The exact CRC32 collision w71 caught: both names hash to the same
+    32-bit directory name_hash, so the old CRC32 lookup matched the first
+    slot and the second publish silently overwrote its payload. The
+    SHA-256 name hash must keep them in separate slots, and both reads
+    must return their own payloads."""
+    a, b = "req-8289912", "req-20060600"
+    assert zlib.crc32(a.encode()) == zlib.crc32(b.encode())
+    pa = b"payload-for-req-8289912"
+    pb = b"payload-for-req-20060600"
+    window.publish(a, pa)
+    window.publish(b, pb)
+    assert window.read(a) == pa
+    assert window.read(b) == pb
+    slots = {s for s in range(window.n_slots)
+             if window._read_entry(s)[4] == kw.STATE_READY}
+    assert len(slots) == 2, "two distinct names must occupy two slots"
 
 
 @pytest.fixture

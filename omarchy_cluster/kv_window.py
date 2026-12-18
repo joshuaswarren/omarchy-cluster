@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import mmap
 import os
 import struct
@@ -79,7 +80,11 @@ def _crc(data: bytes) -> int:
 
 
 def _name_hash(name: str) -> int:
-    return zlib.crc32(name.encode("utf-8")) & 0xFFFFFFFF
+    """First 8 bytes of SHA-256, not CRC32: crc32('req-8289912') and
+    crc32('req-20060600') collide, and a name_hash match alone let one
+    publish silently overwrite the other's slot."""
+    return int.from_bytes(hashlib.sha256(name.encode("utf-8")).digest()[:8],
+                          "big")
 
 
 class _FabricLease:
