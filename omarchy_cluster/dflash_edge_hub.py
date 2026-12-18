@@ -13,6 +13,8 @@ import argparse
 import base64
 import binascii
 import hashlib
+import hmac
+import ipaddress
 import json
 import sys
 import threading
@@ -23,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from . import dflash_spec as spec
+from . import token as cluster_token
 
 DraftFn = Callable[[Dict[str, Any], List[int], int], Dict[str, Any]]
 VerifyFn = Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, Any]]
@@ -48,11 +51,54 @@ def _optional_int(obj: Dict[str, Any], *keys: str, default: int) -> int:
     return int(default)
 
 
+def _clamp_generation_params(max_tokens: int, block_size: int) -> tuple[int, int]:
+    if max_tokens < 1 or max_tokens > spec.MAX_MAX_TOKENS:
+        raise EdgeHubError(
+            "request",
+            "max_tokens must be between 1 and %d" % spec.MAX_MAX_TOKENS,
+        )
+    if block_size < 2 or block_size > spec.MAX_BLOCK_SIZE:
+        raise EdgeHubError(
+            "request",
+            "block_size must be between 2 and %d" % spec.MAX_BLOCK_SIZE,
+        )
+    return max_tokens, block_size
+
+
+def _parse_verify_response(vres: Dict[str, Any], draft_tokens: List[int]) -> tuple[int, List[int]]:
+    try:
+        accepted = int(vres.get("accepted") if vres.get("accepted") is not None else 0)
+    except (TypeError, ValueError):
+        raise EdgeHubError("verify", "invalid accepted: %r" % vres.get("accepted")) from None
+    if accepted < 0:
+        raise EdgeHubError("verify", "accepted must be >= 0 (got %d)" % accepted)
+    if accepted > len(draft_tokens):
+        raise EdgeHubError(
+            "verify",
+            "accepted %d > draft %d" % (accepted, len(draft_tokens)),
+        )
+    raw_verified = vres.get("verified_tokens")
+    if raw_verified is None:
+        verified = draft_tokens[:accepted]
+    else:
+        verified = list(raw_verified)
+        if len(verified) != accepted:
+            raise EdgeHubError(
+                "verify",
+                "verified_tokens len %d != accepted %d" % (len(verified), accepted),
+            )
+    return accepted, verified
+
+
 def _post(url: str, payload: dict, timeout: float = 600) -> dict:
+    headers = {"Content-Type": "application/json"}
+    tok = cluster_token.read()
+    if tok:
+        headers["Authorization"] = "Bearer " + tok
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -193,6 +239,7 @@ def edge_generate(cfg: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
         prompt = str(req.get("prompt") or "")
         max_tokens = _optional_int(req, "max_tokens", "n_predict", default=64)
         block_size = _optional_int(req, "block_size", default=cfg["block_size"])
+        max_tokens, block_size = _clamp_generation_params(max_tokens, block_size)
         n_spec = max(0, block_size - 1)
         draft_fn = cfg["draft_fn"]
         prompt_digest = hashlib.sha256(prompt.encode()).digest()
@@ -226,17 +273,7 @@ def edge_generate(cfg: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
             tel["phases"].setdefault("verify_ms", 0.0)
             tel["phases"]["verify_ms"] += round((time.perf_counter() - t_v0) * 1e3, 3)
             tel["draft_blocks"] += 1
-            try:
-                accepted = int(vres.get("accepted") or 0)
-            except (TypeError, ValueError):
-                raise EdgeHubError(
-                    "verify",
-                    "invalid accepted: %r" % vres.get("accepted"),
-                ) from None
-            if accepted > len(draft_tokens):
-                raise EdgeHubError("verify", "accepted %d > draft %d" % (accepted, len(draft_tokens)))
-            verified = list(vres.get("verified_tokens") or draft_tokens[:accepted])
-            verified = verified[:accepted]
+            accepted, verified = _parse_verify_response(vres, draft_tokens)
             tel["accepted_tokens"] += accepted
             tel["rejected_tokens"] += len(draft_tokens) - accepted
             out_tokens.extend(verified[: max_tokens - len(out_tokens)])
@@ -268,11 +305,32 @@ def _http_status_for_generate(res: Dict[str, Any]) -> int:
     return 400 if phase == "request" else 502
 
 
-class HubHandler(BaseHTTPRequestHandler):
-    cfg: Dict[str, Any] = {}
-
+class _DflashHttpHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def _peer_is_local(self):
+        return ipaddress.ip_address(self.client_address[0]).is_loopback
+
+    def _authorized(self):
+        if self._peer_is_local():
+            return True
+        token = cluster_token.read()
+        return bool(token) and hmac.compare_digest(
+            (self.headers.get("Authorization") or "").encode(),
+            ("Bearer " + token).encode(),
+        )
+
+    def _refuse_unauthorized(self):
+        body = json.dumps({
+            "error": "bearer token required: send the cluster token as Authorization: Bearer",
+        }).encode()
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", "Bearer")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _json(self, code: int, obj: dict):
         body = json.dumps(obj).encode()
@@ -282,7 +340,36 @@ class HubHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _read_json_body(self) -> Dict[str, Any]:
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError as e:
+            raise EdgeHubError("request", "invalid Content-Length") from e
+        if n < 0 or n > spec.MAX_HTTP_BODY_BYTES:
+            raise EdgeHubError(
+                "request",
+                "Content-Length out of range (max %d)" % spec.MAX_HTTP_BODY_BYTES,
+            )
+        if n == 0:
+            return {}
+        raw = self.rfile.read(n)
+        if len(raw) != n:
+            raise EdgeHubError("request", "short body read")
+        try:
+            req = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise EdgeHubError("request", str(e)) from e
+        if not isinstance(req, dict):
+            raise EdgeHubError("request", "body must be a JSON object")
+        return req
+
+
+class HubHandler(_DflashHttpHandler):
+    cfg: Dict[str, Any] = {}
+
     def do_GET(self):
+        if not self._authorized():
+            return self._refuse_unauthorized()
         if self.path == "/health":
             return self._json(200, {"ok": True, "role": "hub-verify"})
         if self.path == "/status":
@@ -298,13 +385,14 @@ class HubHandler(BaseHTTPRequestHandler):
         return self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        if not self._authorized():
+            return self._refuse_unauthorized()
         if self.path != "/verify":
             return self._json(404, {"error": "not found"})
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            req = json.loads(self.rfile.read(n) or b"{}")
-        except (ValueError, json.JSONDecodeError) as e:
-            return self._json(400, {"error": str(e)})
+            req = self._read_json_body()
+        except EdgeHubError as e:
+            return self._json(400, {"error": str(e), "phase": e.phase})
         try:
             return self._json(200, hub_verify(self.cfg, req))
         except EdgeHubError as e:
@@ -312,21 +400,12 @@ class HubHandler(BaseHTTPRequestHandler):
             return self._json(code, {"error": str(e), "phase": e.phase})
 
 
-class EdgeHandler(BaseHTTPRequestHandler):
+class EdgeHandler(_DflashHttpHandler):
     cfg: Dict[str, Any] = {}
 
-    def log_message(self, *args):
-        pass
-
-    def _json(self, code: int, obj: dict):
-        body = json.dumps(obj).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
     def do_GET(self):
+        if not self._authorized():
+            return self._refuse_unauthorized()
         if self.path == "/health":
             return self._json(200, {"ok": True, "role": "edge-draft"})
         if self.path == "/status":
@@ -344,13 +423,14 @@ class EdgeHandler(BaseHTTPRequestHandler):
         return self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        if not self._authorized():
+            return self._refuse_unauthorized()
         if self.path != "/generate":
             return self._json(404, {"error": "not found"})
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            req = json.loads(self.rfile.read(n) or b"{}")
-        except (ValueError, json.JSONDecodeError) as e:
-            return self._json(400, {"error": str(e)})
+            req = self._read_json_body()
+        except EdgeHubError as e:
+            return self._json(400, {"error": str(e), "phase": e.phase})
         res = edge_generate(self.cfg, req)
         return self._json(_http_status_for_generate(res), res)
 

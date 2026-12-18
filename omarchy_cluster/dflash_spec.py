@@ -20,6 +20,11 @@ TAP_BYTES_PER_TOKEN = len(DEFAULT_TAP_LAYERS) * DEFAULT_HIDDEN_DIM * 2
 DEFAULT_BLOCK_SIZE = 8
 DEFAULT_NUM_SPECULATIVE = 7
 
+# Request bounds (edge /generate and hub /verify HTTP handlers).
+MAX_MAX_TOKENS = 4096
+MAX_BLOCK_SIZE = 128
+MAX_HTTP_BODY_BYTES = 1 << 20
+
 # Modules that must not be FP8/INT4 (vllm#74266, Red Hat selective quant).
 BF16_FP32_MATH_MODULES: tuple[str, ...] = (
     "conv.kernel_projection",
