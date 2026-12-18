@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import token as cluster_token
 from .reasoning_lru import (
+    ReasoningLRU,
     default_cache,
     prepare_chat_request,
     prometheus_metrics,
@@ -103,8 +104,8 @@ class Slots:
 
 
 class Gateway(BaseHTTPRequestHandler):
-    engine = None  # base url of rank-0 engine
-    reasoning_cache = None  # ReasoningLRU; set in serve()
+    engine: str | None = None  # base url of rank-0 engine
+    reasoning_cache: ReasoningLRU | None = None  # set in serve()
     max_concurrent = MAX_CONCURRENT
     slots = Slots(MAX_CONCURRENT)  # engine calls in flight at once
     queue_wait_s = QUEUE_WAIT_S  # how long a request waits for a slot before the 503
