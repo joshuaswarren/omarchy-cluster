@@ -62,8 +62,12 @@ client            gateway :8020          joint engine :8031        prefill llama
      /v1/kv?name=`) — `path: "lan"`, possibly two hops. The agent side (`agent.py`) serves only
      basenames matching `[A-Za-z0-9._-]{1,128}` under `~/.local/state/omarchy-cluster/kv` (no
      traversal), writes via `mkstemp`+`rename` (a reader never sees half a file), and is under the
-     same `_authed` cluster-token check as every agent route. Bytes and seconds feed
-     `telemetry.kv_bytes`, `phases.transfer_ms`, `lan_mbps`. Visibility over the non-coherent
+    same `_authed` cluster-token check as every agent route. Bytes and seconds feed
+    `telemetry.kv_bytes`, `phases.transfer_ms`, `lan_mbps`. The hop also carries a digest: the
+    engine hashes the bytes it sends, the agent's `kv_put` hashes the bytes it stored and returns
+    that digest in its `POST /v1/kv` reply, and a mismatch stops the hop as a transport error
+    (`telemetry.kv_sha256`, `kv_sha256_ok`; `null` when the node agent is too old to digest, which
+    leaves the hop unchecked rather than failed). Visibility over the non-coherent
      state: `GET /v1/kv` with no `name` returns the node's own slot files (`kv_list_dir`: name,
      bytes, mtime — in-flight `.kv-*` writes and dotfiles hidden), and `GET /kv` on the joint
      engine aggregates both sides through `kv_inventory` (LocalKv reads its dir, AgentKv asks the

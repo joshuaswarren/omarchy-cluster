@@ -4,6 +4,7 @@ Two fake llama-servers stand in for Spark (prefill) and Mac (decode). The KV
 file hops through each fake's slot-save dir the way --slot-save-path would, so
 the whole phase chain runs on loopback without hardware.
 """
+import hashlib
 import json
 import os
 import sys
@@ -92,7 +93,7 @@ def test_remote_transport_counts_lan(llama_pair, monkeypatch):
         with open(dest, "wb") as f:
             f.write(data)
         pulled["n"] = len(data)
-        return len(data)
+        return len(data), hashlib.sha256(data).hexdigest()
 
     monkeypatch.setattr(je, "_agent_pull", fake_pull)
     cfg = cfg_for(prefill, decode, prefill_kv=je.AgentKv("10.0.0.9", 8025))
@@ -101,6 +102,8 @@ def test_remote_transport_counts_lan(llama_pair, monkeypatch):
     assert pulled["n"] == len(prefill.kv_bytes)
     assert res["telemetry"]["transport"] == "lan"
     assert res["telemetry"]["lan_mbps"] > 0
+    assert res["telemetry"]["kv_sha256"] == hashlib.sha256(prefill.kv_bytes).hexdigest()
+    assert res["telemetry"]["kv_sha256_ok"] is True
 
 
 def test_requests_serialized(llama_pair):
@@ -168,6 +171,31 @@ def test_a_kv_dir_shared_by_both_servers_keeps_the_slot_file(tmp_path):
     tr = je.transport_kv("joint-kv.bin", kv, je.LocalKv(str(tmp_path)))
     assert (tmp_path / "joint-kv.bin").read_bytes() == b"KV" * 10
     assert tr["bytes"] == 20 and tr["path"] == "loopback"
+    assert tr["sha256"] == hashlib.sha256(b"KV" * 10).hexdigest()
+    assert tr["sha_verified"] is True
+
+
+def test_a_copied_loopback_transport_carries_the_source_digest(tmp_path):
+    """Two slot dirs on one host: the copy the decode side restores is the bytes
+    the transport hashed, so the handoff descriptor is the source file's digest."""
+    src_dir, dst_dir = tmp_path / "src", tmp_path / "dst"
+    src_dir.mkdir(), dst_dir.mkdir()
+    body = b"KV-BYTES-" + os.urandom(4096)
+    (src_dir / "slot.bin").write_bytes(body)
+    tr = je.transport_kv("slot.bin", je.LocalKv(str(src_dir)), je.LocalKv(str(dst_dir)))
+    assert (dst_dir / "slot.bin").read_bytes() == body
+    assert tr["sha256"] == hashlib.sha256(body).hexdigest()
+    assert tr["sha_verified"] is True
+
+
+def test_telemetry_records_the_kv_digest(llama_pair):
+    """Every joint request carries the digest of the KV that crossed the hop,
+    and whether the destination confirmed it."""
+    prefill, decode = llama_pair
+    res = je.joint_generate(cfg_for(prefill, decode), {"prompt": "x", "max_tokens": 4})
+    assert "error" not in res
+    assert res["telemetry"]["kv_sha256"] == hashlib.sha256(prefill.kv_bytes).hexdigest()
+    assert res["telemetry"]["kv_sha256_ok"] is True
 
 
 def test_health_checks_both(llama_pair):
@@ -327,7 +355,7 @@ def test_an_unlistable_decode_agent_leaves_the_handoff_unchecked_not_failed(llam
         data = open(src, "rb").read()
         with open(os.path.join(decode.slot_dir, name), "wb") as f:
             f.write(data)
-        return len(data)
+        return len(data), hashlib.sha256(data).hexdigest(), None
 
     def old_agent(ip, port, timeout=10):
         raise OSError("400 bad kv name ''")  # an agent from before GET /v1/kv listed files
@@ -339,12 +367,13 @@ def test_an_unlistable_decode_agent_leaves_the_handoff_unchecked_not_failed(llam
     assert seen["pushed"] and "error" not in res
     assert res["telemetry"]["errors"] == []
     assert res["telemetry"]["kv_visible"]["checked"] is False
+    assert res["telemetry"]["kv_sha256_ok"] is None
     assert "bad kv name" in res["telemetry"]["kv_visible"]["reason"]
 
 
 def test_a_decode_agent_that_lists_a_different_size_fails_the_remote_handoff(llama_pair, monkeypatch):
     prefill, decode = llama_pair
-    monkeypatch.setattr(je, "_agent_push", lambda ip, port, name, src, timeout=600: 8)
+    monkeypatch.setattr(je, "_agent_push", lambda ip, port, name, src, timeout=600: (8, "d", None))
     monkeypatch.setattr(je, "_agent_kv_list",
                         lambda ip, port, timeout=10: [{"name": "joint-kv.bin", "bytes": 5, "mtime_s": 1.0}])
     cfg = cfg_for(prefill, decode, decode_kv=je.AgentKv("10.0.0.9", 8025))

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import json
 import os
@@ -57,10 +58,13 @@ def kv_file_path(name, base=None):
 def kv_put(path, rfile, nbytes):
     """Write nbytes from rfile to path via a temp file + rename, so a reader
     never sees a half-written slot file. A short body raises instead of
-    publishing a truncated file."""
+    publishing a truncated file. Returns (bytes, sha256): the digest is what
+    the node actually stored, so the joint engine can compare it with the
+    digest of the bytes the transport sent."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".kv-")
     n = 0
+    digest = hashlib.sha256()
     try:
         with os.fdopen(fd, "wb") as f:
             while n < nbytes:
@@ -68,6 +72,7 @@ def kv_put(path, rfile, nbytes):
                 if not chunk:
                     break
                 f.write(chunk)
+                digest.update(chunk)
                 n += len(chunk)
         if n != nbytes:
             raise ValueError("short body: %d of %d bytes" % (n, nbytes))
@@ -75,7 +80,7 @@ def kv_put(path, rfile, nbytes):
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
-    return n
+    return n, digest.hexdigest()
 
 
 def kv_list_dir(base=None):
@@ -826,7 +831,8 @@ class Handler(BaseHTTPRequestHandler):
             if n <= 0:
                 return self._json(400, {"error": "empty body"})
             try:
-                return self._json(200, {"bytes": kv_put(path, self.rfile, n)})
+                stored, sha = kv_put(path, self.rfile, n)
+                return self._json(200, {"bytes": stored, "sha256": sha})
             except ValueError as e:
                 return self._json(400, {"error": str(e)})
             except OSError as e:

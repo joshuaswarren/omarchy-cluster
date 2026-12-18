@@ -1,4 +1,5 @@
 """The agent's scoped /v1/kv endpoint: basename-validated slot-file transport."""
+import hashlib
 import io
 import json
 import os
@@ -62,7 +63,8 @@ def test_kv_file_path_accepts_a_basename(tmp_path):
 def test_kv_put_streams_and_renames(tmp_path):
     path = os.path.join(str(tmp_path), "slot.bin")
     body = os.urandom(3 << 20)  # multi-chunk
-    assert agent.kv_put(path, io.BytesIO(body), len(body)) == len(body)
+    n, sha = agent.kv_put(path, io.BytesIO(body), len(body))
+    assert n == len(body) and sha == hashlib.sha256(body).hexdigest()
     assert open(path, "rb").read() == body
     assert [f for f in os.listdir(str(tmp_path)) if f.startswith(".kv-")] == []
 
@@ -97,6 +99,7 @@ def test_kv_post_then_get_roundtrip(kv_agent):
     body = b"kv-" + os.urandom(1024)
     code, reply = _req(url, "POST", "/v1/kv?name=slot0.bin", body)
     assert code == 200 and json.loads(reply)["bytes"] == len(body)
+    assert json.loads(reply)["sha256"] == hashlib.sha256(body).hexdigest()
     assert open(os.path.join(kvdir, "slot0.bin"), "rb").read() == body
     code, got = _req(url, "GET", "/v1/kv?name=slot0.bin")
     assert code == 200 and got == body
@@ -133,6 +136,36 @@ def test_kv_needs_the_token(kv_agent, method):
     assert os.listdir(kvdir) == []
 
 
+def test_agent_push_refuses_a_digest_mismatch(monkeypatch, tmp_path):
+    """A destination that stores different bytes than the engine sent stops the
+    hop: a same-size wrong file must not pass as a verified transport."""
+    from omarchy_cluster import joint_engine as je
+    src = tmp_path / "s.bin"
+    src.write_bytes(b"12345")
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"bytes": 5, "sha256": "wrong"}).encode()
+
+    def fake_urlopen(req, timeout, pin=None):
+        req.data.read()  # urllib sends the body: the stub must consume it like the wire does
+        return _Resp()
+
+    monkeypatch.setattr(je.client, "urlopen", fake_urlopen)
+    monkeypatch.setattr(je.client, "agent_url", lambda *a, **k: "https://x/v1/kv")
+    monkeypatch.setattr(je.client, "_headers", lambda extra=None, token=None: {})
+    with pytest.raises(je.JointError) as e:
+        je._agent_push("10.0.0.9", 8025, "s.bin", str(src))
+    assert "hashing to wrong" in str(e.value)
+    assert "hashing to " + hashlib.sha256(b"12345").hexdigest() in str(e.value)
+
+
 def test_agent_push_refuses_a_short_write_reply(monkeypatch, tmp_path):
     """The engine must not report a full transfer when the agent wrote less."""
     from omarchy_cluster import joint_engine as je
@@ -157,9 +190,50 @@ def test_agent_push_refuses_a_short_write_reply(monkeypatch, tmp_path):
 
 
 def test_agent_push_accepts_a_matching_byte_count(monkeypatch, tmp_path):
+    """A matching byte count with a digest verifies; an agent from before the
+    digest (no sha256 in the reply) leaves the hop unchecked, never failed."""
     from omarchy_cluster import joint_engine as je
     src = tmp_path / "s.bin"
-    src.write_bytes(b"12345")
+    body = b"12345"
+    src.write_bytes(body)
+    sent = hashlib.sha256(body).hexdigest()
+
+    class _Resp:
+        def __init__(self, reply):
+            self.reply = reply
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps(self.reply).encode()
+
+    def fake_urlopen(req, timeout, pin=None):
+        req.data.read()  # urllib sends the body: the stub must consume it like the wire does
+        return _Resp({"bytes": 5, "sha256": sent})
+
+    monkeypatch.setattr(je.client, "urlopen", fake_urlopen)
+    monkeypatch.setattr(je.client, "agent_url", lambda *a, **k: "https://x/v1/kv")
+    monkeypatch.setattr(je.client, "_headers", lambda extra=None, token=None: {})
+    assert je._agent_push("10.0.0.9", 8025, "s.bin", str(src)) == (5, sent, True)
+
+    def fake_urlopen_nodigest(req, timeout, pin=None):
+        req.data.read()
+        return _Resp({"bytes": 5})
+
+    monkeypatch.setattr(je.client, "urlopen", fake_urlopen_nodigest)
+    assert je._agent_push("10.0.0.9", 8025, "s.bin", str(src)) == (5, sent, None)
+
+
+def test_agent_pull_hashes_the_bytes_it_receives(monkeypatch, tmp_path):
+    """The pull's digest is the descriptor of what the source published: the
+    engine carries it to the destination side of the hop."""
+    from omarchy_cluster import joint_engine as je
+    body = b"kv-" + os.urandom(2048)
+    chunks = [body[i:i + 997] for i in range(0, len(body), 997)]  # multi-chunk stream
 
     class _Resp:
         def __enter__(self):
@@ -168,13 +242,17 @@ def test_agent_push_accepts_a_matching_byte_count(monkeypatch, tmp_path):
         def __exit__(self, *a):
             return False
 
-        def read(self):
-            return json.dumps({"bytes": 5}).encode()
+        def read(self, size=-1):
+            return chunks.pop(0) if chunks else b""
 
     monkeypatch.setattr(je.client, "urlopen", lambda req, timeout, pin=None: _Resp())
     monkeypatch.setattr(je.client, "agent_url", lambda *a, **k: "https://x/v1/kv")
     monkeypatch.setattr(je.client, "_headers", lambda extra=None, token=None: {})
-    assert je._agent_push("10.0.0.9", 8025, "s.bin", str(src)) == 5
+    dest = str(tmp_path / "pulled.bin")
+    n, sha = je._agent_pull("10.0.0.9", 8025, "pull.bin", dest)
+    assert n == len(body)
+    assert sha == hashlib.sha256(body).hexdigest()
+    assert open(dest, "rb").read() == body
 
 
 def test_kv_list_dir_reports_servicable_slot_files(tmp_path):
