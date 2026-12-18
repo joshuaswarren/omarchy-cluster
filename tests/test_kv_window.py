@@ -265,6 +265,41 @@ class TestInvariants:
 
 
 class TestW71Regressions:
+    def test_absent_name_raises_immediately(self, window):
+        """A stable even epoch with no matching entry is definitive: the
+        read must raise KeyError at once (the seqlock loop used to spin to
+        its deadline first)."""
+        t0 = time.monotonic()
+        with pytest.raises(KeyError):
+            window.read("never-published")
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5, "absent name took %.3fs" % elapsed
+
+    def test_kill_while_odd_repairs_on_read(self, window):
+        """A publisher killed while the epoch is ODD (mid-entry-write) must
+        not wedge every name: the reader probes the fabric lease with no
+        wait — holding it proves no publisher is alive — repairs the odd
+        epoch to even, and serves immediately."""
+        window.publish("live", b"survivor")
+        # simulate the kill: epoch left ODD mid-entry-write
+        self._force_odd(window)
+        t0 = time.monotonic()
+        assert window.read("live") == b"survivor"
+        assert time.monotonic() - t0 < 0.5, "kill-while-odd wedged the read"
+        assert window.epoch() % 2 == 0  # repaired to even
+        # and the window still publishes normally afterwards
+        window.publish("after", b"ok")
+        assert window.read("after") == b"ok"
+
+    @staticmethod
+    def _force_odd(window):
+        epoch = window.epoch()
+        odd = epoch | 1
+        window._map[kw._EPOCH_OFFSET:kw._EPOCH_OFFSET + 8] = \
+            struct.pack("<Q", odd)
+        window._flush_range(kw._EPOCH_OFFSET, 8)
+
+
     def test_journal_is_bounded(self, window):
         """The barrier journal is a diagnostic, not a log: 200 publishes must
         not grow it without bound (w71: a read() call appended an entry and

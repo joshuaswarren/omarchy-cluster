@@ -350,55 +350,76 @@ class SlotWindow:
             return even
 
     def read(self, name: str) -> bytes:
-        """Read one published slot. Takes ONLY the node-local tier and the
-        epoch acquire; the fabric lease is never touched on this path. A
-        republish flips the current-buffer bit, so this never observes a
-        WRITING gap: it either returns a complete CRC-valid payload or
-        raises KeyError (name unknown)."""
-        with self._local:
-            # Seqlock read (Main 09:03): spin while the epoch is odd (an
-            # entry write is in flight) and retry while it moves across the
-            # snapshot. An even epoch that holds still across the whole
-            # read guarantees the entry bytes are complete; a CRC failure
-            # on such a snapshot is genuine corruption and raises.
-            deadline = time.monotonic() + 2.0
-            while True:
-                e1 = self._epoch()
-                if e1 & 1:
-                    self.barrier_reader_invalidate(e1)
-                    if time.monotonic() > deadline:
-                        raise SlotCorrupt(
-                            "%s: the window stayed mid-publish for %ds" % (name, 2))
-                    continue
-                self.barrier_reader_invalidate(e1)
-                h = _name_hash(name)
-                found = None
-                for slot in range(self.n_slots):
-                    entry = self._read_entry(slot)
-                    if entry[0] == h and entry[6] == STATE_READY:
-                        found = entry
-                        break
-                if found is not None:
-                    _h, off_a, off_b, cur, length, crc, _state = found
-                    offset = off_b if cur == 1 else off_a
-                    if offset < self.arena_offset \
-                            or offset + length > self.arena_offset + self.arena_size:
-                        raise SlotCorrupt(
-                            "%s: buffer offset outside the arena" % name)
-                    payload = self._map[offset:offset + length]
-                    e2 = self._epoch()
-                    if e2 != e1 or e2 & 1:
-                        # the entry moved under the snapshot: retry
-                        if time.monotonic() > deadline:
-                            raise SlotCorrupt(
-                                "%s: entry kept moving under the reader" % name)
-                        continue
-                    if _crc(payload) != crc:
-                        raise SlotCorrupt("%s: payload CRC mismatch" % name)
-                    return bytes(payload)
+        """Read one published slot. Lock-free on the hot path: no node-local
+        lock, no fabric lease — the window epoch seqlock guards the read.
+        - epoch odd  -> a publisher may be mid-write: spin; if the epoch is
+          STILL odd, try the fabric lease with no wait (exclusive => no
+          publisher is alive => the odd epoch is a dead publisher: repair to
+          even and proceed) — w71's kill-while-odd fix.
+        - epoch even and moved across the snapshot -> raced a publish: retry.
+        - epoch even and stable -> the snapshot is complete: an absent name
+          raises KeyError AT ONCE; a CRC failure is genuine and raises
+          SlotCorrupt at once."""
+        deadline = time.monotonic() + 2.0
+        h = _name_hash(name)
+        while True:
+            e1 = self._epoch()
+            if e1 & 1:
+                # odd: either a live publisher (hold the lease) or a dead
+                # one (lease free). Probe the lease with no wait.
+                try:
+                    with _FabricLease(self.lease_path, 0):
+                        now = self._epoch()
+                        if now & 1:
+                            # still odd while we hold the fabric lease: no
+                            # publisher is alive anywhere, so the odd epoch
+                            # is orphaned — repair to even (w71).
+                            self._map[_EPOCH_OFFSET:_EPOCH_OFFSET + 8] = \
+                                struct.pack("<Q", now + 1)
+                            self._flush_range(_EPOCH_OFFSET, 8)
+                            self._journal.append("odd-repair:%d" % (now + 1))
+                except LeaseHeld:
+                    pass  # a live publisher holds it; its publish repairs
                 if time.monotonic() > deadline:
-                    raise KeyError(name)
-                self.barrier_reader_invalidate(e1)
+                    raise SlotCorrupt(
+                        "%s: the window stayed mid-publish for %ds" % (name, 2))
+                self.barrier_reader_invalidate(self._epoch())
+                continue
+            self.barrier_reader_invalidate(e1)
+            found = None
+            for slot in range(self.n_slots):
+                entry = self._read_entry(slot)
+                if entry[0] == h and entry[6] == STATE_READY:
+                    found = entry
+                    break
+            e2 = self._epoch()
+            if e2 != e1 or e2 & 1:
+                # the entry moved under the snapshot: retry
+                if time.monotonic() > deadline:
+                    raise SlotCorrupt(
+                        "%s: entry kept moving under the reader" % name)
+                continue
+            if found is None:
+                raise KeyError(name)  # stable even epoch, name absent: final
+            _h, off_a, off_b, cur, length, crc, _state = found
+            offset = off_b if cur == 1 else off_a
+            if offset < self.arena_offset \
+                    or offset + length > self.arena_offset + self.arena_size:
+                raise SlotCorrupt(
+                    "%s: buffer offset outside the arena" % name)
+            payload = self._map[offset:offset + length]
+            # validate AFTER the data read (standard seqlock): a publisher
+            # flipping between the snapshot and this byte read must not
+            # surface as corruption — it means retry.
+            e3 = self._epoch()
+            if e3 != e2 or e3 & 1:
+                if time.monotonic() > deadline:
+                    raise SlotCorrupt(
+                        "%s: entry kept moving under the reader" % name)
+                continue
+            if _crc(payload) != crc:
+                raise SlotCorrupt("%s: payload CRC mismatch" % name)
+            return bytes(payload)
 
     def epoch(self) -> int:
         return self._epoch()
