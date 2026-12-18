@@ -1,13 +1,17 @@
 """TraCT two-tiered lock + software visibility barrier (OECP-1 §5.3 binding 2).
 
 These prove the PROTOCOL over one real mmap'ed window file: flush-before-publish
-ordering, epoch monotonicity, lease exclusivity on the mutation path, a read
-path that never touches the fabric tier, torn-write immunity via the WRITING
-reservation + CRC, and the pointer-free directory. The hardware cache-control
-instructions (clwb / dc cvac + fabric fence, reader invalidate) are documented
-mapping points of the msync / journal markers, not simulated.
+ordering, epoch monotonicity, lease exclusivity on the mutation path (including
+slot RESERVATION — w7W), a read path that never touches the fabric tier,
+torn-write immunity via the WRITING reservation + CRC, and the pointer-free
+directory. Cross-node contention is exercised with PROCESSES (the deployment
+shape — the GIL does not serialize two nodes the way it does threads). The
+hardware cache-control instructions (clwb / dc cvac + fabric fence, reader
+invalidate) are documented mapping points of the msync / journal markers, not
+simulated.
 """
 import json
+import multiprocessing
 import os
 import struct
 import sys
@@ -31,6 +35,40 @@ def _dir_entries(w):
     return [w._read_entry(s) for s in range(w.n_slots)]
 
 
+def _child_publish(path, result_file, tag, n, size=1 << 20, slots=32):
+    """One node: publish n disjoint names, then report what landed as JSON."""
+    w = kw.SlotWindow(path, size=size, n_slots=slots)
+    landed = []
+    unexpected = []
+    for i in range(n):
+        name = "%s-%d" % (tag, i)
+        try:
+            w.publish(name, (name).encode("utf-8") * 40)
+            landed.append(name)
+        except kw.WindowError as e:
+            if "window full" not in str(e):
+                unexpected.append(str(e))
+    w.close()
+    with open(result_file, "w") as f:
+        json.dump({"landed": landed, "unexpected": unexpected}, f)
+    os._exit(2 if unexpected else 0)
+
+
+def _child_publish_one(path, name, payload, result_file, size=1 << 18, slots=4):
+    """One node: publish one (possibly contended) name."""
+    w = kw.SlotWindow(path, size=size, n_slots=slots)
+    unexpected = []
+    try:
+        w.publish(name, payload)
+    except kw.WindowError as e:
+        if "window full" not in str(e):
+            unexpected.append(str(e))
+    w.close()
+    with open(result_file, "w") as f:
+        json.dump({"landed": [name], "unexpected": unexpected}, f)
+    os._exit(2 if unexpected else 0)
+
+
 class TestInvariants:
     def test_roundtrip(self, window):
         epoch = window.publish("slot-a", b"\x00\x01payload")
@@ -51,8 +89,9 @@ class TestInvariants:
             assert offset + length <= window.arena_offset + window.arena_size
 
     def test_flush_before_publish_epoch(self, window):
-        """Invariant 3 order: payload flush -> directory flush -> epoch write,
-        per publish, in that order in the barrier journal."""
+        """Invariant 3 order: payload write -> payload flush -> directory
+        flush -> epoch release, one publish, in that order in the barrier
+        journal (the lease is taken first: reservation is cross-node)."""
         window.publish("a", b"data")
         j = window._journal
 
@@ -61,12 +100,12 @@ class TestInvariants:
             after position `pos` (entries are prefixes, not exact strings)."""
             return next(i for i in range(pos, len(j)) if j[i].startswith(kind))
 
-        p = j.index("payload-written:a")
+        lease = j.index("lease:acquire")
+        p = j.index("payload-written:a", lease)
         payload_flush = after("flush:", p + 1)
-        lease = after("lease:", payload_flush)
-        dir_flush = after("flush:%d:" % kw.DIR_OFFSET, lease)
+        dir_flush = after("flush:%d:" % kw.DIR_OFFSET, payload_flush)
         epoch = after("epoch:", dir_flush)
-        assert p < payload_flush < lease < dir_flush < epoch
+        assert lease < p < payload_flush < dir_flush < epoch
         # and the epoch the reader observes is the one just released
         assert window.epoch() == 1
 
@@ -85,7 +124,7 @@ class TestInvariants:
             "read path crossed the fabric tier"
 
     def test_publish_and_reclaim_take_the_lease(self, window):
-        window.publish("a", b"data")  # journal gains lease:acquire
+        window.publish("a", b"data")
         window._journal.clear()
         window.publish("b", b"more")
         assert any(e.startswith("lease:") for e in window._journal)
@@ -101,8 +140,8 @@ class TestInvariants:
         slot in WRITING; the reader must not serve half-written bytes."""
         window.publish("good", b"previous")
         slot = window._find_slot("good")
-        # simulate the crash: overwrite payload bytes, never publish
         _h, offset, length, _crc, _state = window._read_entry(slot)
+        # simulate the crash: overwrite payload bytes, never publish
         window._map[offset:offset + length] = b"X" * length
         with pytest.raises(kw.SlotCorrupt):
             window.read("good")
@@ -117,17 +156,16 @@ class TestInvariants:
     def test_crc_mismatch_raises(self, window):
         window.publish("a", b"payload")
         _h, offset, _length, _crc, _state = window._read_entry(window._find_slot("a"))
-        # flip a payload byte in the arena
-        window._map[offset] ^= 0xFF
+        window._map[offset] ^= 0xFF  # flip a payload byte in the arena
         with pytest.raises(kw.SlotCorrupt):
             window.read("a")
 
     def test_concurrent_readers_never_see_torn_data(self, window):
-        """One writer republishing while readers hammer the slot: every read
-        either returns a full CRC-valid payload or raises KeyError (slot being
-        re-reserved) — never torn bytes."""
+        """One writer republishing while same-node readers hammer the slot:
+        every read either returns a full CRC-valid payload or raises KeyError
+        (slot being re-reserved) — never torn bytes."""
         window.publish("hot", b"v0" * 64)
-        errors: list[Exception] = []
+        errors = []
         stop = threading.Event()
 
         def writer():
@@ -165,9 +203,8 @@ class TestInvariants:
             window.publish("one-more", b"x")
 
     def test_payload_over_stride_refused(self, window):
-        big = b"y" * (window._slot_stride + 1)
         with pytest.raises(kw.WindowError):
-            window.publish("big", big)
+            window.publish("big", b"y" * (window._slot_stride + 1))
 
     def test_bad_magic_refused(self, tmp_path):
         p = str(tmp_path / "bad.window")
@@ -176,7 +213,16 @@ class TestInvariants:
         with pytest.raises(kw.WindowError):
             kw.SlotWindow(p, size=1 << 20, n_slots=8)
 
-    def test_two_windows_same_file_share_bytes(self, tmp_path):
+    def test_foreign_sized_file_refused(self, tmp_path):
+        """A foreign or wrong-sized file is never reformatted (w7W-era guard:
+        the v1 code silently formatted over whatever was there)."""
+        p = str(tmp_path / "foreign.window")
+        with open(p, "wb") as f:
+            f.write(bytes(4096))
+        with pytest.raises(kw.WindowError):
+            kw.SlotWindow(p, size=1 << 20, n_slots=8)
+
+    def test_two_maps_of_one_file_share_bytes(self, tmp_path):
         """The fabric model: two independently mapped views of one window.
         A publish through one is readable through the other without any
         copy step."""
@@ -192,11 +238,10 @@ class TestInvariants:
 
 
 class TestTwoTierContention:
-    def test_publishers_serialize_under_the_lease(self, window):
-        """Two publishers on one window: the fabric lease serializes their
-        directory mutations; every publish lands and epochs stay distinct."""
-        epochs: list[int] = []
-        errors: list[Exception] = []
+    def test_publishers_serialize_on_one_window(self, window):
+        """Same-node publishers: tier 1 serializes them; every publish lands."""
+        epochs = []
+        errors = []
 
         def pub(i):
             try:
@@ -210,9 +255,73 @@ class TestTwoTierContention:
         for t in ts:
             t.join()
         assert not errors, errors[:3]
-        assert len(set(epochs)) == 8 and sorted(epochs) == sorted(range(1, 9))
+        assert len(set(epochs)) == 8 and sorted(epochs) == list(range(1, 9))
         for i in range(8):
             assert window.read("p%d" % i) == ("data-%d" % i).encode() * 32
+
+    def test_two_nodes_disjoint_publishers_no_orphans(self, tmp_path):
+        """w7W regression, process-honest: four nodes (four PROCESSES — the
+        GIL does not serialize them the way it does threads) publishing
+        disjoint names to one window file. Reservation sits under the fabric
+        lease, so no stride is double-claimed; before the fix two mappers
+        could claim the same free slot and silently orphan one publish
+        (readers then hit SlotCorrupt or the name vanished)."""
+        mp = multiprocessing.get_context("fork")
+        p = str(tmp_path / "shared.window")
+        boot = kw.SlotWindow(p, size=1 << 20, n_slots=32)
+        boot.close()
+        result = {t: tmp_path / ("res-%s.json" % t) for t in "abcd"}
+        procs = [mp.Process(target=_child_publish,
+                            args=(p, result[t].as_posix(), t, 10))
+                 for t in "abcd"]
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(30)
+            assert proc.exitcode in (0, 2), proc.exitcode  # 2 = window-full ok
+        landed = set()
+        for t in "abcd":
+            rows = json.loads(result[t].read_text())
+            assert rows["unexpected"] == []
+            landed.update(rows["landed"])
+        # 40 disjoint names over 32 slots: window-full refusals are expected;
+        # everything that DID land must be readable from a fresh view.
+        assert len(landed) >= 24, "far too many refusals: %d" % len(landed)
+        check = kw.SlotWindow(p, size=1 << 20, n_slots=32)
+        try:
+            for name in sorted(landed):
+                assert check.read(name) == (name).encode() * 40, name
+        finally:
+            check.close()
+        for t in "abcd":
+            result[t].unlink()
+
+    def test_same_name_from_two_nodes_stays_one_valid_payload(self, tmp_path):
+        """Two nodes racing the SAME slot name with different payloads: after
+        both publishes, the slot holds exactly one of the two payloads
+        (CRC-valid), never an interleaved hybrid."""
+        mp = multiprocessing.get_context("fork")
+        p = str(tmp_path / "same.window")
+        boot = kw.SlotWindow(p, size=1 << 18, n_slots=4)
+        boot.close()
+        for _ in range(8):  # race it repeatedly
+            procs = []
+            for tag, payload in (("a", b"a" * 96), ("b", b"b" * 96)):
+                result = tmp_path / ("res-%s.json" % tag)
+                procs.append(mp.Process(target=_child_publish_one,
+                                        args=(p, "contended", payload,
+                                              result.as_posix())))
+                procs[-1].start()
+            for proc in procs:
+                proc.join(30)
+                assert proc.exitcode in (0, 2), proc.exitcode
+            check = kw.SlotWindow(p, size=1 << 18, n_slots=4)
+            try:
+                data = check.read("contended")  # SlotCorrupt raises on hybrid
+                assert data in (b"a" * 96, b"b" * 96), "hybrid payload served"
+                check.reclaim("contended")
+            finally:
+                check.close()
 
     def test_lease_timeout_is_reported_not_hung(self, tmp_path):
         p = str(tmp_path / "busy.window")
@@ -235,3 +344,7 @@ class TestTwoTierContention:
                            "arena_offset": arena_offset, "arena_size": arena_size,
                            "epoch": epoch})
         assert json.loads(blob)["epoch"] == window.epoch()
+
+
+if __name__ == "__main__":
+    pytest.main([__file__])

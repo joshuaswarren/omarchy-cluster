@@ -44,9 +44,14 @@ MAGIC = b"OCKW1\x00"  # exactly the 6 bytes the 6s header field carries
 VERSION = 1
 HEADER_SIZE = 64
 # header layout: magic 6 | version u32 | header_size u32 | arena_offset u64 |
-# arena_size u64 | publish_epoch u64 | dir_epoch u64 | header_crc u64 | pad 10
-_HEAD_FMT = "<6sIIQQQQ"      # everything before the CRC: 46 bytes
-_CRC_OFFSET = struct.calcsize(_HEAD_FMT)  # 46
+# arena_size u64        <- geometry, covered by header_crc
+# publish_epoch u64 | dir_epoch u64  <- mutable counters, OUTSIDE the crc:
+#   a publisher bumps the epoch on every publish and must not need to
+#   re-stamp a static checksum for doing so (process test caught this)
+# header_crc u64 over the geometry bytes [0:30) | pad 10
+_HEAD_FMT = "<6sIIQQ"        # geometry before the counters: 30 bytes
+_CRC_COVER = 30              # the crc covers the geometry bytes [0:30) only
+_CRC_OFFSET = 46             # the crc field itself (counters sit at 30..46)
 _EPOCH_OFFSET = 30
 _DIR_ENTRY_FMT = "<QQQII8x"  # name_hash, offset, length, crc32, state
 _DIR_ENTRY_SIZE = struct.calcsize(_DIR_ENTRY_FMT)
@@ -74,7 +79,7 @@ def _crc(data: bytes) -> int:
 
 
 def _name_hash(name: str) -> int:
-    return zlib.crc32(name.encode("utf-8")) & 0xFFFFFFFFFFFFFFFF
+    return zlib.crc32(name.encode("utf-8")) & 0xFFFFFFFF
 
 
 class _FabricLease:
@@ -159,20 +164,24 @@ class SlotWindow:
         return DIR_OFFSET
 
     def _write_header(self, epoch: int) -> None:
-        head = struct.pack(_HEAD_FMT, MAGIC, VERSION, HEADER_SIZE,
-                           self.arena_offset, self.arena_size, epoch, 0)
-        body = head + struct.pack("<Q", _crc(head))
+        geom = struct.pack(_HEAD_FMT, MAGIC, VERSION, HEADER_SIZE,
+                           self.arena_offset, self.arena_size)
+        body = (geom
+                + struct.pack("<QQ", epoch, 0)
+                + struct.pack("<Q", _crc(geom)))
         self._map[0:HEADER_SIZE] = body + bytes(HEADER_SIZE - len(body))
 
     def _check_header(self) -> None:
         if self._map[0:6] != MAGIC:
             raise WindowError("not an omarchy-cluster slot window: bad magic")
-        magic, version, header_size, arena_offset, arena_size, epoch, dir_epoch = \
+        _magic, version, header_size, arena_offset, arena_size = \
             struct.unpack_from(_HEAD_FMT, self._map, 0)
         (crc,) = struct.unpack_from("<Q", self._map, _CRC_OFFSET)
         if version != VERSION or header_size != HEADER_SIZE:
             raise WindowError("unsupported window version %d" % version)
-        if crc != _crc(self._map[0:_CRC_OFFSET]):
+        # the crc covers the immutable geometry only: the epoch counters are
+        # bumped by every publish and live outside the covered range
+        if crc != _crc(self._map[0:_CRC_COVER]):
             raise WindowError("window header CRC mismatch")
         if arena_offset != self.arena_offset or arena_size != self.arena_size:
             raise WindowError("window geometry mismatch: created with a different size/layout")
@@ -223,30 +232,36 @@ class SlotWindow:
 
     # -- the protocol ------------------------------------------------------
     def publish(self, name: str, payload: bytes) -> int:
-        """Publish one slot: reserve, write payload, flush it, then under the
-        fabric lease mark READY in the directory, flush it, and release a new
-        publish epoch. Returns the new epoch. Idempotent per name (replaces).
-        """
+        """Publish one slot under the fabric lease: reserve the slot, write
+        the payload, flush it, mark READY in the directory, flush, and
+        release a new publish epoch. Returns the new epoch. Idempotent per
+        name (replaces). Reservation is inside the lease because the free-
+        slot scan is cross-node metadata (two nodes mapping one file have
+        independent node-local locks)."""
         crc = _crc(payload)
-        with self._local:  # tier 1: all local work under the node-local lock
-            slot = self._find_slot(name)
-            if slot is None:
-                slot = next((s for s in range(self.n_slots)
-                             if self._read_entry(s)[4] == STATE_FREE), None)
-                if slot is None:
-                    raise WindowError("window full: no free slot for %r" % name)
-            offset = self.arena_offset + slot * self._slot_stride
-            if len(payload) > self._slot_stride:
-                raise WindowError("payload %d exceeds slot stride %d"
-                                  % (len(payload), self._slot_stride))
-            # Reserve (WRITING), write, flush — all before any cross-node tier.
-            self._write_entry(slot, _name_hash(name), offset, len(payload),
-                              crc, STATE_WRITING)
-            self._map[offset:offset + len(payload)] = payload
-            self._journal.append("payload-written:%s" % name)
-            self._flush_range(offset, len(payload))
-            # Tier 2: directory mutation under the fabric lease only.
+        if len(payload) > self._slot_stride:
+            raise WindowError("payload %d exceeds slot stride %d"
+                              % (len(payload), self._slot_stride))
+        with self._local:  # tier 1: serialize this node's own work
+            # Tier 2 covers slot RESERVATION too: two nodes mapping one file
+            # each have their own node-local lock, so the free-slot scan is
+            # cross-node metadata mutation and MUST sit under the fabric
+            # lease (w7W: tier-1-only reservation let two mappers claim the
+            # same stride; one publish was silently orphaned).
             with self._fabric_lease():
+                slot = self._find_slot(name)
+                if slot is None:
+                    slot = next((s for s in range(self.n_slots)
+                                 if self._read_entry(s)[4] == STATE_FREE), None)
+                    if slot is None:
+                        raise WindowError("window full: no free slot for %r" % name)
+                offset = self.arena_offset + slot * self._slot_stride
+                # Reserve (WRITING), write, flush — atomically vs other nodes.
+                self._write_entry(slot, _name_hash(name), offset, len(payload),
+                                  crc, STATE_WRITING)
+                self._map[offset:offset + len(payload)] = payload
+                self._journal.append("payload-written:%s" % name)
+                self._flush_range(offset, len(payload))
                 self._write_entry(slot, _name_hash(name), offset, len(payload),
                                   crc, STATE_READY)
                 self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
