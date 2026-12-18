@@ -1,0 +1,79 @@
+"""Gateway wiring for ReasoningLRU on /v1/chat/completions."""
+import json
+import os
+import sys
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from omarchy_cluster.gateway import Gateway
+from omarchy_cluster.reasoning_lru import ReasoningLRU
+
+
+class CaptureEngine(BaseHTTPRequestHandler):
+    last_body = None
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200)
+            self.end_headers()
+            return
+        if self.path == "/status":
+            body = json.dumps({"model": "omarchy-cluster"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_error(404)
+
+    def do_POST(self):
+        if self.path != "/generate":
+            return self.send_error(404)
+        n = int(self.headers.get("Content-Length") or 0)
+        CaptureEngine.last_body = json.loads(self.rfile.read(n))
+        body = json.dumps({"text": "ok", "prompt_tokens": 1, "completion_tokens": 1,
+                           "prefill_ms": 1, "decode_ms": 1, "tokps": 1, "finish_reason": "stop"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def _servers(monkeypatch):
+    engine = ThreadingHTTPServer(("127.0.0.1", 0), CaptureEngine)
+    engine.daemon_threads = True
+    threading.Thread(target=engine.serve_forever, daemon=True).start()
+    gw = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
+    gw.daemon_threads = True
+    Gateway.engine = f"http://127.0.0.1:{engine.server_address[1]}"
+    Gateway.reasoning_cache = ReasoningLRU(16)
+    Gateway.reasoning_cache.put("aid-1", "preserved-thought")
+    threading.Thread(target=gw.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{gw.server_address[1]}"
+
+
+def test_gateway_hydrates_before_generate(monkeypatch):
+    url = _servers(monkeypatch)
+    payload = json.dumps({
+        "model": "omarchy-cluster",
+        "max_tokens": 8,
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "id": "aid-1", "content": "prior"},
+        ],
+    }).encode()
+    req = urllib.request.Request(url + "/v1/chat/completions", data=payload,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        assert r.status == 200
+    msgs = CaptureEngine.last_body["messages"]
+    asst = next(m for m in msgs if m.get("id") == "aid-1")
+    assert asst["reasoning_content"] == "preserved-thought"

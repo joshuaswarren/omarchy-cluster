@@ -20,6 +20,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import token as cluster_token
+from .reasoning_lru import default_cache, prepare_chat_request, record_chat_completion
 
 GATEWAY_PORT = 8020
 MAX_CONCURRENT = 4  # llama-server's default slot count; the MLX ranks queue behind their own worker
@@ -97,6 +98,7 @@ class Slots:
 
 class Gateway(BaseHTTPRequestHandler):
     engine = None  # base url of rank-0 engine
+    reasoning_cache = None  # ReasoningLRU; set in serve()
     max_concurrent = MAX_CONCURRENT
     slots = Slots(MAX_CONCURRENT)  # engine calls in flight at once
     queue_wait_s = QUEUE_WAIT_S  # how long a request waits for a slot before the 503
@@ -258,6 +260,15 @@ class Gateway(BaseHTTPRequestHandler):
             payload["greedy"] = sampling is None
             if sampling:
                 payload["sampling"] = sampling
+            if isinstance(payload.get("messages"), list):
+                prepared, _rs = prepare_chat_request(
+                    {"messages": payload["messages"]}, self.reasoning_cache)
+                payload["messages"] = prepared["messages"]
+                aid = req.get("assistant_message_id")
+                arc = req.get("assistant_reasoning_content")
+                if isinstance(aid, str) and isinstance(arc, str) and arc:
+                    record_chat_completion({}, self.reasoning_cache,
+                        assistant_id=aid, reasoning_content=arc)
             asked = req.get("model")
             if asked and asked != "omarchy-cluster":
                 # the app's model picker must not silently answer with the loaded model (issue 71)
@@ -360,11 +371,25 @@ class Gateway(BaseHTTPRequestHandler):
         if self.path == "/v1/chat/completions":
             return self._json(200, {**common, "object": "chat.completion", "choices": [{
                 "index": 0,
-                "message": {"role": "assistant", "content": res["text"]},
+                "message": _assistant_message(res, req),
                 "finish_reason": finish}]})
         return self._json(200, {**common, "object": "text_completion", "choices": [{
             "index": 0, "text": res["text"], "finish_reason": finish}]})
 
+
+
+
+def _assistant_message(res, req):
+    msg = {"role": "assistant", "content": res["text"]}
+    aid = req.get("assistant_message_id") if isinstance(req, dict) else None
+    arc = res.get("reasoning_content") or (req.get("assistant_reasoning_content") if isinstance(req, dict) else None)
+    if isinstance(aid, str) and aid:
+        msg["id"] = aid
+    if isinstance(arc, str) and arc:
+        msg["reasoning_content"] = arc
+        record_chat_completion({}, Gateway.reasoning_cache,
+            assistant_id=msg.get("id"), reasoning_content=arc)
+    return msg
 
 def _error_text(http_error):
     try:
@@ -459,6 +484,7 @@ def _sampling(req):
 def serve(port=GATEWAY_PORT, engine="http://127.0.0.1:8031", max_concurrent=MAX_CONCURRENT,
           floor_tokps=CONCURRENCY_FLOOR_TOKPS):
     Gateway.engine = engine.rstrip("/")
+    Gateway.reasoning_cache = default_cache()
     Gateway.max_concurrent = max_concurrent
     Gateway.floor_tokps = floor_tokps
     Gateway.slots = Slots(max_concurrent)
