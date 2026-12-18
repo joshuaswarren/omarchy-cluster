@@ -1,4 +1,6 @@
 """Gateway wiring for ReasoningLRU on /v1/chat/completions."""
+from __future__ import annotations
+
 import json
 import os
 import sys

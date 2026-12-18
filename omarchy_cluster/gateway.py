@@ -209,6 +209,8 @@ class Gateway(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True})
             except Exception:  # noqa: BLE001 - health check reports failure, not stack
                 return self._json(503, {"ok": False})
+        if not self._authorized():
+            return self._refuse()
         if self.path in ("/metrics", "/v1/metrics"):
             body = prometheus_metrics(self.reasoning_cache).encode()
             self.send_response(200)
@@ -216,8 +218,6 @@ class Gateway(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             return self.wfile.write(body)
-        if not self._authorized():
-            return self._refuse()
         if self.path == "/v1/models":
             return self._json(200, {"object": "list", "data": [
                 {"id": "omarchy-cluster", "object": "model", "owned_by": "omarchy-cluster"}]})

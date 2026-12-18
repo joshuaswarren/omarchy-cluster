@@ -282,6 +282,8 @@ def remote_request(gateway, path, bearer=None, data=None):
     ("/v1/models", None),
     ("/v1/status", None),
     ("/models", None),
+    ("/metrics", None),
+    ("/v1/metrics", None),
     ("/v1/chat/completions", b"{}"),
     ("/models/pull", b'{"repo": "org/name"}'),
 ])
