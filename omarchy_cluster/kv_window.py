@@ -31,6 +31,7 @@ points, not simulated.
 """
 from __future__ import annotations
 
+import collections
 import errno
 import fcntl
 import hashlib
@@ -139,7 +140,9 @@ class SlotWindow:
         # Tier 1: node-local. Guards allocation and payload writes for all
         # local threads; never leaves this host.
         self._local = threading.RLock()
-        self._journal: list[str] = []  # barrier ordering proof (tests)
+        # Barrier-ordering proof (tests). Bounded: an unbounded list grew a
+        # byte per read() call and never shrank (w71).
+        self._journal: "collections.deque[str]" = collections.deque(maxlen=128)
         self._slot_stride = self.arena_size // max(self.n_slots, 1)
 
         existed = os.path.exists(path)
@@ -254,16 +257,28 @@ class SlotWindow:
             # lease (w7W: tier-1-only reservation let two mappers claim the
             # same stride; one publish was silently orphaned).
             with self._fabric_lease():
+                # Lease-expiry reclamation (w71): a publisher that died
+                # between its WRITING reservation and READY leaves a slot no
+                # one can find or free. Under the lease, any WRITING entry
+                # whose reservation epoch is older than the publish epoch is
+                # provably dead (live publishers hold the lease through the
+                # whole reserve->epoch section), so reclaim it first — a
+                # full window recovers without manual action.
+                reclaimed = self._reclaim_stale_locked()
                 slot = self._find_slot(name)
                 if slot is None:
                     slot = next((s for s in range(self.n_slots)
                                  if self._read_entry(s)[4] == STATE_FREE), None)
                     if slot is None:
-                        raise WindowError("window full: no free slot for %r" % name)
+                        raise WindowError(
+                            "window full: no free slot for %r (%d stale reclaimed)"
+                            % (name, reclaimed))
                 offset = self.arena_offset + slot * self._slot_stride
-                # Reserve (WRITING), write, flush — atomically vs other nodes.
+                # Reserve (WRITING); the crc field carries the reservation
+                # epoch while the payload is in flight (the payload CRC is
+                # meaningless until READY re-stamps it).
                 self._write_entry(slot, _name_hash(name), offset, len(payload),
-                                  crc, STATE_WRITING)
+                                  self._epoch() & 0xFFFFFFFF, STATE_WRITING)
                 self._map[offset:offset + len(payload)] = payload
                 self._journal.append("payload-written:%s" % name)
                 self._flush_range(offset, len(payload))
@@ -315,6 +330,28 @@ class SlotWindow:
                                   _DIR_ENTRY_SIZE)
                 self._journal.append("reclaim:%s" % name)
                 return True
+
+    def _reclaim_stale_locked(self) -> int:
+        """Free every provably-dead WRITING slot. Call under the fabric
+        lease: a WRITING entry whose reservation epoch (stored in the crc
+        field) is older than the publish epoch cannot belong to a live
+        publisher — live publishers hold the lease from reservation to
+        epoch release, so no concurrent publish can bump the epoch under
+        them. Returns the number of slots reclaimed."""
+        now = self._epoch()
+        freed = 0
+        for slot in range(self.n_slots):
+            entry = self._read_entry(slot)
+            if entry[4] != STATE_WRITING:
+                continue
+            # the crc32 field carries the reservation epoch while WRITING
+            if (entry[3] & 0xFFFFFFFF) < (now & 0xFFFFFFFF) and now > 0:
+                self._write_entry(slot, 0, 0, 0, 0, STATE_FREE)
+                self._flush_range(DIR_OFFSET + slot * _DIR_ENTRY_SIZE,
+                                  _DIR_ENTRY_SIZE)
+                self._journal.append("stale-reclaim:%d" % slot)
+                freed += 1
+        return freed
 
     def close(self) -> None:
         self._map.close()

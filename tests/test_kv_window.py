@@ -257,6 +257,60 @@ class TestInvariants:
             w2.close()
 
 
+class TestW71Regressions:
+    def test_journal_is_bounded(self, window):
+        """The barrier journal is a diagnostic, not a log: 200 publishes must
+        not grow it without bound (w71: a read() call appended an entry and
+        the list never shrank)."""
+        for i in range(200):
+            window.publish("j-%d" % (i % 4), b"x" * 16)
+        assert len(window._journal) <= window._journal.maxlen
+
+    def test_stale_writing_slot_is_reclaimed_and_window_recovers(self, tmp_path):
+        """A publisher that dies between WRITING and READY leaves a slot no
+        reader can find and no free-scan can take. The next publish under
+        the lease reclaims provably-dead reservations (reservation epoch
+        older than the publish epoch) so a full window recovers."""
+        window = kw.SlotWindow(str(tmp_path / "small.window"),
+                               size=1 << 18, n_slots=4)
+        try:
+            self._stale_recovery(window)
+        finally:
+            window.close()
+
+    @staticmethod
+    def _stale_recovery(window):
+        for i in range(3):
+            window.publish("live-%d" % i, b"x")
+        # hand-craft the crash: a WRITING reservation with an old epoch
+        # (reservation epoch 1 < the publish epoch 3: that publisher died)
+        dead_hash = kw._name_hash("dead-request")
+        offset = window.arena_offset + 3 * window._slot_stride
+        window._write_entry(3, dead_hash, offset, 32, 1, kw.STATE_WRITING)
+        with pytest.raises(KeyError):
+            window.read("dead-request")  # WRITING is never served
+        # window is full (3 READY + 1 stale WRITING), yet the next publish
+        # succeeds: the opportunistic stale reclaim under the lease frees
+        # the dead reservation. Pre-fix code raised WindowError here.
+        window.publish("new", b"x")
+        assert window.read("new") == b"x"
+        with pytest.raises(KeyError):
+            window.read("dead-request")  # and stays gone
+
+    def test_live_writing_reservation_is_never_reclaimed(self, window):
+        """A WRITING entry whose reservation epoch equals the publish epoch
+        belongs to a live publisher (the lease covers reservation -> epoch
+        release); the stale scan must leave it alone."""
+        window.publish("live", b"x")  # epoch 1
+        offset = window.arena_offset + 1 * window._slot_stride
+        window._write_entry(1, kw._name_hash("in-flight"), offset, 16,
+                            window.epoch(), kw.STATE_WRITING)
+        window.publish("more", b"y")  # runs the stale scan
+        entry = window._read_entry(1)
+        assert entry[4] == kw.STATE_WRITING, "a live reservation was reclaimed"
+        with pytest.raises(KeyError):
+            window.read("in-flight")  # still unpublished, still hidden
+
 class TestTwoTierContention:
     def test_publishers_serialize_on_one_window(self, window):
         """Same-node publishers: tier 1 serializes them; every publish lands."""
