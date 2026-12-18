@@ -246,8 +246,9 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q tests
 
 CI runs these tests on Ubuntu 24.04 and macOS 15 with Python 3.9 and 3.13.
 
-For a local edit loop with Squeal (tested with 0.1.812), create the project
-venv once, then ask for the tests affected by your branch:
+For a local edit loop, first install [Squeal](https://github.com/hearsay-tools/squeal/tree/squeal--v0.1.812)
+and confirm `squeal --version` works on your `PATH` (tested with 0.1.812).
+Create the project venv once, then ask for the tests affected by your branch:
 
 ```sh
 python3 -m venv .venv
