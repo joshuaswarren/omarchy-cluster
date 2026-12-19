@@ -20,6 +20,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import token as cluster_token
+from .handoff import HANDOFF_MODEL, HandoffError, HandoffRouter, stream_frames
 from .reasoning_lru import (
     ReasoningLRU,
     default_cache,
@@ -105,6 +106,8 @@ class Slots:
 
 class Gateway(BaseHTTPRequestHandler):
     engine: str | None = None  # base url of rank-0 engine
+    handoff: HandoffRouter | None = None  # operator opt-in, selected by model id
+    handoff_slots = Slots(MAX_CONCURRENT)  # a tier may itself use this gateway's engine
     reasoning_cache: ReasoningLRU | None = None  # set in serve()
     max_concurrent = MAX_CONCURRENT
     slots = Slots(MAX_CONCURRENT)  # engine calls in flight at once
@@ -219,8 +222,11 @@ class Gateway(BaseHTTPRequestHandler):
             self.end_headers()
             return self.wfile.write(body)
         if self.path == "/v1/models":
+            names = ["omarchy-cluster"]
+            if self.handoff is not None:
+                names.append(HANDOFF_MODEL)
             return self._json(200, {"object": "list", "data": [
-                {"id": "omarchy-cluster", "object": "model", "owned_by": "omarchy-cluster"}]})
+                {"id": name, "object": "model", "owned_by": "omarchy-cluster"} for name in names]})
         if self.path in ("/models", "/v1/models/local"):
             from . import models
             return self._json(200, {"object": "list", "data": models.list_local()})
@@ -234,6 +240,28 @@ class Gateway(BaseHTTPRequestHandler):
                 status["running"] = Gateway._running
             return self._json(200, status)
         self._json(404, {"error": "not found"})
+
+    def _handoff_reply(self, req):
+        slots = self.handoff_slots
+        if not slots.acquire(timeout=self.queue_wait_s):
+            return self._json(503, {"error": "all handoff slots are busy; retry"})
+        try:
+            answer = self.handoff.complete(req)
+        except ValueError as e:
+            return self._json(400, {"error": str(e)})
+        except HandoffError as e:
+            return self._json(502, {"error": str(e)})
+        finally:
+            slots.release()
+        if not req.get("stream"):
+            return self._json(200, answer)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        for frame in stream_frames(answer):
+            self.wfile.write(frame.encode())
+        self.wfile.flush()
 
     def do_POST(self):
         if not self._authorized():
@@ -274,6 +302,11 @@ class Gateway(BaseHTTPRequestHandler):
             payload["greedy"] = sampling is None
             if sampling:
                 payload["sampling"] = sampling
+            asked = req.get("model")
+            if self.handoff is not None and asked == HANDOFF_MODEL:
+                if self.path != "/v1/chat/completions":
+                    raise ValueError("handoff requires /v1/chat/completions")
+                return self._handoff_reply(req)
             if isinstance(payload.get("messages"), list):
                 prepared, rs = prepare_chat_request(
                     {"messages": payload["messages"]}, self.reasoning_cache)
@@ -285,7 +318,6 @@ class Gateway(BaseHTTPRequestHandler):
                 if isinstance(aid, str) and isinstance(arc, str) and arc:
                     record_chat_completion({}, self.reasoning_cache,
                         assistant_id=aid, reasoning_content=arc)
-            asked = req.get("model")
             if asked and asked != "omarchy-cluster":
                 # the app's model picker must not silently answer with the loaded model (issue 71)
                 try:
@@ -498,12 +530,18 @@ def _sampling(req):
 
 
 def serve(port=GATEWAY_PORT, engine="http://127.0.0.1:8031", max_concurrent=MAX_CONCURRENT,
-          floor_tokps=CONCURRENCY_FLOOR_TOKPS):
+          floor_tokps=CONCURRENCY_FLOOR_TOKPS, handoff_config=None):
+    config = handoff_config or os.environ.get("OMARCHY_HANDOFF_CONFIG")
+    Gateway.handoff = None
+    if config:
+        with open(config, encoding="utf-8") as f:
+            Gateway.handoff = HandoffRouter.from_config(json.load(f))
     Gateway.engine = engine.rstrip("/")
     Gateway.reasoning_cache = default_cache()
     Gateway.max_concurrent = max_concurrent
     Gateway.floor_tokps = floor_tokps
     Gateway.slots = Slots(max_concurrent)
+    Gateway.handoff_slots = Slots(max_concurrent)
     Gateway._measured.clear()
     Gateway._off_count = 0
     srv = ThreadingHTTPServer(("0.0.0.0", port), Gateway)
@@ -516,6 +554,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="omarchy-cluster gateway")
     ap.add_argument("--port", type=int, default=GATEWAY_PORT)
     ap.add_argument("--engine", default="http://127.0.0.1:8031")
+    ap.add_argument("--handoff-config", metavar="FILE",
+                    help="enable model 'handoff' with planner, scorer and workers JSON (or OMARCHY_HANDOFF_CONFIG)")
     ap.add_argument("--max-concurrent", type=int, default=MAX_CONCURRENT, metavar="N",
                     help="requests the gateway passes to the engine at once; more wait for a slot (default %(default)s)")
     ap.add_argument("--concurrency-floor-tokps", type=float, default=CONCURRENCY_FLOOR_TOKPS, metavar="TOKPS",
@@ -526,7 +566,7 @@ def main(argv=None):
     if args.concurrency_floor_tokps < 0:
         ap.error("--concurrency-floor-tokps must be >= 0")
     serve(port=args.port, engine=args.engine, max_concurrent=args.max_concurrent,
-          floor_tokps=args.concurrency_floor_tokps)
+          floor_tokps=args.concurrency_floor_tokps, handoff_config=args.handoff_config)
 
 
 if __name__ == "__main__":
