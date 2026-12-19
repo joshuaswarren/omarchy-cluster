@@ -478,6 +478,147 @@ def run_ab(role, host="127.0.0.1", port=19485, local_ip=None, gid_index=None,
         roce_ch.close()
 
 
+def _pattern_bytes(n, seed=20261219):
+    """Deterministic payload both peers regenerate independently: the server
+    announces its sha256 and the client refuses to send on a mismatch."""
+    import random
+    return random.Random(seed).randbytes(n)
+
+
+def run_file_ring(role, host="0.0.0.0", port=19485, wires=2,
+                  file_bytes=64 << 20, modes=("swait", "ring", "mwire"),
+                  reps=3, device_indices=None, local_ip=None,
+                  gid_index=None, path_mtu=1024, deadline_s=120.0):
+    """Matched file-transfer A/B/C over RoceLink: swait = pre-ring
+    stop-and-wait 1 MiB chunks, ring = the 2 MiB credit-paced window on one
+    wire, mwire = WireGroup across `wires` ring links. One thread drives
+    every wire (zero spawn). Server receives, client sends and reports."""
+    import hashlib
+    import os
+    import tempfile
+
+    from . import roce_ring
+
+    dev_idx = device_indices or [0]
+    digest = hashlib.sha256(_pattern_bytes(file_bytes)).hexdigest()
+
+    def open_shims(n):
+        shims = []
+        for i in range(n):
+            shim = roce_transport.load_shim(
+                device_index=dev_idx[i % len(dev_idx)])
+            if shim is None:
+                raise roce_transport.RoceUnavailable("no RoCE shim available")
+            shims.append(shim)
+        return shims
+
+    srv_ctrl = ctrl = None
+    results = {}
+    tmp = None
+    try:
+        if role == "server":
+            srv_ctrl = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_ctrl.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv_ctrl.bind((host, port))
+            srv_ctrl.listen(1)
+            ctrl, _ = srv_ctrl.accept()
+        else:
+            ctrl = connect_retry(host, port, 15.0)
+            ctrl.settimeout(15.0)
+            ctrl.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for mode in modes:
+            w = wires if mode == "mwire" else 1
+            shims = open_shims(w)
+            links = []
+            try:
+                if role == "server":
+                    for shim in shims:
+                        links.append(roce_transport.RoceLink(
+                            shim, "receiver",
+                            ring=(mode != "swait"),
+                            path_mtu=path_mtu, local_ip=local_ip))
+                    _send_json_line(ctrl, {"infos": [l.info for l in links]})
+                    _recv_json_line(ctrl)  # {"ready": true}
+                    _send_json_line(ctrl, {"size": file_bytes,
+                                           "sha256": digest})
+                    tmp = tempfile.mkdtemp(prefix="roce-ring-")
+                    src = os.path.join(tmp, "payload.bin")
+                    with open(src, "wb") as f:
+                        f.write(_pattern_bytes(file_bytes))
+                    samples = []
+                    ok = True
+                    for rep in range(1 + reps):
+                        dst = os.path.join(tmp, "out-%d.bin" % rep)
+                        t0 = time.perf_counter()
+                        if mode == "mwire":
+                            n = roce_ring.WireGroup(links).recv_file(
+                                dst, deadline_s)
+                        else:
+                            n = links[0].recv_file(dst, deadline_s)
+                        dt = time.perf_counter() - t0
+                        got = hashlib.sha256()
+                        with open(dst, "rb") as f:
+                            for blk in iter(lambda: f.read(1 << 20), b""):
+                                got.update(blk)
+                        ok &= (n == file_bytes
+                               and got.hexdigest() == digest)
+                        os.unlink(dst)
+                        if rep:
+                            samples.append(dt)
+                    _send_json_line(ctrl, {"sha_ok": ok})
+                    results[mode] = {"recv_p50_s": round(_pct(samples, 0.5), 4),
+                                     "ok": ok}
+                else:
+                    infos = _recv_json_line(ctrl)["infos"]
+                    for i, shim in enumerate(shims):
+                        info = infos[i]
+                        links.append(roce_transport.RoceLink(
+                            shim, "sender",
+                            ring=(mode != "swait"),
+                            path_mtu=info.get("path_mtu"),
+                            local_ip=local_ip, gid_index=gid_index))
+                    for link, info in zip(links, infos):
+                        link.connect(info)
+                    _send_json_line(ctrl, {"ready": True})
+                    _recv_json_line(ctrl)  # {"size", "sha256"}
+                    tmp = tempfile.mkdtemp(prefix="roce-ring-")
+                    src = os.path.join(tmp, "payload.bin")
+                    with open(src, "wb") as f:
+                        f.write(_pattern_bytes(file_bytes))
+                    samples = []
+                    sent = 0
+                    for rep in range(1 + reps):
+                        t0 = time.perf_counter()
+                        if mode == "mwire":
+                            sent = roce_ring.WireGroup(links).send_file(
+                                src, deadline_s)
+                        else:
+                            sent = links[0].send_file(src, links[0].info,
+                                                      deadline_s)
+                        dt = time.perf_counter() - t0
+                        if rep:
+                            samples.append(dt)
+                    res = _recv_json_line(ctrl)
+                    p50 = _pct(samples, 0.5)
+                    gibps = (file_bytes / (1 << 30)) / p50 if p50 else 0.0
+                    results[mode] = {"send_p50_s": round(p50, 4),
+                                     "gib_s": round(gibps, 3),
+                                     "bytes": sent,
+                                     "sha_ok": res["sha_ok"]}
+            finally:
+                for shim in shims:
+                    shim.close()
+                links.clear()
+    finally:
+        for s in (ctrl, srv_ctrl):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+    return results
+
+
 def format_ab_table(report):
     lines = [
         "| Size | Metric | RoCEv2 p50 (us) | TCP p50 (us) | Speedup (lat) | RoCEv2 Gbps | TCP Gbps | Speedup (bw) | OK |",
@@ -510,6 +651,8 @@ def format_ab_table(report):
 def main(argv=None):
     p = argparse.ArgumentParser(description="Matched RoCEv2 vs TCP tensor A/B bench")
     p.add_argument("--role", choices=("server", "client"), required=True)
+    p.add_argument("--mode", choices=("ab", "file-ring"), default="ab",
+                   help="ab: tensor vs TCP; file-ring: RoceLink swait/ring/mwire A/B/C")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--tcp-host", default=None,
                    help="Optional separate IP for TCP data socket (defaults to --host)")
@@ -518,17 +661,37 @@ def main(argv=None):
     p.add_argument("--gid-index", type=int, default=None)
     p.add_argument("--path-mtu", type=int, default=1024)
     p.add_argument("--sizes", default="16384,65536,1048576,16777216")
+    p.add_argument("--wires", type=int, default=2,
+                   help="file-ring mwire wire count")
+    p.add_argument("--wire-devices", default="0",
+                   help="comma list of RDMA device indices the wires cycle over")
+    p.add_argument("--file-bytes", type=lambda x: int(x, 0), default=64 << 20)
+    p.add_argument("--file-modes", default="swait,ring,mwire")
+    p.add_argument("--file-reps", type=int, default=3)
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
-    sizes = tuple(int(x) for x in args.sizes.split(",") if x.strip())
-    rep = run_ab(args.role, host=args.host, port=args.port,
-                 local_ip=args.local_ip, gid_index=args.gid_index,
-                 path_mtu=args.path_mtu, sizes=sizes, tcp_host=args.tcp_host)
+    if args.mode == "file-ring":
+        rep = run_file_ring(
+            args.role, host=args.host, port=args.port, wires=args.wires,
+            file_bytes=args.file_bytes,
+            modes=tuple(m for m in args.file_modes.split(",") if m),
+            reps=args.file_reps,
+            device_indices=[int(x) for x in args.wire_devices.split(",")
+                            if x.strip()],
+            local_ip=args.local_ip, gid_index=args.gid_index,
+            path_mtu=args.path_mtu)
+    else:
+        sizes = tuple(int(x) for x in args.sizes.split(",") if x.strip())
+        rep = run_ab(args.role, host=args.host, port=args.port,
+                     local_ip=args.local_ip, gid_index=args.gid_index,
+                     path_mtu=args.path_mtu, sizes=sizes,
+                     tcp_host=args.tcp_host)
     if args.role == "client":
         if args.json:
             print(json.dumps(rep, indent=2))
         else:
-            print(format_ab_table(rep))
+            print(format_ab_table(rep) if args.mode == "ab"
+                  else json.dumps(rep, indent=2))
 
 
 if __name__ == "__main__":

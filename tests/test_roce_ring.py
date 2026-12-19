@@ -1,0 +1,310 @@
+"""The 2 MiB credit-paced staging ring and zero-spawn multi-wire
+primitives: windowed RoceLink transfers, credit batching, the window
+bound, mixed-version interop, WireGroup byte-exactness across wires, and
+multi-wire f32 allreduce. All logic runs against FakeShim pairs - no
+verbs, no network."""
+import array
+import os
+import struct
+import sys
+import threading
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from omarchy_cluster import roce_ring, roce_transport
+from omarchy_cluster.roce_transport import (RING_ACK_BASE, RING_BUF_LEN,
+                                           RING_PAYLOAD, RING_WINDOW,
+                                           RoceLink)
+
+def _pair_links(role_a="sender", role_b="receiver", ring=False,
+                buf_len=None):
+    a = roce_transport.FakeShim(qp=1)
+    b = roce_transport.FakeShim(qp=2)
+    a.open()
+    b.open()
+    a.peer = b
+    b.peer = a
+    kw = {"ring": ring} if ring else {}
+    if buf_len is not None:
+        kw["buf_len"] = buf_len
+    la = RoceLink(a, role_a, path_mtu=1024, local_ip="169.254.162.106", **kw)
+    lb = RoceLink(b, role_b, path_mtu=1024, local_ip="169.254.162.106", **kw)
+    la.connect(lb.info)
+    lb.connect(la.info)
+    return a, b, la, lb
+
+
+def _make_file(tmp_path, name, size):
+    path = tmp_path / name
+    path.write_bytes(os.urandom(size))
+    return str(path)
+
+
+def _run_pair_transfer(la, lb, src, dst, deadline=30.0):
+    errs = []
+    if getattr(lb, "windowed", False):
+        lb.recv_arm()  # clear slot flags before the sender can post
+
+    def sender():
+        try:
+            errs.append(la.send_file(src, lb.info, deadline))
+        except Exception as e:  # noqa: BLE001 - surfaced below
+            errs.append(e)
+
+    rx_th = threading.Thread(target=lb.recv_file, args=(dst, deadline))
+    rx_th.start()
+    th = threading.Thread(target=sender)
+    th.start()
+    rx_th.join(deadline * 2)
+    th.join(deadline * 2)
+    return errs
+
+
+def test_ring_info_and_windowed_negotiation():
+    a, b, la, lb = _pair_links(ring=True)
+    assert la.ring is not None and la.info["ring"] == la.ring
+    assert la.windowed and lb.windowed
+    assert la.buf_len == RING_BUF_LEN == lb.buf_len
+
+    # a peer without the ring key (pre-ring build) stays stop-and-wait
+    c, d, lc, ld = _pair_links(ring=True)
+    peer_no_ring = dict(ld.info)
+    peer_no_ring.pop("ring")
+    lc.connected = False
+    lc.windowed = False
+    lc.connect(peer_no_ring)
+    assert not lc.windowed
+
+
+def test_ring_transfer_byte_exact(tmp_path):
+    size = 5 * (1 << 20)  # 10 chunks
+    src = _make_file(tmp_path, "slot.bin", size)
+    dst = tmp_path / "out.bin"
+    a, b, la, lb = _pair_links(ring=True)
+    errs = _run_pair_transfer(la, lb, src, str(dst))
+    assert dst.read_bytes() == open(src, "rb").read()
+    assert errs == [size]
+    assert la.windowed and lb.windowed
+
+
+def test_ring_empty_file(tmp_path):
+    src = _make_file(tmp_path, "empty.bin", 0)
+    dst = tmp_path / "out.bin"
+    a, b, la, lb = _pair_links(ring=True)
+    errs = _run_pair_transfer(la, lb, src, str(dst))
+    assert dst.read_bytes() == b""
+    assert errs == [0]
+
+
+def test_window_bounds_inflight_posts():
+    """With no receiver consuming, the sender posts at most WINDOW chunks
+    (data + flag each) and then blocks on credits."""
+    a, b, la, lb = _pair_links(ring=True)
+    big = os.urandom(RING_PAYLOAD * (RING_WINDOW + 2))
+    import tempfile
+    with tempfile.NamedTemporaryFile(delete=False) as f:
+        f.write(big)
+        src = f.name
+    outcome = []
+
+    def sender():
+        try:
+            la.send_file(src, lb.info, 0.8)
+            outcome.append("returned")
+        except roce_transport.RoceUnavailable as e:
+            outcome.append(e)
+
+    try:
+        th = threading.Thread(target=sender)
+        th.start()
+        th.join(3.0)
+        posts = [c for c in a.calls if isinstance(c, tuple)
+                 and c[0] == "post_write"]
+        # WINDOW data writes + WINDOW flag writes, no more
+        assert len(posts) == 2 * roce_transport.RING_WINDOW
+        # then the sender blocks on credits until its deadline expires
+        assert len(outcome) == 1
+        assert isinstance(outcome[0], roce_transport.RoceUnavailable)
+    finally:
+        os.unlink(src)
+
+
+def test_credit_batch_acks(tmp_path):
+    """The receiver acks every RING_CREDIT_BATCH consumed chunks plus the
+    final one - 10 chunks produce exactly 5 ack writes, not 10."""
+    src = _make_file(tmp_path, "slot.bin", 5 * (1 << 20))
+    dst = tmp_path / "out.bin"
+    a, b, la, lb = _pair_links(ring=True)
+    errs = _run_pair_transfer(la, lb, src, str(dst))
+    assert errs == [5 * (1 << 20)]
+    ack_posts = [c for c in b.calls if isinstance(c, tuple)
+                 and c[0] == "post_write" and c[1] == RING_ACK_BASE]
+    chunks = -(-(5 << 20) // RING_PAYLOAD)
+    assert len(ack_posts) == -(-chunks // roce_transport.RING_CREDIT_BATCH)
+
+
+def test_legacy_pair_stays_stop_and_wait(tmp_path):
+    src = _make_file(tmp_path, "slot.bin", 3 * (1 << 20) // 2)
+    dst = tmp_path / "out.bin"
+    a, b, la, lb = _pair_links()  # no ring: legacy 1 MiB buffers
+    assert not la.windowed and not lb.windowed
+    errs = _run_pair_transfer(la, lb, src, str(dst))
+    assert dst.read_bytes() == open(src, "rb").read()
+    assert errs == [3 * (1 << 20) // 2]
+
+
+def test_ring_receiver_accepts_legacy_sender(tmp_path):
+    """A pre-ring sender mirrors buf_len and runs stop-and-wait against a
+    ring-capable receiver: negotiation must fall back, not hang."""
+    src = _make_file(tmp_path, "slot.bin", RING_PAYLOAD * 2 + 17)
+    dst = tmp_path / "out.bin"
+    a = roce_transport.FakeShim(qp=1)
+    b = roce_transport.FakeShim(qp=2)
+    a.open()
+    b.open()
+    a.peer = b
+    b.peer = a
+    la = RoceLink(a, "sender", buf_len=RING_BUF_LEN)  # legacy: no ring kwarg
+    lb = RoceLink(b, "receiver", ring=True)
+    la.connect(lb.info)
+    lb.connect(la.info)
+    assert not la.windowed and not lb.windowed
+    errs = _run_pair_transfer(la, lb, src, str(dst))
+    assert dst.read_bytes() == open(src, "rb").read()
+    assert errs == [RING_PAYLOAD * 2 + 17]
+
+
+def _wire_pair_set(wires):
+    links_a, links_b = [], []
+    for k in range(wires):
+        a = roce_transport.FakeShim(qp=10 + 2 * k)
+        b = roce_transport.FakeShim(qp=11 + 2 * k)
+        a.open()
+        b.open()
+        a.peer = b
+        b.peer = a
+        links_a.append(RoceLink(a, "sender", ring=True))
+        links_b.append(RoceLink(b, "receiver", ring=True))
+        links_a[-1].connect(links_b[-1].info)
+        links_b[-1].connect(links_a[-1].info)
+    return links_a, links_b
+
+
+def test_wiregroup_two_wires_byte_exact(tmp_path):
+    wires = 2
+    size = 5 * (1 << 20)  # 10 chunks spread across both wires
+    src = _make_file(tmp_path, "slot.bin", size)
+    dst = tmp_path / "out.bin"
+    la, lb = _wire_pair_set(wires)
+    ga = roce_ring.WireGroup(la)
+    gb = roce_ring.WireGroup(lb)
+    gb.arm()  # clear every wire's slot flags before the sender starts
+    assert [l.wire_index for l in ga.links] == [0, 1]
+    errs = []
+
+    def sender():
+        try:
+            errs.append(ga.send_file(src, 30.0))
+        except Exception as e:  # noqa: BLE001
+            errs.append(e)
+
+    rx_th = threading.Thread(target=gb.recv_file, args=(str(dst), 30.0))
+    rx_th.start()
+    th = threading.Thread(target=sender)
+    th.start()
+    rx_th.join(60.0)
+    th.join(60.0)
+    assert dst.read_bytes() == open(src, "rb").read()
+    assert errs == [size]
+    # both wires actually carried chunks (zero-spawn, not sequential fallback)
+    for k in range(wires):
+        posts = [c for c in la[k].shim.calls if isinstance(c, tuple)
+                 and c[0] == "post_write"]
+        assert posts, "wire %d never posted" % k
+
+
+def test_wiregroup_uneven_tail(tmp_path):
+    """A file of 3 chunks across 2 wires: wire 0 carries seqs 0 and 2, wire
+    1 carries seq 1 - the tail wire must not stall the drain."""
+    size = 2 * RING_PAYLOAD + 5
+    src = _make_file(tmp_path, "slot.bin", size)
+    dst = tmp_path / "out.bin"
+    la, lb = _wire_pair_set(2)
+    ga = roce_ring.WireGroup(la)
+    gb = roce_ring.WireGroup(lb)
+    gb.arm()
+    errs = []
+
+    def sender():
+        try:
+            errs.append(ga.send_file(src, 30.0))
+        except Exception as e:  # noqa: BLE001
+            errs.append(e)
+
+    rx_th = threading.Thread(target=gb.recv_file, args=(str(dst), 30.0))
+    rx_th.start()
+    th = threading.Thread(target=sender)
+    th.start()
+    rx_th.join(60.0)
+    th.join(60.0)
+    assert dst.read_bytes() == open(src, "rb").read()
+    assert errs == [size]
+
+
+def _channel_pair(max_bytes):
+    s0 = roce_transport.FakeShim(qp=20, local_ip="169.254.162.106")
+    s1 = roce_transport.FakeShim(qp=21, local_ip="169.254.162.115")
+    s0.open()
+    s1.open()
+    s0.peer = s1
+    s1.peer = s0
+    c0 = roce_transport.RoceTensorChannel(s0, max_bytes=max_bytes)
+    c1 = roce_transport.RoceTensorChannel(s1, max_bytes=max_bytes)
+    c0.connect(c1.info)
+    c1.connect(c0.info)
+    return c0, c1
+
+
+def _f32(buf):
+    return array.array("f", buf)
+
+
+def test_multiwire_allreduce_f32_exact():
+    wires = 2
+    count_per_wire = 8
+    n = count_per_wire * wires * 4
+    a = array.array("f", [1.5 * (i + 1) for i in range(n // 4)])
+    b = array.array("f", [2.25 * (i + 1) for i in range(n // 4)])
+    expected = array.array("f", [a[i] + b[i] for i in range(n // 4)])
+    # rank0 owns the 0 side of each pair, rank1 the 1 side
+    pairs = [_channel_pair(4096) for _ in range(wires)]
+    ca = [p[0] for p in pairs]
+    cb = [p[1] for p in pairs]
+    out = {}
+
+    def rank0():
+        out[0] = roce_ring.multiwire_allreduce_f32(ca, a, timeout_s=10.0)
+
+    def rank1():
+        out[1] = roce_ring.multiwire_allreduce_f32(cb, b, timeout_s=10.0)
+
+    t0 = threading.Thread(target=rank0)
+    t1 = threading.Thread(target=rank1)
+    t0.start()
+    t1.start()
+    t0.join(30.0)
+    t1.join(30.0)
+    assert out[0] is a and out[1] is b
+    assert a == expected
+    assert b == expected
+
+
+def test_multiwire_allreduce_rejects_bad_split():
+    c0, c1 = _channel_pair(4096)
+    buf = bytearray(4 * 3)  # 3 f32 elements does not split over 2 wires
+    with pytest.raises(ValueError):
+        roce_ring.multiwire_allreduce_f32([c0, c1], buf)
+    with pytest.raises(ValueError):
+        roce_ring.multiwire_allreduce_f32([], bytearray(16))

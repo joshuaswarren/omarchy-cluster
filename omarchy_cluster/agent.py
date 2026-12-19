@@ -909,6 +909,9 @@ class Handler(BaseHTTPRequestHandler):
                 recv_info = {k: req[k] for k in ("qp_num", "psn", "gid",
                                                  "rkey", "vaddr", "buf_len",
                                                  "path_mtu")}
+                # optional ring geometry (new peers only; an absent key keeps
+                # pre-ring peers on the stop-and-wait path)
+                recv_info["ring"] = req.get("ring")
             except (KeyError, ValueError) as e:
                 return self._json(400, {"error": str(e)})
             shim = roce_transport.load_shim()
@@ -972,6 +975,7 @@ class Handler(BaseHTTPRequestHandler):
                     recv_info = {k: req[k] for k in ("qp_num", "psn", "gid",
                                                      "rkey", "vaddr", "buf_len",
                                                      "path_mtu")}
+                    recv_info["ring"] = req.get("ring")
                     if not getattr(link, "connected", False):
                         link.connect(recv_info)
                     n = link.send_file(path, recv_info)
