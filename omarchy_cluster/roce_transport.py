@@ -66,6 +66,25 @@ DTYPE_BF16 = 1
 DTYPE_F16 = 2
 ALLREDUCE_DIRECT_THRESHOLD = 32768  # 1-RTT fused exchange+reduce <=32 KiB; 2-step ring above
 
+# Credit-paced 2 MiB staging ring (sushi v1.11.0 MSV geometry): 4 ring slots
+# x 512 KiB with a 4-chunk send window and receiver credit refills every 2
+# consumed chunks - the sender pipelines whole window without the per-chunk
+# ack round trip the stop-and-wait path pays. Flag and ack words live in the
+# buffer tail: per-(wire, slot) commit flags at RING_FLAG_BASE, one consumed
+# count per wire at RING_ACK_BASE - one writer per word either way.
+RING_SLOTS = 4
+RING_SLOT_BYTES = 512 * 1024
+RING_WINDOW = 4
+RING_CREDIT_BATCH = 2
+RING_MAX_WIRES = 4
+RING_PAYLOAD = RING_SLOT_BYTES - FRAME_HEAD.size
+RING_FLAG_BASE = RING_SLOTS * RING_SLOT_BYTES
+RING_ACK_BASE = RING_FLAG_BASE + RING_MAX_WIRES * RING_SLOTS * 4
+RING_BUF_LEN = RING_ACK_BASE + RING_MAX_WIRES * 4
+RING_GEOMETRY = {"slots": RING_SLOTS, "slot_bytes": RING_SLOT_BYTES,
+                 "window": RING_WINDOW, "credit_batch": RING_CREDIT_BATCH,
+                 "buf_len": RING_BUF_LEN}
+
 
 def _bf16_to_f32_py(b):
     return struct.unpack("<f", struct.pack("<I", (b & 0xFFFF) << 16))[0]
@@ -862,10 +881,16 @@ class RoceLink:
     verifies each crc and streams the payload to disk."""
 
     def __init__(self, shim, role, buf_len=1 << 20, path_mtu=None,
-                 gid_index=None, local_ip=None):
+                 gid_index=None, local_ip=None, ring=False):
         self.shim = shim
         self.role = role
         self.connected = False
+        self.ring = dict(RING_GEOMETRY) if ring else None
+        self.wire_index = 0   # WireGroup assigns k for multi-wire streams
+        self.wire_stride = 1  # WireGroup assigns the group's wire count
+        self.windowed = False
+        if ring:
+            buf_len = RING_BUF_LEN
         shim.register(buf_len)
         self.buf_len = shim.buf_len()
         self.flag_off = self.buf_len - 4   # peer's tail: sender writes it
@@ -876,7 +901,8 @@ class RoceLink:
         self.info = {"qp_num": shim.qp_num(), "psn": shim.psn(),
                      "gid": shim.gid(_PORT, self.gid_index), "rkey": shim.rkey(),
                      "vaddr": shim.vaddr(), "buf_len": shim.buf_len(),
-                     "path_mtu": path_mtu, "gid_index": self.gid_index}
+                     "path_mtu": path_mtu, "gid_index": self.gid_index,
+                     "ring": self.ring}
 
     def connect(self, peer):
         if int(peer.get("buf_len") or 0) != self.buf_len:
@@ -887,7 +913,86 @@ class RoceLink:
                           int(peer["psn"]), mtu_enum,
                           int(peer["rkey"]), int(peer["vaddr"]),
                           int(self.info["psn"]), int(self.gid_index))
+        self.windowed = (self.ring is not None
+                         and peer.get("ring") == self.ring)
         self.connected = True
+
+    def _w_flag_off(self, slot):
+        return RING_FLAG_BASE + (self.wire_index * RING_SLOTS + slot) * 4
+
+    def _w_ack_off(self):
+        return RING_ACK_BASE + self.wire_index * 4
+
+    def _ack_count(self):
+        return struct.unpack("<I", self.shim.read(self._w_ack_off(), 4))[0]
+
+    def _post_chunk(self, chunk, seq, total, local_idx=None):
+        """Frame chunk `seq` into its ring slot and post the data write and
+        the slot's commit flag. Returns the payload bytes posted.
+
+        The slot and the flag key on this WIRE's chunk index (`local_idx`,
+        defaulting to seq on a single-wire link): a multi-wire stream steps
+        global seq by the wire count, so keying slots on seq would make one
+        wire's chunks alias the same slots and overwrite chunks the receiver
+        has not consumed."""
+        idx = seq if local_idx is None else local_idx
+        off = (idx % RING_SLOTS) * RING_SLOT_BYTES
+        frame = frame_chunk(chunk, seq, total)
+        self.shim.write_local(off, frame)
+        self.shim.post_write(off, len(frame))
+        foff = self._w_flag_off(idx % RING_SLOTS)
+        self.shim.write_local(foff, struct.pack("<I", idx + COMMIT_STEP))
+        self.shim.post_write_to(foff, foff, 4)
+        return len(chunk)
+
+    def _send_windowed(self, path, deadline_s=600.0):
+        """Credit-paced ring stream: keep RING_WINDOW chunks in flight, wait
+        on the receiver's consumed count only when the window is full (and
+        once more for the drain). One ack round trip per window, not per
+        chunk."""
+        if self.role != "sender":
+            raise RoceUnavailable("send on a receiver link")
+        shim = self.shim
+        # a reused QP carries the previous transfer's consumed count in our
+        # ack word; clear it before the first post or the credit wait passes
+        # on stale state
+        shim.write_local(self._w_ack_off(), struct.pack("<I", 0))
+        size = os.path.getsize(path)
+        total = max(1, -(-max(size, 1) // RING_PAYLOAD))
+        if total >= (1 << 31):
+            raise RoceUnavailable("file too large for the ring seq space")
+        deadline = time.monotonic() + deadline_s
+        ack_wait_s = 0.0
+        seq = 0
+        sent = 0
+        with open(path, "rb") as f:
+            while True:
+                if seq - self._ack_count() >= RING_WINDOW:
+                    t_wait = time.monotonic()
+                    while seq - self._ack_count() >= RING_WINDOW:
+                        now = time.monotonic()
+                        if now > deadline:
+                            raise RoceUnavailable("receiver credit timeout")
+                        _spin_pause(now - t_wait)
+                    ack_wait_s += time.monotonic() - t_wait
+                chunk = f.read(RING_PAYLOAD)
+                if not chunk:
+                    if seq == 0 and size == 0:
+                        chunk = b""  # one zero-length frame for an empty file
+                    else:
+                        break
+                sent += self._post_chunk(chunk, seq, total)
+                seq += 1
+        # drain: the receiver consumed every chunk
+        t_wait = time.monotonic()
+        while self._ack_count() < seq:
+            now = time.monotonic()
+            if now > deadline:
+                raise RoceUnavailable("receiver ack timeout")
+            _spin_pause(now - t_wait)
+        ack_wait_s += time.monotonic() - t_wait
+        self.last_ack_wait_s = ack_wait_s
+        return sent
 
     def send_file(self, path, peer, deadline_s=600.0):
         """Stream the file in framed chunks. Layout (both buffers symmetric):
@@ -897,6 +1002,8 @@ class RoceLink:
         (the ack is itself an RDMA WRITE)."""
         if self.role != "sender":
             raise RoceUnavailable("send on a receiver link")
+        if self.windowed:
+            return self._send_windowed(path, deadline_s)
         # a reused QP carries the PREVIOUS transfer's consumed-count ack in
         # our tail; clear it before the first flag write or the flow-control
         # wait passes on stale state while the peer still reads old data
@@ -951,6 +1058,8 @@ class RoceLink:
         immediately when a caller gives up on the hop."""
         if self.role != "receiver":
             raise RoceUnavailable("recv on a sender link")
+        if self.windowed:
+            return self._recv_windowed(dst_path, deadline_s, abort)
         deadline = time.monotonic() + deadline_s
         expect = 0
         total = None
@@ -988,6 +1097,102 @@ class RoceLink:
                 self.shim.write_local(self.ack_off,
                                       struct.pack("<I", expect))
                 self.shim.post_write_to(self.ack_off, self.ack_off, 4)
+        return written
+
+    def _recv_begin(self):
+        """Reset ring receive state: clear every slot's commit flag (a stale
+        flag from a prior transfer would satisfy the first poll and replay
+        the old payload) and zero the per-wire counters."""
+        for slot in range(RING_SLOTS):
+            self.shim.write_local(self._w_flag_off(slot),
+                                  struct.pack("<I", 0))
+        self._w_consumed = 0
+        self._w_expect = 0
+        self._w_total = None
+        self._w_wait_start = time.monotonic()
+
+    def _recv_step(self, sink, deadline, abort=None, local_total=None):
+        """Consume this wire's next ring chunk when its flag has landed.
+        `sink(payload, seq)` files the payload away (sequential write or a
+        seeked multi-wire write). Returns the frame's total chunk count when
+        a chunk was consumed, None when the slot has not landed yet. Acks
+        every RING_CREDIT_BATCH consumed chunks and at the final chunk -
+        `local_total` is this WIRE's chunk count (a WireGroup wire owns a
+        fraction of the file; None falls back to the frame's global total,
+        exact on a single-wire link)."""
+        # _w_expect counts THIS wire's chunks: the slot and the commit flag
+        # key on that per-wire index, while the sink addresses the file by
+        # the global seq = wire_index + n * wire_stride
+        gseq = self.wire_index + self._w_expect * self.wire_stride
+        slot = self._w_expect % RING_SLOTS
+        off = slot * RING_SLOT_BYTES
+        now = time.monotonic()
+        if now > deadline:
+            raise RoceUnavailable("chunk %d never arrived within the deadline"
+                                  % self._w_expect)
+        if (struct.unpack("<I", self.shim.read(self._w_flag_off(slot), 4))[0]
+                != self._w_expect + COMMIT_STEP):
+            if abort is not None and abort.is_set():
+                raise RoceUnavailable("hop aborted")
+            _spin_pause(now - self._w_wait_start)
+            return None
+        self._w_wait_start = time.monotonic()
+        head = self.shim.read(off, FRAME_HEAD.size)
+        payload, _seq, total = unframe_chunk(
+            head + self.shim.read(off + FRAME_HEAD.size,
+                                  struct.unpack_from("<Q", head)[0]))
+        sink(payload, gseq)
+        self._w_expect += 1
+        self._w_total = total
+        self._w_consumed += 1
+        done = local_total if local_total is not None else total
+        if self._w_consumed >= RING_CREDIT_BATCH or self._w_expect == done:
+            self._recv_flush_ack()
+        return total
+
+    def _recv_flush_ack(self):
+        """Post the consumed count now (credit batch reached, the wire's
+        final chunk, or a WireGroup flush once the group size is known)."""
+        aoff = self._w_ack_off()
+        self.shim.write_local(aoff, struct.pack("<I", self._w_expect))
+        self.shim.post_write_to(aoff, aoff, 4)
+        self._w_consumed = 0
+
+    def recv_arm(self):
+        """Clear the ring's slot flags ahead of the transfer. Call BEFORE the
+        sender starts: a flag that lands before the clear would be wiped and
+        its chunk never consumed. The KV transport orders this with the
+        arm/go handshake; WireGroup pairs call it on the receiver group
+        first. Idempotent for one transfer: recv_file skips the clear while
+        the link stays armed, and the armed state clears when the transfer
+        ends."""
+        if self.ring is None:
+            return  # legacy links clear their one flag word in recv_file
+        self._recv_begin()
+        self._w_armed = True
+
+    def _recv_windowed(self, dst_path, deadline_s=600.0, abort=None):
+        if self.role != "receiver":
+            raise RoceUnavailable("recv on a sender link")
+        if not getattr(self, "_w_armed", False):
+            # not pre-armed: the clear must happen here, but a sender that
+            # already posted a flag can lose it to this clear - the KV
+            # transport calls recv_arm() before the arm POST to avoid that
+            self._recv_begin()
+        deadline = time.monotonic() + deadline_s
+        os.makedirs(os.path.dirname(dst_path) or ".", exist_ok=True)
+        written = 0
+        try:
+            with open(dst_path, "wb") as f:
+                def sink(payload, _seq):
+                    nonlocal written
+                    f.write(payload)
+                    written += len(payload)
+                while (self._w_total is None
+                       or self._w_expect < self._w_total):
+                    self._recv_step(sink, deadline, abort)
+        finally:
+            self._w_armed = False
         return written
 
 
@@ -1311,11 +1516,18 @@ def roce_kv_transport(route, src, dst, loader=None):
             # shim and drop the half-built hop state, not leak it
             link = state.get("link")
             if link is None:
-                link = RoceLink(shim, "receiver",
+                # ring=True: the receiver leads the negotiation - a pre-ring
+                # peer mirrors buf_len and stays stop-and-wait, a ring peer
+                # matches the geometry and both go windowed
+                link = RoceLink(shim, "receiver", ring=True,
                                 path_mtu=route.get("path_mtu"),
                                 local_ip=route.get("local_ip"))
                 state["shim"] = shim
                 state["link"] = link
+            # clear the ring's slot flags BEFORE the arm POST: the sender's
+            # QP only enters RTS inside the go handler, so no flag can land
+            # before this clear, and recv_file then skips the wipe
+            link.recv_arm()
             poller = threading.Thread(
                 target=lambda: poll_in(link, name, dst_kv, timeout, out,
                                        abort),
