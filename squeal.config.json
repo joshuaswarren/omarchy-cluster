@@ -1,0 +1,16 @@
+{
+  "pytest": [
+    {
+      "name": "cluster",
+      "include": ["tests/**/test_*.py", "tests/**/*_test.py"],
+      "python": ".venv"
+    }
+  ],
+  "checks": [
+    {
+      "name": "pytest",
+      "at": "manual",
+      "runner": "pytest"
+    }
+  ]
+}

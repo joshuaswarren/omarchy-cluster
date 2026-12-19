@@ -246,6 +246,24 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q tests
 
 CI runs these tests on Ubuntu 24.04 and macOS 15 with Python 3.9 and 3.13.
 
+For a local edit loop, first install [Squeal](https://github.com/hearsay-tools/squeal/tree/squeal--v0.1.812)
+and confirm `squeal --version` works on your `PATH` (tested with 0.1.812).
+Create the project venv once, then ask for the tests affected by your branch:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install pytest==8.4.2
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+squeal start
+squeal run pytest --base origin/main --wait 120000
+squeal stop
+```
+
+The `pytest` group runs only on request. Selection is a fast check, not proof
+that every affected test ran: Squeal can omit importers. For fixture or config
+changes, an empty selection, or a timeout, run `.venv/bin/python -m pytest -q tests`.
+The hosted CI matrix still runs the full suite.
+
 ## Milestone run matrix
 
 Cluster milestone rows CL04-CL16 with the receipt paths that exist and the ones
