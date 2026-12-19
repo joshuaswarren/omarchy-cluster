@@ -141,6 +141,35 @@ def test_corrupted_payload_fails_verification(monkeypatch):
     assert route["latency_us"] is None
 
 
+def test_missing_reverse_hop_timing_stays_on_tcp(monkeypatch):
+    """Both payloads verified but the reverse hop reported no measured
+    latency: a one-direction timing is not a bidirectional bound, so the
+    route must not become selectable for latency-based transport."""
+    goes = [0]
+
+    def fake_post(ip, port, path, payload, timeout=60):
+        if path == "/v1/roce-listen":
+            return {"token": "tok", **INFO_B}
+        if path == "/v1/roce-arm":
+            return dict(INFO_A)
+        if path == "/v1/roce-recv":
+            return {"bytes": probe.VERIFY_BYTES, "sha256": PAYLOAD_SHA}
+        if path == "/v1/roce-go":
+            goes[0] += 1
+            if goes[0] == 1:
+                return {"bytes": probe.VERIFY_BYTES, "hop_us": 4.0}
+            return {"bytes": probe.VERIFY_BYTES}  # no hop_us this direction
+        raise AssertionError("unexpected %s" % path)
+
+    monkeypatch.setattr(probe, "post", fake_post)
+    monkeypatch.setattr(probe, "_kv_request", _fake_kv([]))
+    route = _route()
+    probe.verify_roce(route, NODES)
+    assert route["roce_verify"].startswith("failed")
+    assert route["latency_us"] is None
+    assert not roce_transport.prefer_roce(route)
+
+
 def test_non_rdma_route_is_untouched(monkeypatch):
     route = _route()
     route["rdma_capable"] = False
@@ -191,6 +220,7 @@ def roce_agent(monkeypatch, tmp_path):
         return s
 
     monkeypatch.setattr(agent.roce_transport, "load_shim", load)
+    monkeypatch.setattr(agent.Handler, "test_shims", shims, raising=False)
     hb = SimpleNamespace(seq=0, age=lambda: 0.0)
     monkeypatch.setattr(agent.Handler, "agent",
                         SimpleNamespace(hb=hb, facts=lambda: {}))
@@ -264,3 +294,52 @@ def test_roce_listen_and_recv_verify_a_real_transfer(roce_agent):
                      body=json.dumps({"token": listen["token"], "peer": {},
                                       "name": name}).encode())
     assert status == 404
+
+
+def test_reap_cannot_retire_an_active_recv_session(roce_agent):
+    """The TTL reaper fires while a receiver transfer is in flight: the
+    handler popped its entry at claim time, so the session shim cannot be
+    closed under the in-flight recv."""
+    url, kv_dir = roce_agent
+    name = ".verify-reap"
+    status, _ = _req(url, "POST", "/v1/kv?name=" + name, body=PAYLOAD,
+                     ctype="application/octet-stream")
+    assert status == 200
+    listen = _post(url, "/v1/roce-listen",
+                   {"local_ip": "169.254.1.2", "path_mtu": 1024})
+    arm = _post(url, "/v1/roce-arm",
+                {"name": name, "sender_ip": "169.254.1.1",
+                 **{k: listen[k] for k in ("qp_num", "psn", "gid", "rkey",
+                                           "vaddr", "buf_len", "path_mtu")}})
+    out = {}
+    th = threading.Thread(target=lambda: out.update(_post(
+        url, "/v1/roce-recv",
+        {"token": listen["token"], "peer": arm, "name": name + "-rx",
+         "seconds": 15})),
+        daemon=True)
+    th.start()
+    import time as _t
+    # the handler claims the session by popping it out of the reapable
+    # table; wait for the claim rather than racing it
+    for _ in range(100):
+        if listen["token"] not in agent.Handler.roce_recv:
+            break
+        _t.sleep(0.05)
+    assert listen["token"] not in agent.Handler.roce_recv
+    # keep the sender arm inside its TTL so only stale entries reap: the
+    # recv session is stale-aged, so an unpopped entry would be retired -
+    # which is exactly what must not happen mid-transfer
+    with agent.Handler.roce_lock:
+        shim_, link_, path_, _at = agent.Handler.roce_armed[name]
+        agent.Handler.roce_armed[name] = (
+            shim_, link_, path_, _t.monotonic() + agent.Handler.ROCE_ARM_TTL)
+    agent.Handler.roce_reap(
+        now=_t.monotonic() + agent.Handler.ROCE_ARM_TTL + 1)
+    assert not agent.Handler.test_shims["rx"].closed
+    go = _post(url, "/v1/roce-go",
+               {"name": name,
+                **{k: listen[k] for k in ("qp_num", "psn", "gid", "rkey",
+                                          "vaddr", "buf_len", "path_mtu")}})
+    th.join(15)
+    assert go["bytes"] == len(PAYLOAD)
+    assert out["sha256"] == PAYLOAD_SHA

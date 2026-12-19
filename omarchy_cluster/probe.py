@@ -283,8 +283,11 @@ def verify_roce(route, nodes):
             raise RuntimeError("verify transfer moved a wrong byte count")
         if ab["sha256"] != want or ba["sha256"] != want:
             raise RuntimeError("verify transfer corrupted the payload")
-        hops = [h for h in (ab["hop_us"], ba["hop_us"]) if h is not None]
-        route["latency_us"] = max(hops) if hops else None
+        # a one-direction timing is not a bidirectional latency bound:
+        # without both, prefer_roce must not select the route
+        if ab["hop_us"] is None or ba["hop_us"] is None:
+            raise RuntimeError("verify hop reported no measured latency")
+        route["latency_us"] = max(ab["hop_us"], ba["hop_us"])
         route["path_mtu"] = ab["path_mtu"] or ba["path_mtu"]
         route["roce_verify"] = "verified"
     except Exception as e:  # noqa: BLE001 - an unverified path stays TCP

@@ -873,7 +873,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": str(e)})
             self.roce_reap()
             with self.roce_lock:
-                armed = self.roce_recv.get(req.get("token"))
+                # pop transfers ownership to this handler: the entry leaves
+                # the reapable table before the transfer starts, so the TTL
+                # reaper cannot close the shim under an in-flight recv
+                armed = self.roce_recv.pop(req.get("token"), None)
             if armed is None:
                 return self._json(404, {"error": "no armed receiver for token"})
             shim, link, _at = armed
@@ -894,8 +897,7 @@ class Handler(BaseHTTPRequestHandler):
             except (roce_transport.RoceUnavailable, OSError) as e:
                 return self._json(503, {"error": str(e)})
             finally:
-                with self.roce_lock:
-                    self.roce_recv.pop(req.get("token"), None)
+                # ownership was taken with the pop above; close it exactly once
                 shim.close()
         if self.path == "/v1/roce-arm":
             try:
