@@ -693,6 +693,7 @@ def _listener_pids_proc(port):
 class Handler(BaseHTTPRequestHandler):
     agent = None  # AgentState
     roce_armed = {}  # name -> (shim, sender link, kv path, armed at)
+    roce_recv = {}  # token -> (shim, receiver link, armed at): probe-verify receivers
     # HTTP/1.1 keep-alive: every response carries an explicit
     # Content-Length, so the roce control connection stays up across hops
     # instead of paying a TLS handshake per POST
@@ -711,6 +712,11 @@ class Handler(BaseHTTPRequestHandler):
                 entry = cls.roce_armed.get(name)
                 if entry and now - entry[3] > cls.ROCE_ARM_TTL:
                     shim = cls.roce_armed.pop(name)[0]
+                    shim.close()
+            for token in list(cls.roce_recv):
+                entry = cls.roce_recv.get(token)
+                if entry and now - entry[2] > cls.ROCE_ARM_TTL:
+                    shim = cls.roce_recv.pop(token)[0]
                     shim.close()
 
     def log_message(self, *args):
@@ -804,9 +810,95 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(404, {"error": "not found"})
 
+    def do_DELETE(self):
+        if not self._authed():
+            return
+        if self.path.startswith("/v1/kv"):
+            query_name = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query).get("name", [""])[0]
+            try:
+                path = kv_file_path(query_name)
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+            try:
+                os.unlink(path)
+                return self._json(200, {"deleted": True})
+            except FileNotFoundError:
+                return self._json(200, {"deleted": False})
+            except OSError as e:
+                return self._json(500, {"error": str(e)})
+        self._json(404, {"error": "not found"})
+
     def do_POST(self):
         if not self._authed():
             return
+        if self.path == "/v1/roce-listen":
+            # Probe-time verify, receiver side: arm a receiver link and hand
+            # back a session token + this end's QP info. The probe relays it
+            # to the sender's /v1/roce-arm + /v1/roce-go.
+            try:
+                req = self._body()
+            except ValueError:
+                return self._json(400, {"error": "bad json"})
+            shim = roce_transport.load_shim()
+            if shim is None:
+                return self._json(503, {"error": "no RoCE shim on this host"})
+            try:
+                link = roce_transport.RoceLink(
+                    shim, "receiver",
+                    buf_len=int(req.get("buf_len") or 1 << 20),
+                    path_mtu=req.get("path_mtu"),
+                    local_ip=req.get("local_ip"))
+            except (roce_transport.RoceUnavailable, ValueError) as e:
+                shim.close()
+                return self._json(503, {"error": str(e)})
+            import secrets as _secrets
+            import time as _t
+            token = _secrets.token_hex(8)
+            self.roce_reap()
+            with self.roce_lock:
+                self.roce_recv[token] = (shim, link, _t.monotonic())
+            return self._json(200, {"token": token, **link.info})
+        if self.path == "/v1/roce-recv":
+            # Probe-time verify, second half: connect the armed receiver to
+            # the sender's QP and pull the transfer, then hash and drop the
+            # received file - a one-shot session leaves no state behind.
+            try:
+                req = self._body()
+            except ValueError:
+                return self._json(400, {"error": "bad json"})
+            try:
+                path = kv_file_path(req["name"])
+            except (KeyError, ValueError) as e:
+                return self._json(400, {"error": str(e)})
+            self.roce_reap()
+            with self.roce_lock:
+                # pop transfers ownership to this handler: the entry leaves
+                # the reapable table before the transfer starts, so the TTL
+                # reaper cannot close the shim under an in-flight recv
+                armed = self.roce_recv.pop(req.get("token"), None)
+            if armed is None:
+                return self._json(404, {"error": "no armed receiver for token"})
+            shim, link, _at = armed
+            try:
+                link.connect(req["peer"])
+                n = link.recv_file(path, deadline_s=min(
+                    float(req.get("seconds", 60)), 120.0))
+                import hashlib as _hl
+                digest = _hl.sha256()
+                with open(path, "rb") as f:
+                    for blk in iter(lambda: f.read(1 << 20), b""):
+                        digest.update(blk)
+                os.unlink(path)
+                return self._json(200, {"bytes": n,
+                                        "sha256": digest.hexdigest()})
+            except (KeyError, TypeError, ValueError) as e:
+                return self._json(400, {"error": str(e)})
+            except (roce_transport.RoceUnavailable, OSError) as e:
+                return self._json(503, {"error": str(e)})
+            finally:
+                # ownership was taken with the pop above; close it exactly once
+                shim.close()
         if self.path == "/v1/roce-arm":
             try:
                 req = self._body()
@@ -883,14 +975,15 @@ class Handler(BaseHTTPRequestHandler):
                     if not getattr(link, "connected", False):
                         link.connect(recv_info)
                     n = link.send_file(path, recv_info)
-                return self._json(200, {"bytes": n, **link.info})
+                out = {"bytes": n, **link.info}
+                if link.last_ack_wait_s is not None:
+                    out["hop_us"] = round(link.last_ack_wait_s * 1e6, 1)
+                return self._json(200, out)
             except (KeyError, ValueError) as e:
                 return self._json(400, {"error": str(e)})
             except roce_transport.RoceUnavailable as e:
-                print("GO-503:", str(e), flush=True)
                 return self._json(503, {"error": str(e)})
             except OSError as e:
-                print("GO-500:", str(e), flush=True)
                 return self._json(500, {"error": str(e)})
             # keep-armed reuse: the shim stays open with the entry; the TTL
             # reaper and a superseding arm own the cleanup

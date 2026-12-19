@@ -1,15 +1,20 @@
 """Pairwise route enumeration, measurement, and the route table (links.json)."""
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
 import re
+import secrets
 import subprocess
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 from .agent import DEFAULT_HTTP_PORT, DEFAULT_IPERF_PORT, DEFAULT_SINK_PORT
+from . import client as _client
 from .client import post
 
 TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
@@ -198,6 +203,105 @@ def measure_route(route, nodes, seconds=3.0, use_iperf=True, roce_probe=None):
     return route
 
 
+VERIFY_BYTES = 256  # one framed chunk: the ack wait is a real RDMA round trip
+
+
+def _kv_request(ip, port, name, data=None, method=None, timeout=30):
+    """Raw-body POST or DELETE on an agent's /v1/kv (the JSON post() cannot
+    carry an octet-stream body)."""
+    path = "/v1/kv?name=" + urllib.parse.quote(name)
+    req = urllib.request.Request(
+        _client.agent_url(ip, port, path), data=data,
+        headers=_client._headers({"Content-Type": "application/octet-stream"}),
+        method=method)
+    with _client.urlopen(req, timeout) as r:
+        return json.loads(r.read())
+
+
+def _roce_exchange(s_ip, s_port, r_ip, r_port, name, sender_ip, local_ip):
+    """One verified RDMA transfer sender -> receiver through the agents:
+    receiver arms a link (/v1/roce-listen), sender arms + sends the probe
+    file (/v1/roce-arm + /v1/roce-go), receiver hashes what arrived. Any
+    step that fails raises; the caller decides what that means for the route."""
+    listen = post(r_ip, r_port, "/v1/roce-listen",
+                  {"local_ip": local_ip, "path_mtu": 1024}, timeout=30)
+    arm = post(s_ip, s_port, "/v1/roce-arm",
+               {"name": name, "sender_ip": sender_ip,
+                **{k: listen[k] for k in ("qp_num", "psn", "gid", "rkey",
+                                          "vaddr", "buf_len", "path_mtu")}},
+               timeout=30)
+    recv_result = {}
+
+    def recv():
+        try:
+            recv_result.update(post(
+                r_ip, r_port, "/v1/roce-recv",
+                {"token": listen["token"], "peer": arm, "name": name,
+                 "seconds": 30}, timeout=45))
+        except Exception as e:  # noqa: BLE001 - surfaced to the caller below
+            recv_result["error"] = e
+
+    th = threading.Thread(target=recv, daemon=True)
+    th.start()
+    time.sleep(0.3)  # the receiver's QP must reach RTS before the write lands
+    go = post(s_ip, s_port, "/v1/roce-go",
+              {"name": name,
+               **{k: listen[k] for k in ("qp_num", "psn", "gid", "rkey",
+                                         "vaddr", "buf_len", "path_mtu")}},
+              timeout=45)
+    th.join(50)
+    if "sha256" not in recv_result:
+        raise RuntimeError("receiver did not finish the verify transfer: %s"
+                           % (recv_result.get("error") or "no response"))
+    return {"bytes": go["bytes"], "hop_us": go.get("hop_us"),
+            "sha256": recv_result["sha256"],
+            "path_mtu": listen.get("path_mtu")}
+
+
+def verify_roce(route, nodes):
+    """Confirm an rdma_capable route with a real cross-host verbs exchange
+    between the pair, in both directions. Advertised capability is not
+    proof - Maya #1852 (a board reported P2P while the link was dead and
+    trust-only gating wedged the run) - so latency_us/path_mtu are filled
+    only from a measured transfer. Anything short of two verified hops
+    leaves them None, and prefer_roce keeps the pair on TCP."""
+    if not route.get("rdma_capable"):
+        return
+    a_ip, a_port = _agent_addr(nodes, route["a_node"])
+    b_ip, b_port = _agent_addr(nodes, route["b_node"])
+    name = ".verify-" + secrets.token_hex(8)
+    payload = bytes((i * 37 + 19) & 0xFF for i in range(VERIFY_BYTES))
+    want = hashlib.sha256(payload).hexdigest()
+    try:
+        _kv_request(a_ip, a_port, name, data=payload)
+        ab = _roce_exchange(a_ip, a_port, b_ip, b_port, name,
+                            route["a_ip"], route["b_ip"])
+        _kv_request(b_ip, b_port, name, data=payload)
+        ba = _roce_exchange(b_ip, b_port, a_ip, a_port, name,
+                            route["b_ip"], route["a_ip"])
+        if ab["bytes"] != VERIFY_BYTES or ba["bytes"] != VERIFY_BYTES:
+            raise RuntimeError("verify transfer moved a wrong byte count")
+        if ab["sha256"] != want or ba["sha256"] != want:
+            raise RuntimeError("verify transfer corrupted the payload")
+        # a one-direction timing is not a bidirectional latency bound:
+        # without both, prefer_roce must not select the route
+        if ab["hop_us"] is None or ba["hop_us"] is None:
+            raise RuntimeError("verify hop reported no measured latency")
+        route["latency_us"] = max(ab["hop_us"], ba["hop_us"])
+        route["path_mtu"] = ab["path_mtu"] or ba["path_mtu"]
+        route["roce_verify"] = "verified"
+    except Exception as e:  # noqa: BLE001 - an unverified path stays TCP
+        route["latency_us"] = None
+        route["path_mtu"] = None
+        route["roce_verify"] = "failed: %s" % e
+    finally:
+        for ip, port in ((a_ip, a_port), (b_ip, b_port)):
+            try:
+                _kv_request(ip, port, name, method="DELETE", timeout=10)
+            except Exception:  # noqa: BLE001 - a stale probe file is harmless
+                pass
+
+
 def measure_bandwidth(route, nodes, seconds=3.0, use_iperf=True):
     a_ip, a_port = _agent_addr(nodes, route["a_node"])
     b_ip, b_port = _agent_addr(nodes, route["b_node"])
@@ -367,6 +471,9 @@ def probe_all(nodes, seconds=3.0, names=None):
                 measure_bandwidth(r, nodes, seconds)
             except Exception as e:  # noqa: BLE001 - record and keep probing
                 r.setdefault("errors", []).append(str(e))
+        for r in alive:
+            if r.get("rdma_capable"):
+                verify_roce(r, nodes)
         if not pair.get("error"):
             pair["pinned"] = pin_pair(pair["routes"])
     return {"generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

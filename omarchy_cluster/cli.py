@@ -389,7 +389,9 @@ def links_table(links):
             g2 = "%.2f" % r["gbps_b2a"] if r.get("gbps_b2a") else "  --  "
             rtt = rtt_str(r)
             dec = "decode-ok" if r.get("eligible_for_decode") else "NO-DECODE"
-            tags = ("  TB" if r.get("thunderbolt") else "") + ("  RDMA" if r.get("rdma_capable") else "")
+            tags = ("  TB" if r.get("thunderbolt") else "")
+            if r.get("rdma_capable"):
+                tags += "  RDMA-verified" if r.get("roce_verify") == "verified" else "  RDMA"
             lines.append(" %s %-6s %s:%-15s -> %s:%-15s  %s/%s Gb/s  rtt %s  %s%s%s  %s" % (
                 mark, r["media"], r["a_iface"], r["a_ip"], r["b_iface"], r["b_ip"],
                 g1, g2, rtt, dec, tags,
