@@ -536,9 +536,15 @@ def run_file_ring(role, host="0.0.0.0", port=19485, wires=2,
                         links.append(roce_transport.RoceLink(
                             shim, "receiver",
                             ring=(mode != "swait"),
-                            path_mtu=path_mtu, local_ip=local_ip))
+                            path_mtu=path_mtu, local_ip=local_ip,
+                            gid_index=gid_index))
                     _send_json_line(ctrl, {"infos": [l.info for l in links]})
-                    _recv_json_line(ctrl)  # {"ready": true}
+                    # the receiver's QP must reach RTR before the sender's
+                    # first WRITE: the client answers with its own infos and
+                    # the server connects back before announcing the payload
+                    peer_infos = _recv_json_line(ctrl)
+                    for link, info in zip(links, peer_infos["infos"]):
+                        link.connect(info)
                     _send_json_line(ctrl, {"size": file_bytes,
                                            "sha256": digest})
                     tmp = tempfile.mkdtemp(prefix="roce-ring-")
@@ -579,7 +585,8 @@ def run_file_ring(role, host="0.0.0.0", port=19485, wires=2,
                             local_ip=local_ip, gid_index=gid_index))
                     for link, info in zip(links, infos):
                         link.connect(info)
-                    _send_json_line(ctrl, {"ready": True})
+                    _send_json_line(ctrl, {"ready": True,
+                                           "infos": [l.info for l in links]})
                     _recv_json_line(ctrl)  # {"size", "sha256"}
                     tmp = tempfile.mkdtemp(prefix="roce-ring-")
                     src = os.path.join(tmp, "payload.bin")
