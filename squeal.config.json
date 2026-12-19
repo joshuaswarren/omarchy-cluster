@@ -2,10 +2,16 @@
   "pytest": [
     {
       "name": "cluster",
-      "include": ["tests/**/test_*.py", "tests/**/*_test.py"],
+      "include": [
+        "tests/**/test_*.py",
+        "tests/**/*_test.py"
+      ],
       "python": ".venv"
     }
   ],
+  "shared": {
+    "ref": "refs/squeal"
+  },
   "checks": [
     {
       "name": "pytest",
