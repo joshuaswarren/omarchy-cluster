@@ -20,13 +20,15 @@ token-id digest per run.
 | r44-b60-vulkan | 16-inch M1 Max MacBook Pro | Intel Arc Pro B60 | Vulkan | 16.74 / 16.61 / 16.58 | 173.7 / 179.8 / 487.3 | `9892fa5ad6d01e4d` | 1.1.0-dev 115deee | 2026-12-01 |
 | m2max-apple-vulkan | 14-inch M2 Max MacBook Pro | Apple M2 Max GPU | Vulkan | 42.75 / 42.60 / 42.62 | 323.3 / 315.7 / 431.4 | `66ce5ed30680e97e` | 0.9.0-dev cb44fdb | 2026-11-22 |
 | spark-cuda | DGX Spark (GB10) | GB10 CUDA | CUDA | 70.29 / 69.76 / 67.57 | 21.1 / 19.6 / 29.3 | `d1fba08d5425949c` | 0.7.0-dev c7fc509 | 2026-11-23 |
-| m6-mini-apple | M6 mini (Mac18,5) | Apple M6 GPU | Vulkan | PENDING | PENDING | PENDING | - | PENDING |
+| g13g-apple-vulkan | 13-inch M1 (G13G) | Apple M1 GPU | Vulkan | 15.21 / 15.24 / 15.13 | 544 / 548 / 1122 | `66ce5ed30680e97e` | 0.7.0-dev 335916a | 2026-12-07 |
 
-## The four machines
+## The five measured nodes
 
-The table spans four machines: the 16-inch M1 Max MacBook Pro (two arms, the
-RTX 5060 Ti on CUDA and the Intel Arc Pro B60 on Vulkan), the 14-inch M2 Max
-MacBook Pro, the DGX Spark and the M6 mini.
+Four machines carried the first four arms (16-inch M1 Max with two cards, 14-inch
+M2 Max, DGX Spark). The fifth node is the 13-inch M1 (G13G); see
+`receipts/2026-12-04-ca-serve-ab-g13g/` and the unified table in
+`receipts/2026-12-19-ca-serve-ab-5node/README.md`. The M6-mini arm stays
+unmeasured.
 
 ## What the extension measured so far
 
@@ -52,10 +54,8 @@ page-cache residency are the candidates - so both numbers stand on file and the
   `af8c9d2f872ef1fdf98b0684eb5cb19a2ca3cda170564e7091d50ee5597d531f`, the same
   as the branch head. The pinned GGUF on the host is 2,497,280,448 bytes with
   the pinned sha256.
-- The M6 mini arm is the fourth machine. It is named in the spec and the
-  runner is host-generic, so it runs as soon as the M6 answers ssh; the host
-  is down while its USB recovery path and the DEC-40 boot are restored
-  (lane w7X, 2026-11-30).
+- Fifth node (G13G) receipt is committed separately; this R44 directory still
+  holds only the two fresh 16-inch arms.
 
 Per-arm receipts with the full runs, settings, binary shas and device listings
 are the JSON files beside this README. The earlier arms' receipts stay in
