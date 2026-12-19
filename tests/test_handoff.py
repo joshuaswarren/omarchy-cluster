@@ -63,6 +63,28 @@ def test_exact_threshold_and_measured_costs():
     assert "build it" not in json.dumps(meta)
 
 
+def test_worker_usage_reaches_client_validated_or_empty():
+    calls = []
+    weird = chat("implemented")
+    weird["usage"] = "weird"
+    router = pipeline({"answers": {"route": {"choice": "fast", "confidence": 0.9}}}, calls, worker=lambda body: weird)
+    out = router.complete(BODY)
+    assert out["usage"] == {}
+    from omarchy_cluster.handoff import stream_frames
+    assert '"usage": {}' in "".join(stream_frames(out))
+
+    calls = []
+    router = pipeline({"answers": {"route": {"choice": "fast", "confidence": 0.9}}}, calls)
+    out = router.complete(BODY)
+    assert out["usage"] == {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+
+    calls = []
+    odd = chat("implemented")
+    odd["usage"] = {"input_tokens": 9, "output_tokens": -4, "cost_usd": 1.5, "extra": "drop"}
+    router = pipeline({"answers": {"route": {"choice": "fast", "confidence": 0.9}}}, calls, worker=lambda body: odd)
+    out = router.complete(BODY)
+    assert out["usage"] == {"prompt_tokens": 9, "total_tokens": 9}
+
 def test_local_classifier_can_select_another_tier_and_cannot_rewrite_chat():
     calls = []
 

@@ -91,6 +91,25 @@ def _usage(reply, node):
     return {"tokens": tokens, "cost_usd": cost if _number(cost) else None}
 
 
+def _usage_dict(reply):
+    """Client-facing usage: only validated non-negative int counts, or {}."""
+    usage = reply.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    prompt = usage.get("prompt_tokens", usage.get("input_tokens"))
+    output = usage.get("completion_tokens", usage.get("output_tokens"))
+    total = usage.get("total_tokens")
+    out = {}
+    if type(prompt) is int and prompt >= 0:
+        out["prompt_tokens"] = prompt
+    if type(output) is int and output >= 0:
+        out["completion_tokens"] = output
+    if type(total) is int and total >= 0:
+        out["total_tokens"] = total
+    elif out:
+        out["total_tokens"] = out.get("prompt_tokens", 0) + out.get("completion_tokens", 0)
+    return out
+
 def _messages(body):
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages or any(
@@ -224,7 +243,7 @@ class HandoffRouter:
         choice = answer["choices"][0]
         return {"id": answer.get("id") or f"chatcmpl-{time.time_ns()}", "object": "chat.completion",
                 "created": int(time.time()), "model": HANDOFF_MODEL, "handoff": meta,
-                "usage": answer.get("usage", {}), "choices": [{
+                "usage": _usage_dict(answer), "choices": [{
                     "index": 0, "finish_reason": choice.get("finish_reason") or "stop",
                     "message": {"role": "assistant", "content": choice["message"]["content"]}}]}
 
