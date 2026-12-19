@@ -587,7 +587,7 @@ def run_file_ring(role, host="0.0.0.0", port=19485, wires=2,
                         link.connect(info)
                     _send_json_line(ctrl, {"ready": True,
                                            "infos": [l.info for l in links]})
-                    _recv_json_line(ctrl)  # {"size", "sha256"}
+                    ann = _recv_json_line(ctrl)  # {"size", "sha256"}
                     tmp = tempfile.mkdtemp(prefix="roce-ring-")
                     src = os.path.join(tmp, "payload.bin")
                     with open(src, "wb") as f:
@@ -596,10 +596,16 @@ def run_file_ring(role, host="0.0.0.0", port=19485, wires=2,
                     with open(src, "rb") as f:
                         for blk in iter(lambda: f.read(1 << 20), b""):
                             local_digest.update(blk)
-                    if local_digest.hexdigest() != digest:
+                    # the announced payload must be exactly the bytes this
+                    # client rebuilt: a different pattern, size or hash means
+                    # the peers would time different files - refuse to send
+                    if (int(ann.get("size") or 0) != file_bytes
+                            or ann.get("sha256") != local_digest.hexdigest()):
                         raise RoceUnavailable(
-                            "payload pattern does not match the server's "
-                            "announced sha256; refusing to send")
+                            "server announced size %s sha %s but this client "
+                            "rebuilt size %d sha %s; refusing to send"
+                            % (ann.get("size"), ann.get("sha256"),
+                               file_bytes, local_digest.hexdigest()))
                     samples = []
                     sent = 0
                     for rep in range(1 + reps):
