@@ -301,6 +301,68 @@ def test_multiwire_allreduce_f32_exact():
     assert b == expected
 
 
+def test_wiregroup_rejects_more_than_max_wires():
+    """Five wires would write flag and ack words past the registered MR
+    (FakeShim's bytearray would silently grow instead) - refuse at
+    construction."""
+    from omarchy_cluster.roce_transport import RING_MAX_WIRES
+    la, _lb = _wire_pair_set(RING_MAX_WIRES + 1)
+    with pytest.raises(ValueError):
+        roce_ring.WireGroup(la)
+
+
+def test_recv_arm_prevents_flag_wipe(tmp_path):
+    """recv_arm() before the sender posts means recv_file must NOT re-clear
+    the slot flags: a flag already on the wire survives to consumption, and
+    a reused link re-arms from scratch on the next transfer."""
+    src = _make_file(tmp_path, "slot.bin", RING_PAYLOAD + 5)  # 2 chunks
+    dst = tmp_path / "out.bin"
+    payload = open(src, "rb").read()
+    a, b, la, lb = _pair_links(ring=True)
+    lb.recv_arm()
+    # post both chunks BEFORE the receiver starts
+    with open(src, "rb") as f:
+        for seq in range(2):
+            la._post_chunk(f.read(RING_PAYLOAD), seq, 2)
+    assert lb.recv_file(str(dst), 10.0) == len(payload)
+    assert dst.read_bytes() == payload
+    # a second transfer re-arms from scratch: the stale consumed count must
+    # not satisfy the next poll
+    lb.recv_arm()
+    with open(src, "rb") as f:
+        for seq in range(2):
+            la._post_chunk(f.read(RING_PAYLOAD), seq, 2)
+    assert lb.recv_file(str(dst), 10.0) == len(payload)
+
+
+def test_agent_sender_link_mirrors_ring():
+    """/v1/roce-arm mirrors the receiver's ring geometry: the sender link
+    goes windowed after connect; a legacy peer (no ring key) stays
+    stop-and-wait."""
+    from omarchy_cluster import agent as cluster_agent
+    recv_shim = roce_transport.FakeShim(qp=2)
+    recv_shim.open()
+    ring_recv = RoceLink(recv_shim, "receiver", ring=True)
+    shim = roce_transport.FakeShim(qp=9)
+    shim.open()
+    info = dict(ring_recv.info)
+    info["buf_len"] = RING_BUF_LEN
+    link = cluster_agent.build_sender_link(shim, RING_BUF_LEN, info,
+                                           "169.254.162.106")
+    link.connect(ring_recv.info)
+    assert link.windowed
+    legacy_shim = roce_transport.FakeShim(qp=3)
+    legacy_shim.open()
+    legacy = RoceLink(legacy_shim, "receiver", buf_len=RING_BUF_LEN)
+    shim2 = roce_transport.FakeShim(qp=10)
+    shim2.open()
+    link2 = cluster_agent.build_sender_link(shim2, RING_BUF_LEN,
+                                            {"buf_len": RING_BUF_LEN},
+                                            "169.254.162.106")
+    link2.connect(legacy.info)
+    assert not link2.windowed
+
+
 def test_multiwire_allreduce_rejects_bad_split():
     c0, c1 = _channel_pair(4096)
     buf = bytearray(4 * 3)  # 3 f32 elements does not split over 2 wires

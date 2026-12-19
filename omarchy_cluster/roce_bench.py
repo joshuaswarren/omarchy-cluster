@@ -592,6 +592,14 @@ def run_file_ring(role, host="0.0.0.0", port=19485, wires=2,
                     src = os.path.join(tmp, "payload.bin")
                     with open(src, "wb") as f:
                         f.write(_pattern_bytes(file_bytes))
+                    local_digest = hashlib.sha256()
+                    with open(src, "rb") as f:
+                        for blk in iter(lambda: f.read(1 << 20), b""):
+                            local_digest.update(blk)
+                    if local_digest.hexdigest() != digest:
+                        raise RoceUnavailable(
+                            "payload pattern does not match the server's "
+                            "announced sha256; refusing to send")
                     samples = []
                     sent = 0
                     for rep in range(1 + reps):

@@ -690,6 +690,19 @@ def _listener_pids_proc(port):
     return pids
 
 
+def build_sender_link(shim, buf_len, recv_info, sender_ip):
+    """The /v1/roce-arm sender link: mirror the receiver's ring geometry so
+    the hop goes windowed; connect() still falls back to stop-and-wait on
+    any geometry mismatch. The sender's own RoCEv2 GID matches by the
+    sender_ip the receiver passes, else the first IPv4-mapped table entry -
+    no configuration required."""
+    return roce_transport.RoceLink(
+        shim, "sender", buf_len=buf_len,
+        ring=(recv_info.get("ring") is not None),
+        path_mtu=recv_info.get("path_mtu"),
+        local_ip=sender_ip)
+
+
 class Handler(BaseHTTPRequestHandler):
     agent = None  # AgentState
     roce_armed = {}  # name -> (shim, sender link, kv path, armed at)
@@ -921,13 +934,8 @@ class Handler(BaseHTTPRequestHandler):
                 # parse before anything is registered: a bad buf_len must
                 # 400 without leaking the freshly loaded shim
                 buf_len = int(recv_info["buf_len"])
-                # the sender's own RoCEv2 GID: match by the sender_ip the
-                # receiver passes, else the first IPv4-mapped table entry -
-                # no configuration required
-                link = roce_transport.RoceLink(
-                    shim, "sender", buf_len=buf_len,
-                    path_mtu=recv_info.get("path_mtu"),
-                    local_ip=req.get("sender_ip"))
+                link = build_sender_link(shim, buf_len, recv_info,
+                                         req.get("sender_ip"))
                 self.roce_reap()
                 with self.roce_lock:
                     old = self.roce_armed.pop(req["name"], None)

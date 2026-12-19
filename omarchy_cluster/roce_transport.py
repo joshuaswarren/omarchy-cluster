@@ -1163,24 +1163,36 @@ class RoceLink:
         sender starts: a flag that lands before the clear would be wiped and
         its chunk never consumed. The KV transport orders this with the
         arm/go handshake; WireGroup pairs call it on the receiver group
-        first."""
+        first. Idempotent for one transfer: recv_file skips the clear while
+        the link stays armed, and the armed state clears when the transfer
+        ends."""
+        if self.ring is None:
+            return  # legacy links clear their one flag word in recv_file
         self._recv_begin()
+        self._w_armed = True
 
     def _recv_windowed(self, dst_path, deadline_s=600.0, abort=None):
         if self.role != "receiver":
             raise RoceUnavailable("recv on a sender link")
-        self._recv_begin()
+        if not getattr(self, "_w_armed", False):
+            # not pre-armed: the clear must happen here, but a sender that
+            # already posted a flag can lose it to this clear - the KV
+            # transport calls recv_arm() before the arm POST to avoid that
+            self._recv_begin()
         deadline = time.monotonic() + deadline_s
         os.makedirs(os.path.dirname(dst_path) or ".", exist_ok=True)
         written = 0
-        with open(dst_path, "wb") as f:
-            def sink(payload, _seq):
-                nonlocal written
-                f.write(payload)
-                written += len(payload)
-            while (self._w_total is None
-                   or self._w_expect < self._w_total):
-                self._recv_step(sink, deadline, abort)
+        try:
+            with open(dst_path, "wb") as f:
+                def sink(payload, _seq):
+                    nonlocal written
+                    f.write(payload)
+                    written += len(payload)
+                while (self._w_total is None
+                       or self._w_expect < self._w_total):
+                    self._recv_step(sink, deadline, abort)
+        finally:
+            self._w_armed = False
         return written
 
 
@@ -1512,6 +1524,10 @@ def roce_kv_transport(route, src, dst, loader=None):
                                 local_ip=route.get("local_ip"))
                 state["shim"] = shim
                 state["link"] = link
+            # clear the ring's slot flags BEFORE the arm POST: the sender's
+            # QP only enters RTS inside the go handler, so no flag can land
+            # before this clear, and recv_file then skips the wipe
+            link.recv_arm()
             poller = threading.Thread(
                 target=lambda: poll_in(link, name, dst_kv, timeout, out,
                                        abort),

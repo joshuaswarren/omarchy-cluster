@@ -22,7 +22,8 @@ import os
 import struct
 import time
 
-from .roce_transport import RING_PAYLOAD, RING_WINDOW, RoceUnavailable
+from .roce_transport import (RING_MAX_WIRES, RING_PAYLOAD, RING_WINDOW,
+                             RoceUnavailable)
 
 
 class WireGroup:
@@ -31,6 +32,12 @@ class WireGroup:
     def __init__(self, links):
         if not links or len(links) > len({id(l) for l in links}):
             raise ValueError("wire links must be distinct and non-empty")
+        # the ring layout reserves flag and ack words for at most
+        # RING_MAX_WIRES wires; a fifth wire would write past the MR
+        if len(links) > RING_MAX_WIRES:
+            raise ValueError(
+                "WireGroup supports at most %d wires, got %d"
+                % (RING_MAX_WIRES, len(links)))
         roles = {l.role for l in links}
         if len(roles) != 1:
             raise ValueError("wire links must share one role")
@@ -112,8 +119,16 @@ class WireGroup:
             raise RoceUnavailable("recv on a sender group")
         deadline = time.monotonic() + deadline_s
         for link in self.links:
-            link._recv_begin()
+            if not getattr(link, "_w_armed", False):
+                link._recv_begin()
         os.makedirs(os.path.dirname(dst_path) or ".", exist_ok=True)
+        try:
+            return self._recv_into(dst_path, deadline, abort)
+        finally:
+            for link in self.links:
+                link._w_armed = False
+
+    def _recv_into(self, dst_path, deadline, abort):
         written = 0
         with open(dst_path, "wb") as f:
             def sink(payload, seq):
