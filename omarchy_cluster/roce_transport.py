@@ -872,6 +872,7 @@ class RoceLink:
         self.ack_off = self.buf_len - 8    # our tail: receiver writes it
         self.chunk = chunk_len(self.buf_len)
         self.gid_index = resolve_gid_index(shim, local_ip, gid_index)
+        self.last_ack_wait_s = None
         self.info = {"qp_num": shim.qp_num(), "psn": shim.psn(),
                      "gid": shim.gid(_PORT, self.gid_index), "rkey": shim.rkey(),
                      "vaddr": shim.vaddr(), "buf_len": shim.buf_len(),
@@ -907,6 +908,7 @@ class RoceLink:
         sent = 0
         seq = 0
         deadline = time.monotonic() + deadline_s
+        ack_wait_s = 0.0
         with open(path, "rb") as f:
             while True:
                 chunk = f.read(self.chunk)
@@ -935,6 +937,12 @@ class RoceLink:
                     if now > deadline:
                         raise RoceUnavailable("receiver ack timeout")
                     _spin_pause(now - t_wait)
+                ack_wait_s += time.monotonic() - t_wait
+        # per-chunk time between posting the commit flag and the peer's RDMA
+        # ack landing: for a one-chunk payload this is a real measured write
+        # round trip on the live path, which is what probe-time verification
+        # reports as the hop latency.
+        self.last_ack_wait_s = ack_wait_s
         return sent
 
     def recv_file(self, dst_path, deadline_s=600.0, abort=None):
