@@ -678,6 +678,10 @@ def _apply_tuned_chunk(args):
 def cmd_serve(args):
     if getattr(args, "prefill_chunk_from", None):
         _apply_tuned_chunk(args)
+    if getattr(args, "adaptive_concurrency", False):
+        os.environ["OMARCHY_ADAPTIVE_CONCURRENCY"] = "1"
+    if getattr(args, "no_prompt_prefix_hash", False):
+        os.environ["OMARCHY_PROMPT_PREFIX_HASH"] = "0"
     prev = os.path.expanduser("~/.local/state/omarchy-cluster/serve.json")
     if os.path.exists(prev):
         print("stopping previous serve state first")
@@ -1611,6 +1615,12 @@ def main(argv=None):
     p.add_argument("--max-concurrent", type=_at_least_one, default=4, metavar="N",
                    help="requests the gateway passes to the engine at once; more wait for a slot. llamacpp "
                         "batches them in its slots; the mlx ring runs one at a time (default %(default)s)")
+    p.add_argument("--adaptive-concurrency", action="store_true",
+                   help="gateway sizes concurrency by Little's-Law queued share and throughput elasticity "
+                        "(climb/step/trim over the same slots; Workbook #144)")
+    p.add_argument("--no-prompt-prefix-hash", action="store_true",
+                   help="gateway keeps prompt-prefix SHA-256 hashing in-process instead of the worker process "
+                        "(Workbook #144)")
     p.add_argument("--engine-port", type=int, default=8031)
     p.add_argument("--python-mac", default=None,
                    help="python with mlx on macOS ranks (default: each node's agent picks its own)")
