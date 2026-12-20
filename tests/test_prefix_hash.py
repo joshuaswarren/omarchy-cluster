@@ -1,0 +1,219 @@
+"""Workbook #144 host-path strip: out-of-process chained SHA-256 prompt-prefix hashing,
+chunked prefix lookup and run-length null blocks (INTELLECT-4 Appendix C.4)."""
+import hashlib
+import os
+import sys
+import threading
+import time
+import struct
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from omarchy_cluster import prefix_hash as ph
+
+
+def test_empty_prompt_digest_is_the_seed():
+    d = ph.prefix_digest(b"")
+    assert d.blocks == 0
+    assert d.digest == hashlib.sha256(ph.SEED).hexdigest()
+
+
+def test_chain_digests_matches_hand_chained_sha256():
+    data = b"a" * 10
+    got = ph.chain_digests(data, block=4)
+    assert len(got) == 3  # 4 + 4 + 2
+    prev = hashlib.sha256(ph.SEED).digest()
+    want = []
+    for chunk in (data[:4], data[4:8], data[8:]):
+        h = hashlib.sha256(prev)
+        h.update(struct.pack("<I", len(chunk)))
+        h.update(chunk)
+        prev = h.digest()
+        want.append(prev)
+    assert got == want
+
+
+def test_equal_prefixes_hash_equal_and_a_short_block_does_not_alias_a_long_one():
+    a = ph.chain_digests(b"x" * 128)
+    b = ph.chain_digests(b"x" * 128 + b"tail")
+    assert a == b[:len(a)]  # the shared prefix has the same chained digests
+    short = ph.chain_digests(b"x" * 4)
+    assert short[-1] != a[0]  # a 4-byte block is not the 64-byte block (length is hashed)
+
+
+def test_changed_byte_changes_every_later_digest():
+    a = ph.chain_digests(b"p" * 64 + b"A" * 64)
+    b = ph.chain_digests(b"p" * 64 + b"B" * 64)
+    assert a[0] == b[0]
+    assert a[1] != b[1]
+
+
+def test_elem_size_views_packed_token_ids():
+    ids = list(range(100))
+    raw = struct.pack("<%dI" % len(ids), *ids)
+    d = ph.prefix_digest(raw, elem_size=4, block=32)
+    assert d.blocks == 4  # 32+32+32+4 ids
+    assert len(d.digest) == 64
+
+
+def test_chain_digests_rejects_bad_sizes():
+    import pytest
+    with pytest.raises(ValueError):
+        ph.chain_digests(b"abc", elem_size=3)
+    with pytest.raises(ValueError):
+        ph.chain_digests(b"abc", block=0)
+    with pytest.raises(ValueError):
+        ph.chain_digests(b"abc", elem_size=4)  # 3 bytes is not a whole uint32
+
+
+def test_chunked_prefix_lookup_finds_the_longest_present_prefix():
+    present = set(range(37))  # blocks 0..36 cached
+    blocks = list(range(100))
+    calls = []
+
+    def contains(b):
+        calls.append(b)
+        return b in present
+
+    assert ph.chunked_prefix_lookup(blocks, contains, chunk=8) == 37
+    assert len(calls) < 20  # far fewer than 100: binary search over boundaries + one chunk scan
+    assert ph.chunked_prefix_lookup([], contains) == 0
+    assert ph.chunked_prefix_lookup(list(range(10)), lambda b: True) == 10
+    assert ph.chunked_prefix_lookup(list(range(10)), lambda b: False) == 0
+
+
+def test_chunked_prefix_lookup_matches_a_linear_scan_for_any_prefix():
+    for n in (1, 7, 16, 17, 64):
+        for cached in (0, 1, n // 2, n - 1, n):
+            present = set(range(cached))
+            got = ph.chunked_prefix_lookup(list(range(n)), present.__contains__, chunk=4)
+            assert got == cached
+
+
+def test_rle_null_blocks_round_trips():
+    ids = [0, 0, 0, 4, 5, 0, 0, 9, 0]
+    enc = ph.rle_null_blocks(ids)
+    assert enc == [(0, 3), 4, 5, (0, 2), 9, (0, 1)]
+    assert ph.expand_null_blocks(enc) == ids
+    assert ph.expand_null_blocks(ph.rle_null_blocks([0] * 34_000)) == [0] * 34_000
+    assert ph.rle_null_blocks([]) == []
+    try:
+        ph.expand_null_blocks([(1, 2)])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a run of a non-null id must be refused")
+
+
+def test_prefix_index_reports_reuse_and_evicts():
+    idx = ph.PrefixIndex(max_blocks=1000)
+    d = ph.chain_digests(b"q" * 256)  # 4 blocks
+    assert idx.observe(d) == 0
+    assert idx.observe(d) == 4
+    grown = d + ph.chain_digests(b"r" * 64, block=64)
+    # the longer prompt shares the first 4 blocks (chained, so the first four digests are equal)
+    assert idx.observe(list(d) + list(ph.chain_digests(b"r" * 64))) == 4
+    assert idx.requests == 3
+    snap = idx.snapshot()
+    assert snap["reused_blocks"] == 8 and snap["seen_blocks"] == 5
+
+
+def test_prefix_hasher_submits_out_of_process_and_matches_inline():
+    inline = ph.prefix_digest(b"hello " * 5000)
+    h = ph.PrefixHasher()
+    try:
+        fut = h.submit(b"hello " * 5000)
+        got = fut.result(timeout=30)
+        assert got.digest == inline.digest and got.blocks == inline.blocks
+        pid = h.stats()["worker_pid"]
+        assert pid and pid != os.getpid()  # the hash ran in a separate process
+        assert h.stats()["inline_fallbacks"] == 0
+    finally:
+        h.close()
+
+
+def test_prefix_hasher_keeps_order_across_many_prompts():
+    prompts = [b"p%d " % i * (i + 1) for i in range(20)]
+    h = ph.PrefixHasher()
+    try:
+        futs = [h.submit(p) for p in prompts]
+        for p, f in zip(prompts, futs):
+            assert f.result(timeout=30).digest == ph.prefix_digest(p).digest
+    finally:
+        h.close()
+
+
+def test_prefix_hasher_falls_back_inline_when_the_worker_dies():
+    h = ph.PrefixHasher()
+    try:
+        h.submit(b"seed").result(timeout=30)
+        proc = h._proc
+        assert proc is not None
+        proc.kill()
+        proc.wait(timeout=5)
+        got = h.submit(b"after-kill").result(timeout=30)
+        assert got.digest == ph.prefix_digest(b"after-kill").digest
+        stats = h.stats()
+        assert stats["inline_fallbacks"] == 1 and stats["restarts"] == 1
+        # the restarted worker serves the next request without another fallback
+        assert h.submit(b"next").result(timeout=30).digest == ph.prefix_digest(b"next").digest
+        assert h.stats()["inline_fallbacks"] == 1
+    finally:
+        h.close()
+
+
+def test_oversized_prompt_hashes_inline_without_touching_the_worker():
+    h = ph.PrefixHasher()
+    try:
+        data = b"z" * (ph.MAX_BYTES + 8)
+        got = h.submit(data).result(timeout=30)
+        assert got.digest == ph.prefix_digest(data).digest
+        assert h.stats()["inline_fallbacks"] == 1 and h.stats()["worker_pid"] is None
+    finally:
+        h.close()
+
+
+def test_prefix_tracker_collect_is_non_blocking_until_the_digest_is_ready():
+    class SlowHasher:
+        mode = "slow"
+
+        def __init__(self):
+            self.fut = None
+            self.gate = threading.Event()
+
+        def submit(self, data, *, elem_size=1, block=ph.BLOCK_ELEMS):
+            from concurrent.futures import Future
+            f = Future()
+            self.fut = f
+
+            def finish():
+                self.gate.wait(5)
+                f.set_result(ph.prefix_digest(data))
+            threading.Thread(target=finish, daemon=True).start()
+            return f
+
+        def stats(self):
+            return {"mode": "slow", "submitted": 0, "completed": 0, "inline_fallbacks": 0,
+                    "restarts": 0, "worker_pid": None}
+
+        def close(self):
+            pass
+
+    h = SlowHasher()
+    t = ph.PrefixTracker(hasher=h, index=ph.PrefixIndex())
+    fut = t.submit("the prompt")
+    assert t.collect(fut) is None  # pending: the request path never waits on the worker
+    h.gate.set()
+    fut.result(timeout=5)
+    info = t.collect(fut)
+    assert info["prompt_prefix_sha256"] == ph.prefix_digest(b"the prompt").digest16
+    assert info["prompt_blocks"] == 1 and info["prompt_reuse_blocks"] == 0
+    assert t.stats()["index"]["requests"] == 1
+
+
+def test_inline_hasher_satisfies_the_submit_contract():
+    h = ph.InlinePrefixHasher()
+    got = h.submit(b"abc").result(timeout=1)
+    assert got.digest == ph.prefix_digest(b"abc").digest
+    assert h.stats()["mode"] == "inline"
+    h.close()

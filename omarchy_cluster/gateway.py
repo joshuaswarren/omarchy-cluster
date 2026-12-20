@@ -20,7 +20,9 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import token as cluster_token
+from .concurrency import AdaptiveConcurrency
 from .handoff import HANDOFF_MODEL, HandoffError, HandoffRouter, stream_frames
+from .prefix_hash import PrefixTracker
 from .reasoning_lru import (
     ReasoningLRU,
     default_cache,
@@ -98,6 +100,12 @@ class Slots:
             self.held -= 1
             self._cond.notify_all()
 
+    @property
+    def waiting(self):
+        """Requests parked for a permit right now (the queued count an adaptive controller reads)."""
+        with self._cond:
+            return len(self._tickets)
+
     def resize(self, limit):
         with self._cond:
             self.limit = limit
@@ -109,6 +117,8 @@ class Gateway(BaseHTTPRequestHandler):
     handoff: HandoffRouter | None = None  # operator opt-in, selected by model id
     handoff_slots = Slots(MAX_CONCURRENT)  # a tier may itself use this gateway's engine
     reasoning_cache: ReasoningLRU | None = None  # set in serve()
+    prefix: PrefixTracker | None = None  # out-of-process prompt-prefix hashing, set in serve()
+    adaptive: AdaptiveConcurrency | None = None  # Little's-Law concurrency control, set in serve()
     max_concurrent = MAX_CONCURRENT
     slots = Slots(MAX_CONCURRENT)  # engine calls in flight at once
     queue_wait_s = QUEUE_WAIT_S  # how long a request waits for a slot before the 503
@@ -129,6 +139,13 @@ class Gateway(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _prefix_timing(self, fut):
+        """Prompt-prefix digest telemetry when the out-of-process hash caught up; {} while pending."""
+        if self.prefix is None or fut is None:
+            return {}
+        info = self.prefix.collect(fut)
+        return info or {}
 
     def _peer_is_local(self):
         return ipaddress.ip_address(self.client_address[0]).is_loopback
@@ -173,7 +190,7 @@ class Gateway(BaseHTTPRequestHandler):
         return sum(t for _, _, t in samples) / busy if busy > 0 else None
 
     @classmethod
-    def _record_rate(cls, admitted, tokens):
+    def _record_rate(cls, admitted, tokens, inflight=None):
         """Aggregate completion throughput over the last RATE_WINDOW completions on the
         gateway's own wall clock (per-request tok/s falls when streams share an engine,
         so it is the wrong gate signal). Above floor_tokps the configured k runs; at or
@@ -183,9 +200,23 @@ class Gateway(BaseHTTPRequestHandler):
         Serving at k=1 can only measure the k=1 rate, so it can never show that k>1 would
         clear the floor. After PROBE_AFTER completions below the floor with the gate off,
         the gate allows the configured k again and judges it on a fresh window: two
-        completions at k>1 that clear the floor keep it on, two that do not switch it off."""
+        completions at k>1 that clear the floor keep it on, two that do not switch it off.
+
+        With an adaptive controller attached (Workbook #144, Gateway.adaptive) the fixed
+        floor gate is replaced by the Little's-Law controller: this completion feeds its
+        turnover clock and one poll, where inflight is the units in flight including this
+        one and queued is the requests parked at the Slots gate."""
         with cls._count_lock:
-            cls._measured.append((admitted, time.perf_counter(), tokens))
+            finish = time.perf_counter()
+            cls._measured.append((admitted, finish, tokens))
+            if cls.adaptive is not None:
+                inflight = max(1, int(inflight if inflight is not None
+                                      else getattr(cls.slots, "held", 0) + 1))
+                queued = getattr(cls.slots, "waiting", 0)
+                cls.adaptive.record_completion(tokens, inflight)
+                cls.adaptive.observe(queued=queued, inflight=inflight, generated=tokens,
+                                     finished=1, latency=max(0.0, finish - admitted), now=finish)
+                return
             rate = cls._aggregate_rate(list(cls._measured))
             if rate is None:
                 return
@@ -215,7 +246,8 @@ class Gateway(BaseHTTPRequestHandler):
         if not self._authorized():
             return self._refuse()
         if self.path in ("/metrics", "/v1/metrics"):
-            body = prometheus_metrics(self.reasoning_cache).encode()
+            body = prometheus_metrics(self.reasoning_cache)
+            body = (body + adaptive_metrics(self.adaptive, self.prefix)).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -331,6 +363,11 @@ class Gateway(BaseHTTPRequestHandler):
         except (ValueError, TypeError, OverflowError) as e:
             return self._json(400, {"error": str(e)})
         data = json.dumps(payload).encode()
+        prefix_fut = None
+        if self.prefix is not None:
+            # Out-of-process hashing (Workbook #144): submit before admission so the digest
+            # computes off the request thread while the request waits for its slot.
+            prefix_fut = self.prefix.submit(_prompt_text(payload))
         rq = urllib.request.Request(self.engine + "/generate", data=data,
                                     headers={"Content-Type": "application/json"})
         slots = self.slots  # the gate resizes in place; release the object you acquired
@@ -366,7 +403,8 @@ class Gateway(BaseHTTPRequestHandler):
                         if item.get("error"):
                             body = json.dumps({"error": item["error"]})
                         else:
-                            self._record_rate(admitted, item.get("completion_tokens", 0))
+                            self._record_rate(admitted, item.get("completion_tokens", 0),
+                                              inflight=getattr(slots, "held", 0))
                             body = json.dumps({"id": "chatcmpl-omarchy-%d" % now, "created": now,
                                                "model": req.get("model", "omarchy-cluster"),
                                                "object": "chat.completion.chunk",
@@ -374,7 +412,8 @@ class Gateway(BaseHTTPRequestHandler):
                                                          "completion_tokens": item.get("completion_tokens", 0)},
                                                "timings": {"prefill_ms": item.get("prefill_ms"),
                                                            "decode_ms": item.get("decode_ms"),
-                                                           "tokens_per_s": item.get("tokps")}})
+                                                           "tokens_per_s": item.get("tokps"),
+                                                           **self._prefix_timing(prefix_fut)}})
                     self.wfile.write(("data: %s\n\n" % body).encode())
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
@@ -401,7 +440,8 @@ class Gateway(BaseHTTPRequestHandler):
             return self._json(400, {"error": res["error"]})
         if "error" in res:
             return self._json(502, {"error": "engine: %s" % res["error"]})
-        self._record_rate(admitted, res["completion_tokens"])
+        self._record_rate(admitted, res["completion_tokens"],
+                          inflight=getattr(self.slots, "held", 0) + 1)
         now = int(time.time())
         common = {
             "id": "chatcmpl-omarchy-%d" % now,
@@ -413,7 +453,8 @@ class Gateway(BaseHTTPRequestHandler):
             "timings": {"prefill_ms": res["prefill_ms"], "decode_ms": res["decode_ms"],
                         "tokens_per_s": res["tokps"],
                         **{k: res[k] for k in ("poll_ms", "step_ms", "expert_read") if k in res},
-                        **({"llama_server": res["raw_timings"]} if "raw_timings" in res else {})},
+                        **({"llama_server": res["raw_timings"]} if "raw_timings" in res else {}),
+                        **self._prefix_timing(prefix_fut)},
         }
         finish = res.get("finish_reason", "stop")
         if self.path == "/v1/chat/completions":
@@ -529,6 +570,56 @@ def _sampling(req):
     return {k: v for k, v in (("temperature", temperature), ("top_p", top_p), ("seed", seed)) if v is not None}
 
 
+def _prompt_text(payload):
+    """Append-only text for prompt-prefix hashing: the raw prompt, or every chat message's
+    role and content in order, so a growing conversation shares the prefix it shares with
+    the engine (Workbook #144, renderer prefix preservation)."""
+    prompt = payload.get("prompt")
+    if isinstance(prompt, str):
+        return prompt
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return ""
+    parts = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if not isinstance(content, str):
+            content = json.dumps(content, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
+        parts.append("%s\x00%s\n" % (m.get("role", ""), content))
+    return "".join(parts)
+
+
+def _prom_name(key):
+    """Prometheus metric name for a concurrency gauge key like ``concurrency/queued_share``."""
+    return "omarchy_gateway_" + key.replace("/", "_").replace("-", "_")
+
+
+def adaptive_metrics(adaptive, prefix=None):
+    """Prometheus text for the concurrency controller and the prompt-prefix hasher (empty when both off)."""
+    if adaptive is None and prefix is None:
+        return ""
+    lines = []
+    if adaptive is not None:
+        for key, value in adaptive.gauges().items():
+            name = _prom_name(key)
+            lines.append("# TYPE %s gauge" % name)
+            lines.append("%s %s" % (name, value))
+    if prefix is not None:
+        snap = prefix.index.snapshot()
+        for key in ("requests", "blocks", "reused_blocks", "seen_blocks"):
+            name = "omarchy_gateway_prompt_prefix_%s" % key
+            lines.append("# TYPE %s counter" % name)
+            lines.append("%s %d" % (name, snap[key]))
+        hstats = prefix.hasher.stats()
+        lines.append("# TYPE omarchy_gateway_prompt_hash_fallbacks_total counter")
+        lines.append("omarchy_gateway_prompt_hash_fallbacks_total %d" % hstats["inline_fallbacks"])
+        lines.append("# TYPE omarchy_gateway_prompt_hash_mode info")
+        lines.append('omarchy_gateway_prompt_hash_mode{mode="%s"} 1' % hstats["mode"])
+    return "\n".join(lines) + "\n"
+
+
 def serve(port=GATEWAY_PORT, engine="http://127.0.0.1:8031", max_concurrent=MAX_CONCURRENT,
           floor_tokps=CONCURRENCY_FLOOR_TOKPS, handoff_config=None):
     config = handoff_config or os.environ.get("OMARCHY_HANDOFF_CONFIG")
@@ -544,6 +635,18 @@ def serve(port=GATEWAY_PORT, engine="http://127.0.0.1:8031", max_concurrent=MAX_
     Gateway.handoff_slots = Slots(max_concurrent)
     Gateway._measured.clear()
     Gateway._off_count = 0
+    # Workbook #144: out-of-process prompt-prefix hashing on by default (lazy worker);
+    # OMARCHY_PROMPT_PREFIX_HASH=0 turns it off.
+    Gateway.prefix = PrefixTracker() if os.environ.get("OMARCHY_PROMPT_PREFIX_HASH", "1") != "0" else None
+    # Opt-in Little's-Law adaptive concurrency over the same Slots gate: replaces the fixed
+    # floor gate with a climb/step/trim controller. Off unless OMARCHY_ADAPTIVE_CONCURRENCY=1.
+    if os.environ.get("OMARCHY_ADAPTIVE_CONCURRENCY", "0") not in ("0", "", "false", "False"):
+        adaptive = AdaptiveConcurrency(max_cap=max_concurrent, min_cap=1, initial=max_concurrent,
+                                       clock=time.perf_counter)
+        adaptive.bind(set_limit=Gateway.slots.resize, get_inflight=lambda: Gateway.slots.held)
+        Gateway.adaptive = adaptive
+    else:
+        Gateway.adaptive = None
     srv = ThreadingHTTPServer(("0.0.0.0", port), Gateway)
     srv.daemon_threads = True
     print("omarchy-cluster gateway on :%d -> engine %s" % (port, Gateway.engine), flush=True)
@@ -560,11 +663,20 @@ def main(argv=None):
                     help="requests the gateway passes to the engine at once; more wait for a slot (default %(default)s)")
     ap.add_argument("--concurrency-floor-tokps", type=float, default=CONCURRENCY_FLOOR_TOKPS, metavar="TOKPS",
                     help="aggregate tok/s below which k>1 switches down to k=1 (default %(default)s = disabled)")
+    ap.add_argument("--adaptive-concurrency", action="store_true",
+                    help="size concurrency by Little's-Law queued share and throughput elasticity "
+                         "(climb/step/trim; replaces the floor gate; or OMARCHY_ADAPTIVE_CONCURRENCY=1)")
+    ap.add_argument("--no-prompt-prefix-hash", action="store_true",
+                    help="keep prompt-prefix SHA-256 hashing in-process (or OMARCHY_PROMPT_PREFIX_HASH=0)")
     args = ap.parse_args(argv)
     if args.max_concurrent < 1:
         ap.error("--max-concurrent must be at least 1")
     if args.concurrency_floor_tokps < 0:
         ap.error("--concurrency-floor-tokps must be >= 0")
+    if args.adaptive_concurrency:
+        os.environ["OMARCHY_ADAPTIVE_CONCURRENCY"] = "1"
+    if args.no_prompt_prefix_hash:
+        os.environ["OMARCHY_PROMPT_PREFIX_HASH"] = "0"
     serve(port=args.port, engine=args.engine, max_concurrent=args.max_concurrent,
           floor_tokps=args.concurrency_floor_tokps, handoff_config=args.handoff_config)
 
