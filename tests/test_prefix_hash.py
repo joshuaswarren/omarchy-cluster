@@ -313,6 +313,56 @@ def test_prefix_hasher_close_cancellation_during_drain_still_settles_later_items
         h.close()
 
 
+def test_prefix_hasher_close_notifies_waiters_for_futures_cancelled_while_parked():
+    # wB repro on #278: A in flight, B and C parked. B is cancelled BEFORE
+    # close() starts. B.done() is True yet B stays in CANCELLED, and
+    # concurrent.futures.wait() counts only FINISHED/CANCELLED_AND_NOTIFIED —
+    # close() must claim B so wait() settles, while A and C still complete.
+    import concurrent.futures
+
+    h = ph.PrefixHasher()
+    gate = threading.Event()
+    entered = threading.Event()
+    real_round_trip = h._round_trip
+    real_prefix_digest = ph.prefix_digest
+
+    def hold_first(data, elem_size, block):
+        if not entered.is_set():
+            entered.set()
+            gate.wait(10)
+        return real_round_trip(data, elem_size, block)
+
+    h._round_trip = hold_first
+    try:
+        first = h.submit(b"first prompt")
+        assert entered.wait(10), "the worker never entered the first round trip"
+        second = h.submit(b"second prompt")
+        third = h.submit(b"third prompt")
+        assert len(h._queue) == 2
+        assert second.cancel() is True  # parked: cancel wins over the claim
+
+        closer = threading.Thread(target=h.close)
+        closer.start()
+        deadline = time.monotonic() + 10
+        while len(h._queue) == 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(h._queue) == 0, "close() did not take the parked backlog"
+        gate.set()
+        closer.join(timeout=15)
+        assert not closer.is_alive()
+
+        done, not_done = concurrent.futures.wait([first, second, third], timeout=10)
+        assert not not_done, "a cancelled parked future stranded concurrent.futures.wait()"
+        assert second.cancelled()
+        assert first.result(timeout=1).digest == real_prefix_digest(b"first prompt").digest
+        assert third.result(timeout=1).digest == real_prefix_digest(b"third prompt").digest
+        assert h._queued_bytes == 0
+        assert h.inline_fallbacks == 1  # only the still-live parked item hashed inline
+    finally:
+        gate.set()
+        h.close()
+
+
 def test_prefix_hasher_close_one_failed_backlog_item_does_not_strand_the_rest():
     h = ph.PrefixHasher()
     gate = threading.Event()

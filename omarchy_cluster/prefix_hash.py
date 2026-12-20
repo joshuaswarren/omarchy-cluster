@@ -398,7 +398,17 @@ class PrefixHasher:
         # future before hashing: a concurrent cancel() must not win the race
         # and strand the rest of the backlog.
         for data, elem_size, block, fut in pending:
-            if fut.done() or not fut.set_running_or_notify_cancel():
+            if fut.done():
+                # A parked future cancelled by its caller is done() yet stays
+                # in CANCELLED, which concurrent.futures.wait() never reports
+                # finished — only FINISHED and CANCELLED_AND_NOTIFIED count.
+                # These futures are exclusively ours (no executor claims
+                # them), so claim them here: the False return only notifies
+                # waiters and there is nothing left to hash.
+                if fut.cancelled():
+                    fut.set_running_or_notify_cancel()
+                continue
+            if not fut.set_running_or_notify_cancel():
                 continue
             self.inline_fallbacks += 1
             try:
@@ -481,6 +491,12 @@ class PrefixHasher:
                     break
                 data, elem_size, block, fut = self._queue.popleft()
                 self._queued_bytes -= len(data)
+            # Same settlement rule as close(): a cancelled future must reach
+            # CANCELLED_AND_NOTIFIED for wait() callers, and claiming returns
+            # False there — no work to do. Once claimed the future is RUNNING
+            # so a cancel() during the round trip is refused, not a race.
+            if not fut.set_running_or_notify_cancel():
+                continue
             try:
                 result = self._round_trip(data, elem_size, block)
             except Exception:  # noqa: BLE001 - a dead or hung worker degrades to inline hashing
@@ -488,8 +504,7 @@ class PrefixHasher:
                 self.inline_fallbacks += 1
                 result = prefix_digest(data, elem_size, block)
             self.completed += 1
-            if not fut.done():
-                fut.set_result(result)
+            fut.set_result(result)
         self._stop_worker()
 
     def _restart_worker(self) -> None:
