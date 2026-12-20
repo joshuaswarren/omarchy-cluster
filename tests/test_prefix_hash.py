@@ -192,6 +192,51 @@ def test_prefix_hasher_falls_back_inline_when_the_worker_dies():
         h.close()
 
 
+def test_prefix_hasher_close_settles_a_backlog_behind_the_in_flight_request():
+    # wB repro on #278: submit A, submit B, start close(), release A. The worker
+    # loop used to break on _closed before draining _queue, so B stayed pending
+    # forever. Every accepted submit must have a result once close() returns.
+    h = ph.PrefixHasher()
+    gate = threading.Event()
+    entered = threading.Event()
+    real_round_trip = h._round_trip
+
+    def hold_first(data, elem_size, block):
+        if not entered.is_set():
+            entered.set()
+            gate.wait(10)
+        return real_round_trip(data, elem_size, block)
+
+    h._round_trip = hold_first
+    try:
+        first = h.submit(b"first prompt")
+        assert entered.wait(10), "the worker never entered the first round trip"
+        second = h.submit(b"second prompt")
+        third = h.submit(b"third prompt")
+        assert len(h._queue) == 2  # parked behind the in-flight request
+
+        closer = threading.Thread(target=h.close)
+        closer.start()
+        # close() takes the parked backlog and then waits on the in-flight item.
+        deadline = time.monotonic() + 10
+        while len(h._queue) == 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(h._queue) == 0, "close() did not take the parked backlog"
+        gate.set()
+        closer.join(timeout=15)
+        assert not closer.is_alive()
+
+        for data, fut in ((b"first prompt", first), (b"second prompt", second),
+                          (b"third prompt", third)):
+            assert fut.done(), "close() left an accepted future pending"
+            assert fut.result(timeout=1).digest == ph.prefix_digest(data).digest
+        assert h._queued_bytes == 0
+        assert h.inline_fallbacks == 2  # the two backlogged requests settled inline
+    finally:
+        gate.set()
+        h.close()
+
+
 def test_oversized_prompt_hashes_inline_without_touching_the_worker():
     h = ph.PrefixHasher()
     try:

@@ -319,8 +319,8 @@ class PrefixHasher:
     ``submit(data, elem_size=..., block=...)`` returns a Future; a single worker thread
     owns the slab and the pipe doorbell and talks to the worker subprocess, so the
     caller's thread never hashes inline. Requests larger than the slab (1 MiB of prompt
-    bytes or 32,768 blocks) and requests after a worker failure hash inline instead of
-    failing."""
+    bytes or 32,768 blocks), requests after a worker failure, and requests still parked
+    in the queue when ``close()`` runs hash inline instead of failing or hanging."""
 
     mode = "proc"
 
@@ -380,11 +380,25 @@ class PrefixHasher:
     def close(self) -> None:
         with self._cond:
             self._closed = True
+            # Take the parked backlog with the flag so no accepted submit is
+            # left behind the worker loop's exit: once _closed is set the loop
+            # breaks at its next wake, so anything still in _queue would keep a
+            # pending future forever (wB review, #278).
+            pending = list(self._queue)
+            self._queue.clear()
+            self._queued_bytes = 0
             self._cond.notify_all()
         thread, self._thread = self._thread, None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5)
         self._stop_worker()
+        # Settle the backlog inline (the same degrade path this class documents
+        # for an oversize request or a dead worker) instead of dropping it or
+        # raising at a caller whose submit() was already accepted.
+        for data, elem_size, block, fut in pending:
+            if not fut.done():
+                self.inline_fallbacks += 1
+                fut.set_result(prefix_digest(data, elem_size, block))
 
     # -- worker plumbing ---------------------------------------------------
     def _ensure_started(self) -> None:
