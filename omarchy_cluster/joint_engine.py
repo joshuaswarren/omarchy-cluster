@@ -468,31 +468,35 @@ def joint_generate(cfg, req, transport=None):
                     return base(name, src, dst, timeout)  # tools absent: TCP as before
     with _REQUEST_LOCK:
         res = _joint_generate_locked(cfg, req, transport)
-        for attempt in range(REPLAY_MAX):
-            down_url = _reload_url(res, cfg)
-            if down_url is None:
-                break
-            # Zero-drop reload (Workbook #144, INTELLECT-4 App C.3): a llama-server
-            # that went away mid-request gets a bounded /health wait, then the
-            # request replays the whole chain — prefill before decode on the new
-            # server generation, never a decode resumed onto stale slot state.
-            # wait_http is imported lazily: llamacpp_engine imports this module.
-            from .llamacpp_engine import wait_http
-            try:
-                wait_http(down_url + "/health",
-                          deadline_s=float(cfg.get("reload_wait_s", RELOAD_WAIT_S)))
-            except (TimeoutError, OSError) as e:
-                res["telemetry"]["errors"].append(
-                    {"phase": "reload-wait", "message": str(e)})
-                break
+    for attempt in range(REPLAY_MAX):
+        down_url = _reload_url(res, cfg)
+        if down_url is None:
+            break
+        # Zero-drop reload (Workbook #144, INTELLECT-4 App C.3): a llama-server
+        # that went away mid-request gets a bounded /health wait, then the
+        # request replays the whole chain — prefill before decode on the new
+        # server generation, never a decode resumed onto stale slot state.
+        # The health wait runs outside the request lock so one reloading
+        # server cannot stall every other queued request for reload_wait_s;
+        # only the replay's chain is exclusive. wait_http is imported lazily:
+        # llamacpp_engine imports this module.
+        from .llamacpp_engine import wait_http
+        try:
+            wait_http(down_url + "/health",
+                      deadline_s=float(cfg.get("reload_wait_s", RELOAD_WAIT_S)))
+        except (TimeoutError, OSError) as e:
+            res["telemetry"]["errors"].append(
+                {"phase": "reload-wait", "message": str(e)})
+            break
+        with _REQUEST_LOCK:
             replay = _joint_generate_locked(cfg, req, transport)
-            replay["telemetry"]["reload_replay"] = {
-                "attempt": attempt + 1,
-                "after_phase": res["telemetry"]["errors"][-1]["phase"],
-                "waited_on": down_url}
-            replay["telemetry"]["errors"] = res["telemetry"]["errors"] + replay["telemetry"]["errors"]
-            res = replay
-        return res
+        replay["telemetry"]["reload_replay"] = {
+            "attempt": attempt + 1,
+            "after_phase": res["telemetry"]["errors"][-1]["phase"],
+            "waited_on": down_url}
+        replay["telemetry"]["errors"] = res["telemetry"]["errors"] + replay["telemetry"]["errors"]
+        res = replay
+    return res
 
 
 def _reload_url(res, cfg):
