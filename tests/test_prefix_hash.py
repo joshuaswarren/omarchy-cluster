@@ -118,6 +118,36 @@ def test_prefix_index_reports_reuse_and_evicts():
     assert snap["reused_blocks"] == 8 and snap["seen_blocks"] == 5
 
 
+def test_prefix_index_eviction_never_reports_more_than_the_true_prefix():
+    # wB1 CHANGES repro: FIFO eviction must not split a digest chain, or the
+    # chunked lookup's monotonicity assumption over-reports reuse.
+    idx = ph.PrefixIndex(max_blocks=30, chunk=4)
+    prompt = ph.chain_digests(b"a" * (30 * 64))  # 30 chained digests
+    assert idx.observe(prompt) == 0
+    # One new digest pushes past max_blocks; eviction drops the chain's head
+    # and must drop the orphaned tail with it.
+    idx.observe(ph.chain_digests(b"f" * 64))
+    # The prompt's head was evicted, so true contiguous reuse is 0 — not 30.
+    assert idx.observe(prompt) == 0
+
+
+def test_prefix_hasher_queue_is_byte_bounded():
+    # Parked prompts are capped at MAX_QUEUED_BYTES; past it submit() hashes
+    # inline like the oversize path instead of growing the queue unboundedly.
+    h = ph.PrefixHasher()
+    old_cap = ph.MAX_QUEUED_BYTES
+    ph.MAX_QUEUED_BYTES = 10
+    try:
+        f = h.submit(b"a" * 40)  # 40 > 10 queued cap -> inline, worker never starts
+        assert f.done()
+        assert h.inline_fallbacks == 1
+        assert f.result().digest == ph.prefix_digest(b"a" * 40).digest
+        assert h.stats()["worker_pid"] is None
+    finally:
+        ph.MAX_QUEUED_BYTES = old_cap
+        h.close()
+
+
 def test_prefix_hasher_submits_out_of_process_and_matches_inline():
     inline = ph.prefix_digest(b"hello " * 5000)
     h = ph.PrefixHasher()

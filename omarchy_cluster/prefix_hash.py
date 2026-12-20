@@ -49,6 +49,7 @@ BLOCK_ELEMS = 64  # default block: 64 prompt bytes, or 64 token IDs with elem_si
 SEED = b"omarchy-cluster/prefix-hash/v1\x00"
 MAX_BYTES = 1 << 20  # 1 MiB prompt slab (the largest prompt a request hashes out of process)
 MAX_BLOCKS = 1 << 15  # 32,768 block digests per request (1 MiB digest area)
+MAX_QUEUED_BYTES = 8 << 20  # parked prompt bytes cap; past it submit() hashes inline like the oversize path
 WORKER_TIMEOUT_S = 30.0  # bounded wait on the worker's doorbell; a hung worker falls back inline
 _HDR = struct.Struct("<QQIIQ")  # n_bytes, n_blocks, elem_size, block_elems, compute_ns
 _HDR_SIZE = 64
@@ -77,6 +78,9 @@ class PrefixDigest:
 
 def _seed_digest() -> bytes:
     return hashlib.sha256(SEED).digest()
+
+
+_SEED_DIGEST = _seed_digest()
 
 
 def chain_digests(data: bytes, elem_size: int = 1, block: int = BLOCK_ELEMS) -> list:
@@ -184,7 +188,9 @@ class PrefixIndex:
 
     ``observe`` returns how many leading blocks of a prompt were already seen (chunked
     lookup), then records the prompt's blocks. Eviction is FIFO by block; when the
-    digest set passes ``max_blocks`` the oldest half is dropped."""
+    digest set passes ``max_blocks`` the oldest half is dropped, and any digest left
+    without its chain parent is dropped with it, so ``contains`` stays prefix-closed
+    and the chunked lookup's monotonicity assumption holds."""
 
     def __init__(self, max_blocks: int = 1 << 16, chunk: int = 16):
         if max_blocks < 1:
@@ -193,6 +199,7 @@ class PrefixIndex:
         self.chunk = int(chunk)
         self._seen = set()
         self._order = deque()
+        self._parent = {}  # digest -> the digest it was chained from (_SEED_DIGEST at block 0)
         self._lock = threading.Lock()
         self.requests = 0
         self.blocks_total = 0
@@ -205,10 +212,13 @@ class PrefixIndex:
             self.blocks_total += len(digests)
             reuse = chunked_prefix_lookup(digests, self._seen.__contains__, self.chunk)
             self.reused_blocks += reuse
+            prev = _SEED_DIGEST
             for d in digests:
                 if d not in self._seen:
                     self._seen.add(d)
                     self._order.append(d)
+                    self._parent[d] = prev
+                prev = d
             self._evict()
             return reuse
 
@@ -217,6 +227,25 @@ class PrefixIndex:
             for _ in range(max(1, len(self._order) // 2)):
                 old = self._order.popleft()
                 self._seen.discard(old)
+                self._parent.pop(old, None)
+            self._repair_closure()
+
+    def _repair_closure(self):
+        # _order is parent-before-child: a digest is appended only after its chain
+        # parent was already seen, so one pass drops every orphan a partial eviction
+        # created and leaves contains() prefix-closed for the chunked lookup.
+        kept = deque()
+        kept_set = set()
+        for d in self._order:
+            parent = self._parent.get(d, _SEED_DIGEST)
+            if parent == _SEED_DIGEST or parent in kept_set:
+                kept.append(d)
+                kept_set.add(d)
+        self._order = kept
+        self._seen = kept_set
+        for d in list(self._parent):
+            if d not in kept_set:
+                self._parent.pop(d, None)
 
     def __len__(self):
         return len(self._seen)
@@ -300,6 +329,7 @@ class PrefixHasher:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._queue: deque = deque()
+        self._queued_bytes = 0  # prompt bytes parked in _queue; capped by MAX_QUEUED_BYTES
         self._shm = None
         self._proc: subprocess.Popen | None = None
         self._req_w: int | None = None
@@ -325,13 +355,21 @@ class PrefixHasher:
             self.inline_fallbacks += 1
             fut.set_result(prefix_digest(data, elem_size, block))
             return fut
+        queued_out = False
         with self._cond:
             if self._closed:
                 raise RuntimeError("hasher is closed")
-            self.submitted += 1
-            self._ensure_started()
-            self._queue.append((data, elem_size, block, fut))
-            self._cond.notify_all()
+            if self._queued_bytes + len(data) > MAX_QUEUED_BYTES:
+                queued_out = True
+            else:
+                self.submitted += 1
+                self._ensure_started()
+                self._queue.append((data, elem_size, block, fut))
+                self._queued_bytes += len(data)
+                self._cond.notify_all()
+        if queued_out:
+            self.inline_fallbacks += 1
+            fut.set_result(prefix_digest(data, elem_size, block))
         return fut
 
     def stats(self) -> dict:
@@ -414,6 +452,7 @@ class PrefixHasher:
                 if self._closed:
                     break
                 data, elem_size, block, fut = self._queue.popleft()
+                self._queued_bytes -= len(data)
             try:
                 result = self._round_trip(data, elem_size, block)
             except Exception:  # noqa: BLE001 - a dead or hung worker degrades to inline hashing
