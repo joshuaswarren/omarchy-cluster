@@ -197,7 +197,11 @@ pipeline parallelism, and allreduce-style collectives for tensor parallelism.
 
 Environment switches: `--transport mlx-ring|auto|roce|tcp`,
 `OMARCHY_ROCE_NATIVE=0` to opt out of the native primitive,
-`OMARCHY_TCP_PIPELINED=0` for rollback or matched A/B runs.
+`OMARCHY_TCP_PIPELINED=0` for rollback or matched A/B runs,
+`OMARCHY_ROCE_WIRES=1..4` (default 2) for the KV hop's wire count — the
+arm/go handshake offers every opened link and a peer that answers with a
+`wires` list streams the slot file across a `WireGroup`; an older agent
+answers without the list and the hop collapses to one wire.
 
 Two limits worth knowing before you build on this:
 

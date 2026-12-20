@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import AGENT_VERSION
 from . import facts as facts_mod
+from . import roce_ring
 from . import roce_transport
 from . import tls
 from . import token as cluster_token
@@ -705,7 +706,7 @@ def build_sender_link(shim, buf_len, recv_info, sender_ip):
 
 class Handler(BaseHTTPRequestHandler):
     agent = None  # AgentState
-    roce_armed = {}  # name -> (shim, sender link, kv path, armed at)
+    roce_armed = {}  # name -> (sender shims, sender links, kv path, armed at)
     roce_recv = {}  # token -> (shim, receiver link, armed at): probe-verify receivers
     # HTTP/1.1 keep-alive: every response carries an explicit
     # Content-Length, so the roce control connection stays up across hops
@@ -724,8 +725,8 @@ class Handler(BaseHTTPRequestHandler):
             for name in list(cls.roce_armed):
                 entry = cls.roce_armed.get(name)
                 if entry and now - entry[3] > cls.ROCE_ARM_TTL:
-                    shim = cls.roce_armed.pop(name)[0]
-                    shim.close()
+                    for shim in cls.roce_armed.pop(name)[0]:
+                        shim.close()
             for token in list(cls.roce_recv):
                 entry = cls.roce_recv.get(token)
                 if entry and now - entry[2] > cls.ROCE_ARM_TTL:
@@ -919,41 +920,71 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "bad json"})
             try:
                 path = kv_file_path(req["name"])
-                recv_info = {k: req[k] for k in ("qp_num", "psn", "gid",
-                                                 "rkey", "vaddr", "buf_len",
-                                                 "path_mtu")}
-                # optional ring geometry (new peers only; an absent key keeps
-                # pre-ring peers on the stop-and-wait path)
-                recv_info["ring"] = req.get("ring")
-            except (KeyError, ValueError) as e:
+                # "wires" carries one receiver info per wire for a
+                # multi-wire hop; absent, the top-level fields arm a single
+                # link exactly as before (pre-multi-wire peers).
+                wire_reqs = req["wires"] if "wires" in req else [req]
+                if (not isinstance(wire_reqs, list) or not wire_reqs
+                        or len(wire_reqs) > roce_transport.RING_MAX_WIRES):
+                    raise ValueError(
+                        "wires must be a list of 1..%d receiver infos"
+                        % roce_transport.RING_MAX_WIRES)
+                recv_infos = []
+                for w in wire_reqs:
+                    info = {k: w[k] for k in ("qp_num", "psn", "gid",
+                                              "rkey", "vaddr", "buf_len",
+                                              "path_mtu")}
+                    # optional ring geometry (new peers only; an absent key
+                    # keeps pre-ring peers on the stop-and-wait path)
+                    info["ring"] = w.get("ring")
+                    recv_infos.append(info)
+            except (KeyError, TypeError, ValueError) as e:
                 return self._json(400, {"error": str(e)})
-            shim = roce_transport.load_shim()
-            if shim is None:
-                return self._json(503, {"error": "no RoCE shim on this host"})
+            shims, links = [], []
             try:
-                # parse before anything is registered: a bad buf_len must
-                # 400 without leaking the freshly loaded shim
-                buf_len = int(recv_info["buf_len"])
-                link = build_sender_link(shim, buf_len, recv_info,
-                                         req.get("sender_ip"))
+                for recv_info in recv_infos:
+                    shim = roce_transport.load_shim()
+                    if shim is None:
+                        break  # fewer shims than wires: arm what opened
+                    shims.append(shim)
+                    try:
+                        # parse before anything is registered: a bad buf_len
+                        # must 400 without leaking the freshly loaded shim
+                        buf_len = int(recv_info["buf_len"])
+                        links.append(build_sender_link(
+                            shim, buf_len, recv_info, req.get("sender_ip")))
+                    except BaseException:
+                        shim.close()
+                        shims.pop()
+                        raise
+                if not links:
+                    raise roce_transport.RoceUnavailable(
+                        "no RoCE shim on this host")
                 self.roce_reap()
                 with self.roce_lock:
                     old = self.roce_armed.pop(req["name"], None)
                     if old is not None:
-                        old[0].close()  # superseded same-name arm
+                        for old_shim in old[0]:
+                            old_shim.close()  # superseded same-name arm
                     import time as _t
-                    self.roce_armed[req["name"]] = (shim, link, path,
+                    self.roce_armed[req["name"]] = (shims, links, path,
                                                     _t.monotonic())
-                return self._json(200, {**link.info})
+                reply = dict(links[0].info)
+                if len(links) > 1 or "wires" in req:
+                    reply["wires"] = [link.info for link in links]
+                return self._json(200, reply)
             except roce_transport.RoceUnavailable as e:
-                shim.close()
+                for shim in shims:
+                    shim.close()
                 return self._json(503, {"error": str(e)})
             except OSError as e:
-                shim.close()
+                for shim in shims:
+                    shim.close()
                 return self._json(500, {"error": str(e)})
             except (KeyError, ValueError) as e:
                 # bad buf_len/ip fields: nothing registered may leak
-                shim.close()
+                for shim in shims:
+                    shim.close()
                 return self._json(400, {"error": str(e)})
         if self.path == "/v1/roce-go":
             try:
@@ -969,29 +1000,54 @@ class Handler(BaseHTTPRequestHandler):
                 with self.roce_lock:
                     armed = self.roce_armed.get(req["name"])
                     if armed is None:
-                        # a connected persistent link serves any name; the file
-                        # path comes from THIS request
-                        armed = next((e for e in self.roce_armed.values()
-                                      if getattr(e[1], "connected", False)), None)
+                        # a connected persistent link group serves any name;
+                        # the file path comes from THIS request
+                        armed = next(
+                            (e for e in self.roce_armed.values()
+                             if getattr(e[1][0], "connected", False)), None)
                         if armed is not None:
                             armed = (armed[0], armed[1],
                                      kv_file_path(req["name"]), armed[3])
                     if armed is None:
                         return self._json(404, {"error": "no armed link for %r"
                                                 % req["name"]})
-                    _shim, link, path, _armed_at = armed
-                    recv_info = {k: req[k] for k in ("qp_num", "psn", "gid",
-                                                     "rkey", "vaddr", "buf_len",
-                                                     "path_mtu")}
-                    recv_info["ring"] = req.get("ring")
-                    if not getattr(link, "connected", False):
-                        link.connect(recv_info)
-                    n = link.send_file(path, recv_info)
-                out = {"bytes": n, **link.info}
-                if link.last_ack_wait_s is not None:
-                    out["hop_us"] = round(link.last_ack_wait_s * 1e6, 1)
+                    _shims, links, path, _armed_at = armed
+                    wire_reqs = req["wires"] if "wires" in req else [req]
+                    if (not isinstance(wire_reqs, list)
+                            or len(wire_reqs) != len(links)):
+                        return self._json(
+                            400, {"error": "wires count does not match the "
+                                          "armed link count"})
+                    recv_infos = []
+                    for w in wire_reqs:
+                        info = {k: w[k] for k in ("qp_num", "psn", "gid",
+                                                  "rkey", "vaddr", "buf_len",
+                                                  "path_mtu")}
+                        info["ring"] = w.get("ring")
+                        recv_infos.append(info)
+                    if len(links) == 1:
+                        link = links[0]
+                        if not getattr(link, "connected", False):
+                            link.connect(recv_infos[0])
+                        n = link.send_file(path, recv_infos[0])
+                    else:
+                        # every wire connects first: WireGroup refuses a
+                        # non-windowed link, and a mixed ring pair fails the
+                        # hop to the caller's TCP fallback rather than
+                        # trickling a subset of the stream
+                        for link, info in zip(links, recv_infos):
+                            if not getattr(link, "connected", False):
+                                link.connect(info)
+                        n = roce_ring.WireGroup(links).send_file(path)
+                out = {"bytes": n, **links[0].info}
+                if len(links) == 1:
+                    if links[0].last_ack_wait_s is not None:
+                        out["hop_us"] = round(
+                            links[0].last_ack_wait_s * 1e6, 1)
+                else:
+                    out["wires"] = len(links)
                 return self._json(200, out)
-            except (KeyError, ValueError) as e:
+            except (KeyError, TypeError, ValueError) as e:
                 return self._json(400, {"error": str(e)})
             except roce_transport.RoceUnavailable as e:
                 return self._json(503, {"error": str(e)})

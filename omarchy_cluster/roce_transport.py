@@ -1487,6 +1487,47 @@ class RoceTensorChannel:
         self.shim.close()
 
 
+def _hop_wires():
+    """Wires per KV hop: OMARCHY_ROCE_WIRES, default 2, clamped to the ring
+    layout's RING_MAX_WIRES. A pre-multi-wire agent answers the arm without
+    a wires list and the hop collapses to one wire, so the default is safe
+    on a mixed fleet."""
+    try:
+        n = int(os.environ.get("OMARCHY_ROCE_WIRES", "2"))
+    except ValueError:
+        n = 2
+    return max(1, min(n, RING_MAX_WIRES))
+
+
+def _open_hop_entries(count, route, loader):
+    """(shim, receiver RoceLink) pairs for one hop, up to `count` wires.
+    A loader that cannot open another distinct context (None, or the same
+    shim twice - one context hosts one QP) simply yields fewer wires."""
+    entries = []
+    seen = set()
+    try:
+        for _ in range(count):
+            shim = (loader or load_shim)()
+            if shim is None or id(shim) in seen:
+                break
+            seen.add(id(shim))
+            try:
+                link = RoceLink(shim, "receiver", ring=True,
+                                path_mtu=route.get("path_mtu"),
+                                local_ip=route.get("local_ip"))
+            except BaseException:
+                shim.close()
+                raise
+            entries.append((shim, link))
+    except BaseException:
+        for shim, _link in entries:
+            shim.close()
+        raise
+    if not entries:
+        raise RoceUnavailable("no RoCE shim on this host")
+    return entries
+
+
 def roce_kv_transport(route, src, dst, loader=None):
     """The joint engine factory: a ``transport_kv``-compatible callable for
     the KV hop over RoCE, or None when this pair must stay on the HTTP path.
@@ -1496,41 +1537,38 @@ def roce_kv_transport(route, src, dst, loader=None):
         return None
     if not (hasattr(src, "ip") and hasattr(dst, "path")):
         return None  # only remote-agent -> local-dir hops use RoCE here
+    wires = _hop_wires()
 
     def transport(name, src_kv, dst_kv, timeout=600.0):
         """One hop over the per-transfer QP/MR lifecycle that survived 500
         live cross-host transfers. The CONTROL plane is what this respin
         keeps alive: _post_agent_json reuses one pinned TLS session per
-        agent instead of handshaking per POST."""
+        agent instead of handshaking per POST. Large hops can ride several
+        wires: the arm offers every opened link and a peer that answers
+        with a wires list gets a WireGroup stream; anything else collapses
+        to the first wire."""
         state = _HOP_STATE.setdefault((route.get("a_ip"), route.get("b_ip")), {})
-        shim = state.get("shim") or (loader or load_shim)()
-        if shim is None:
-            raise RoceUnavailable("no RoCE shim on this host")
+        entries = state.get("entries")
+        if entries is None:
+            # inside the try-equivalent: a failed ctor closes what opened
+            # and drops the half-built hop state, not leaks it
+            entries = _open_hop_entries(wires, route, loader)
+            state["entries"] = entries
+        group = bool(state.get("group"))
         t0 = time.monotonic()
         import threading
         out = {}
         abort = threading.Event()
         poller = None
         try:
-            # inside the try: a failed ctor (register/open) must close the
-            # shim and drop the half-built hop state, not leak it
-            link = state.get("link")
-            if link is None:
-                # ring=True: the receiver leads the negotiation - a pre-ring
-                # peer mirrors buf_len and stays stop-and-wait, a ring peer
-                # matches the geometry and both go windowed
-                link = RoceLink(shim, "receiver", ring=True,
-                                path_mtu=route.get("path_mtu"),
-                                local_ip=route.get("local_ip"))
-                state["shim"] = shim
-                state["link"] = link
-            # clear the ring's slot flags BEFORE the arm POST: the sender's
-            # QP only enters RTS inside the go handler, so no flag can land
-            # before this clear, and recv_file then skips the wipe
-            link.recv_arm()
+            # clear every wire's slot flags BEFORE the arm POST: the
+            # sender's QP only enters RTS inside the go handler, so no flag
+            # can land before this clear, and recv_file then skips the wipe
+            for _shim, link in entries:
+                link.recv_arm()
             poller = threading.Thread(
-                target=lambda: poll_in(link, name, dst_kv, timeout, out,
-                                       abort),
+                target=lambda: poll_in(entries if group else entries[0][1],
+                                       name, dst_kv, timeout, out, abort),
                 daemon=True)
             # 2-step arm+go: the sender's QP only enters RTS inside the go
             # handler - after this side has connected its own QP to RTR - so
@@ -1538,16 +1576,52 @@ def roce_kv_transport(route, src, dst, loader=None):
             route_ips = (route.get("a_ip"), route.get("b_ip"))
             sender_ip = (route_ips[0] if route.get("local_ip") == route_ips[1]
                          else route_ips[1])
-            if not link.connected:
-                arm = _post_agent_json(src_kv.ip, src_kv.port,
-                                       {"name": name, "sender_ip": sender_ip,
-                                        **link.info}, timeout)
-                link.connect(arm)
+            if not all(link.connected for _s, link in entries):
+                arm = _post_agent_json(
+                    src_kv.ip, src_kv.port,
+                    {"name": name, "sender_ip": sender_ip,
+                     **entries[0][1].info,
+                     **({"wires": [link.info for _s, link in entries]}
+                        if len(entries) > 1 else {})},
+                    timeout)
+                wire_reply = arm.get("wires")
+                if wire_reply is not None:
+                    # a multi-wire peer: it may have armed fewer wires than
+                    # offered (shim starvation) - truncate to its count
+                    if not isinstance(wire_reply, list) \
+                            or not wire_reply \
+                            or len(wire_reply) > len(entries):
+                        raise RoceUnavailable(
+                            "agent wires reply malformed")
+                    keep = len(wire_reply)
+                    for shim, _link in entries[keep:]:
+                        shim.close()
+                    entries = entries[:keep]
+                    state["entries"] = entries
+                    for (_shim, link), info in zip(entries, wire_reply):
+                        if not link.connected:
+                            link.connect(info)
+                    state["group"] = len(entries) > 1
+                    group = state["group"]
+                else:
+                    # a pre-multi-wire agent armed one link off the top-level
+                    # fields: close the wires it never heard about
+                    for shim, _link in entries[1:]:
+                        shim.close()
+                    entries = entries[:1]
+                    state["entries"] = entries
+                    state["group"] = False
+                    group = False
+                    if not entries[0][1].connected:
+                        entries[0][1].connect(arm)
             poller.start()
             try:
-                _post_agent_json(src_kv.ip, src_kv.port,
-                                 {"name": name, "go": True, **link.info},
-                                 timeout)
+                _post_agent_json(
+                    src_kv.ip, src_kv.port,
+                    {"name": name, "go": True, **entries[0][1].info,
+                     **({"wires": [link.info for _s, link in entries]}
+                        if group else {})},
+                    timeout)
             except BaseException:
                 abort.set()  # the poller must not outlive the failed hop
                 raise
@@ -1564,13 +1638,16 @@ def roce_kv_transport(route, src, dst, loader=None):
                 raise RoceUnavailable("receiver poll did not finish")
             result = {"bytes": out["n"],
                       "seconds": max(time.monotonic() - t0, 1e-6),
-                      "path": "rocev2"}
+                      "path": "rocev2",
+                      "wires": len(entries)}
         except RoceUnavailable:
-            shim.close()
+            for shim, _link in entries:
+                shim.close()
             _HOP_STATE.pop((route.get("a_ip"), route.get("b_ip")), None)
             raise
         except BaseException:
-            shim.close()
+            for shim, _link in entries:
+                shim.close()
             _HOP_STATE.pop((route.get("a_ip"), route.get("b_ip")), None)
             raise
         finally:
@@ -1578,10 +1655,16 @@ def roce_kv_transport(route, src, dst, loader=None):
                 poller.join(timeout + 5)
         return result
 
-    def poll_in(link, name, dst_kv, timeout, out, abort):
+    def poll_in(target, name, dst_kv, timeout, out, abort):
         try:
-            out["n"] = link.recv_file(
-                os.path.join(dst_kv.path, name), timeout, abort=abort)
+            if isinstance(target, list):
+                from . import roce_ring
+                links = [link for _shim, link in target]
+                out["n"] = roce_ring.WireGroup(links).recv_file(
+                    os.path.join(dst_kv.path, name), timeout, abort=abort)
+            else:
+                out["n"] = target.recv_file(
+                    os.path.join(dst_kv.path, name), timeout, abort=abort)
         except BaseException as e:  # surfaced on the joiner thread
             out["err"] = e
 

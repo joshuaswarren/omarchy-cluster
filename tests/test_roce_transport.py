@@ -18,7 +18,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from omarchy_cluster import agent, roce_transport, token as cluster_token
+from omarchy_cluster import agent, roce_ring, roce_transport, \
+    token as cluster_token
 
 TOKEN = "kv-token"
 
@@ -271,7 +272,8 @@ def test_agent_roce_go_never_sends_through_a_shim_the_reaper_closed(kv_agent, mo
             ReapBeforeThirdEntry.entries += 1
             if ReapBeforeThirdEntry.entries == 3:
                 for name in list(agent.Handler.roce_armed):
-                    agent.Handler.roce_armed.pop(name)[0].close()
+                    for shim in agent.Handler.roce_armed.pop(name)[0]:
+                        shim.close()
             return real_lock.__enter__()
 
         def __exit__(self, *exc):
@@ -584,14 +586,15 @@ def test_arm_supersedes_same_name_and_reaps_ttl(monkeypatch):
     s1 = roce_transport.FakeShim()
     s2 = roce_transport.FakeShim()
     # the arm endpoint's supersede path: pop the old, close it, store new
-    fresh["f"] = (s1, None, "/tmp/x", 0.0)
+    fresh["f"] = ([s1], [None], "/tmp/x", 0.0)
     old = fresh.pop("f")
-    fresh["f"] = (s2, None, "/tmp/x", 1.0)
-    old[0].close()
-    assert s1.closed and fresh["f"][0] is s2
+    fresh["f"] = ([s2], [None], "/tmp/x", 1.0)
+    for shim in old[0]:
+        shim.close()
+    assert s1.closed and fresh["f"][0] == [s2]
     # TTL reap
     s3 = roce_transport.FakeShim()
-    fresh["stale"] = (s3, None, "/tmp/y", 0.0)
+    fresh["stale"] = ([s3], [None], "/tmp/y", 0.0)
     agent_mod.Handler.roce_reap(now=agent_mod.Handler.ROCE_ARM_TTL + 1)
     assert "stale" not in fresh
     assert s3.closed
@@ -1469,3 +1472,295 @@ def test_tcp_tensor_channel_bf16_and_f16_match_roce_bit_for_bit(direct_threshold
 
 
 
+
+
+def _wire_pair(qp_base):
+    """One connected FakeShim sender/receiver pair for a ring wire."""
+    tx = roce_transport.FakeShim(qp=qp_base)
+    rx = roce_transport.FakeShim(qp=qp_base + 1)
+    tx.open()
+    rx.open()
+    tx.peer = rx
+    rx.peer = tx
+    return tx, rx
+
+
+def _rx_ring_link(rx):
+    return roce_transport.RoceLink(rx, "receiver", ring=True,
+                                   local_ip="169.254.162.106")
+
+
+def test_agent_roce_mwire_arm_go_streams_byte_exact(
+        kv_agent, monkeypatch, tmp_path):
+    """A wires arm builds one sender link per offered wire; go streams the
+    file across the WireGroup and each chunk lands at its absolute offset -
+    byte-exact even though the wires interleave the chunk order."""
+    url, kv_dir = kv_agent
+    payload = os.urandom(2 * roce_transport.RING_PAYLOAD + 100)
+    open(os.path.join(kv_dir, "slot.bin"), "wb").write(payload)
+    pairs = [_wire_pair(100 + 2 * k) for k in range(2)]
+    tx_shims = iter(tx for tx, _rx in pairs)
+    monkeypatch.setattr(roce_transport, "load_shim",
+                        lambda: next(tx_shims))
+    rx_links = [_rx_ring_link(rx) for _tx, rx in pairs]
+    arm = {"name": "slot.bin", "sender_ip": "169.254.162.106",
+           **rx_links[0].info,
+           "wires": [link.info for link in rx_links]}
+    with _post_roce(url, arm) as r:
+        reply = json.loads(r.read())
+    assert len(reply["wires"]) == 2
+    for link, info in zip(rx_links, reply["wires"]):
+        link.connect(info)
+    group = roce_ring.WireGroup(rx_links)
+    group.arm()
+    dst = tmp_path / "out.bin"
+    th = threading.Thread(target=group.recv_file,
+                          args=(str(dst), 30.0), daemon=True)
+    th.start()
+    go = {"name": "slot.bin", "go": True, **rx_links[0].info,
+          "wires": [link.info for link in rx_links]}
+    with _post_roce(url, go, path="/v1/roce-go") as r:
+        reply = json.loads(r.read())
+    th.join(30.0)
+    assert not th.is_alive()
+    assert reply["bytes"] == len(payload)
+    assert reply["wires"] == 2
+    assert dst.read_bytes() == payload
+    assert rx_links[0].wire_index == 0 and rx_links[1].wire_index == 1
+
+
+def test_agent_roce_arm_rejects_bad_wire_list(kv_agent, monkeypatch):
+    """The wires field is validated like every other arm field: a non-list
+    or an over-wide list is a 400 before any shim opens."""
+    url, kv_dir = kv_agent
+    open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"x")
+    rx = roce_transport.FakeShim(qp=50)
+    rx.open()
+    link = _rx_ring_link(rx)
+    base = {"name": "slot.bin", "sender_ip": "169.254.162.106",
+            **link.info}
+    for bad in ("nope", [link.info] * (roce_transport.RING_MAX_WIRES + 1),
+                []):
+        with pytest.raises(urllib.error.HTTPError) as e:
+            _post_roce(url, {**base, "wires": bad})
+        assert e.value.code == 400
+
+
+def test_agent_roce_arm_opens_fewer_wires_on_shim_starvation(
+        kv_agent, monkeypatch):
+    """A loader that yields one shim arms one wire even when offered more;
+    the reply's wires list carries exactly what was armed."""
+    url, kv_dir = kv_agent
+    open(os.path.join(kv_dir, "slot.bin"), "wb").write(b"x")
+    tx, rx0 = _wire_pair(200)
+    _tx1, rx1 = _wire_pair(202)
+    shims = iter([tx])
+    monkeypatch.setattr(roce_transport, "load_shim",
+                        lambda: next(shims, None))
+    rx_links = [_rx_ring_link(rx0), _rx_ring_link(rx1)]
+    arm = {"name": "slot.bin", "sender_ip": "169.254.162.106",
+           **rx_links[0].info,
+           "wires": [link.info for link in rx_links]}
+    with _post_roce(url, arm) as r:
+        reply = json.loads(r.read())
+    assert len(reply["wires"]) == 1
+
+
+def test_hop_wires_env_clamped(monkeypatch):
+    monkeypatch.delenv("OMARCHY_ROCE_WIRES", raising=False)
+    assert roce_transport._hop_wires() == 2
+    monkeypatch.setenv("OMARCHY_ROCE_WIRES", "9")
+    assert roce_transport._hop_wires() == roce_transport.RING_MAX_WIRES
+    monkeypatch.setenv("OMARCHY_ROCE_WIRES", "0")
+    assert roce_transport._hop_wires() == 1
+    monkeypatch.setenv("OMARCHY_ROCE_WIRES", "bogus")
+    assert roce_transport._hop_wires() == 2
+
+
+def test_open_hop_entries_dedupes_a_single_context_loader():
+    """A loader handing back the same shim twice cannot host two QPs; the
+    hop degrades to one wire instead of double-registering the context."""
+    shim = roce_transport.FakeShim(qp=300)
+    shim.open()
+    entries = roce_transport._open_hop_entries(
+        4, {"path_mtu": 1024, "local_ip": "169.254.162.106"},
+        lambda: shim)
+    try:
+        assert len(entries) == 1 and entries[0][0] is shim
+    finally:
+        shim.close()
+
+
+def _fake_multi_agent(monkeypatch, pairs, remote, collapse=False):
+    """A _post_agent_json stand-in for the arm+go KV sender. collapse=True
+    emulates a pre-multi-wire agent: it ignores the wires offer and answers
+    with the top-level link only."""
+    armed = {}
+
+    def fake_post(ip, port, p, timeout=600.0):
+        name = p["name"]
+        if p.get("go"):
+            entry = armed.get(name) or next(
+                (e for e in armed.values()
+                 if e["links"][0].connected), None)
+            if entry is None:
+                raise AssertionError("go without an armed link")
+            wires = p.get("wires")
+            if wires is not None:
+                assert len(wires) == len(entry["links"])
+                for link, info in zip(entry["links"], wires):
+                    if not link.connected:
+                        link.connect(info)
+                n = roce_ring.WireGroup(entry["links"]).send_file(
+                    str(remote / name))
+                return {"bytes": n, **entry["links"][0].info,
+                        "wires": len(entry["links"])}
+            link = entry["links"][0]
+            if not link.connected:
+                link.connect(p)
+            n = link.send_file(str(remote / name), p)
+            return {"bytes": n, **link.info}
+        wire_reqs = p.get("wires") or [p]
+        links = []
+        for w in ([] if collapse else wire_reqs):
+            tx = pairs[len(links)][0]
+            links.append(roce_transport.RoceLink(
+                tx, "sender", ring=True,
+                path_mtu=w.get("path_mtu"),
+                local_ip="169.254.162.115"))
+        if not links:
+            tx = pairs[0][0]
+            links.append(roce_transport.RoceLink(
+                tx, "sender", ring=True,
+                path_mtu=p.get("path_mtu"),
+                local_ip="169.254.162.115"))
+        armed[name] = {"links": links}
+        if collapse or len(links) == 1:
+            return dict(links[0].info)
+        return {"wires": [link.info for link in links]}
+
+    monkeypatch.setattr(roce_transport, "_post_agent_json", fake_post)
+
+
+def _hop_route():
+    return {"a_ip": "169.254.162.115", "b_ip": "169.254.162.106",
+            "path_mtu": 1024, "local_ip": "169.254.162.106",
+            "rdma_capable": True, "latency_us": 7.0}
+
+
+def test_kv_transport_rides_multiple_wires_when_the_agent_offers_them(
+        monkeypatch, tmp_path):
+    """The receiver opens OMARCHY_ROCE_WIRES links, offers them all in the
+    arm, and a peer answering with a wires list gets the WireGroup stream;
+    keep-armed reuse then serves the next hop without a second arm."""
+    roce_transport._HOP_STATE.clear()
+    pairs = [_wire_pair(400 + 2 * k) for k in range(2)]
+    rx_shims = iter(rx for _tx, rx in pairs)
+    monkeypatch.setattr(roce_transport, "load_shim",
+                        lambda: next(rx_shims, None))
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    payload = os.urandom(2 * roce_transport.RING_PAYLOAD + 64)
+    (remote / "slot.bin").write_bytes(payload)
+    (remote / "b.bin").write_bytes(b"second-hop")
+    _fake_multi_agent(monkeypatch, pairs, remote)
+    route = _hop_route()
+    src_kv = SimpleNamespace(ip="10.0.0.1", port=8030)
+    dst_kv = SimpleNamespace(path=str(dst))
+    tr = roce_transport.roce_kv_transport(route, src_kv, dst_kv)
+    assert tr is not None
+    r = tr("slot.bin", src_kv, dst_kv, timeout=30.0)
+    assert r["path"] == "rocev2" and r["wires"] == 2
+    assert (dst / "slot.bin").read_bytes() == payload
+    state = roce_transport._HOP_STATE[(route["a_ip"], route["b_ip"])]
+    assert state["group"] is True and len(state["entries"]) == 2
+    # keep-armed: the second hop posts go directly, no arm, still 2 wires
+    r2 = tr("b.bin", src_kv, dst_kv, timeout=30.0)
+    assert r2["wires"] == 2
+    assert (dst / "b.bin").read_bytes() == b"second-hop"
+
+
+def test_kv_transport_collapses_to_one_wire_for_a_pre_mwire_agent(
+        monkeypatch, tmp_path):
+    """An agent that answers the arm without a wires list armed only the
+    top-level link: the receiver closes the extra wires and the hop runs
+    single-wire exactly as before."""
+    roce_transport._HOP_STATE.clear()
+    pairs = [_wire_pair(500 + 2 * k) for k in range(2)]
+    rx_shims = iter(rx for _tx, rx in pairs)
+    monkeypatch.setattr(roce_transport, "load_shim",
+                        lambda: next(rx_shims, None))
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    payload = os.urandom(roce_transport.RING_PAYLOAD + 7)
+    (remote / "slot.bin").write_bytes(payload)
+    _fake_multi_agent(monkeypatch, pairs, remote, collapse=True)
+    route = _hop_route()
+    src_kv = SimpleNamespace(ip="10.0.0.1", port=8030)
+    dst_kv = SimpleNamespace(path=str(dst))
+    tr = roce_transport.roce_kv_transport(route, src_kv, dst_kv)
+    r = tr("slot.bin", src_kv, dst_kv, timeout=30.0)
+    assert r["wires"] == 1
+    assert (dst / "slot.bin").read_bytes() == payload
+    assert pairs[1][1].closed  # the wire the agent never armed
+
+
+def test_kv_transport_truncates_to_a_shorter_agent_arm(
+        monkeypatch, tmp_path):
+    """An agent that arms fewer wires than offered (shim starvation) gets
+    its wires list truncated to the armed count; the hop still streams."""
+    roce_transport._HOP_STATE.clear()
+    pairs = [_wire_pair(600 + 2 * k) for k in range(2)]
+    rx_shims = iter(rx for _tx, rx in pairs)
+    monkeypatch.setattr(roce_transport, "load_shim",
+                        lambda: next(rx_shims, None))
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    payload = os.urandom(roce_transport.RING_PAYLOAD + 11)
+    (remote / "slot.bin").write_bytes(payload)
+
+    armed = {}
+
+    def fake_post(ip, port, p, timeout=600.0):
+        name = p["name"]
+        if p.get("go"):
+            entry = armed[name]
+            wires = p.get("wires")
+            if wires is not None:
+                assert len(wires) == len(entry["links"])
+                for link, info in zip(entry["links"], wires):
+                    if not link.connected:
+                        link.connect(info)
+                n = roce_ring.WireGroup(entry["links"]).send_file(
+                    str(remote / name))
+                return {"bytes": n, **entry["links"][0].info,
+                        "wires": len(entry["links"])}
+            link = entry["links"][0]
+            if not link.connected:
+                link.connect(p)
+            n = link.send_file(str(remote / name), p)
+            return {"bytes": n, **link.info}
+        # arm only the FIRST offered wire - the agent's shim pool is short
+        w = (p.get("wires") or [p])[0]
+        tx = pairs[0][0]
+        link = roce_transport.RoceLink(
+            tx, "sender", ring=True, path_mtu=w.get("path_mtu"),
+            local_ip="169.254.162.115")
+        armed[name] = {"links": [link]}
+        return {"wires": [link.info]}
+
+    monkeypatch.setattr(roce_transport, "_post_agent_json", fake_post)
+    route = _hop_route()
+    src_kv = SimpleNamespace(ip="10.0.0.1", port=8030)
+    dst_kv = SimpleNamespace(path=str(dst))
+    tr = roce_transport.roce_kv_transport(route, src_kv, dst_kv)
+    r = tr("slot.bin", src_kv, dst_kv, timeout=30.0)
+    assert r["wires"] == 1
+    assert (dst / "slot.bin").read_bytes() == payload
+    assert pairs[1][1].closed
