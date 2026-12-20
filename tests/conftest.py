@@ -27,7 +27,8 @@ class FakeLlama:
     restore reads it back the same way the real endpoints do."""
 
     def __init__(self, slot_dir, text="decoded text", prompt_n=8192, predicted_n=64,
-                 predicted_per_second=12.5, fail_completion=None, fail_slots=None):
+                 predicted_per_second=12.5, fail_completion=None, fail_slots=None,
+                 drop=None):
         self.slot_dir = slot_dir
         self.text = text
         self.prompt_n = prompt_n
@@ -35,6 +36,9 @@ class FakeLlama:
         self.predicted_per_second = predicted_per_second
         self.fail_completion = fail_completion
         self.fail_slots = fail_slots or {}
+        # connection-level drops (a reload signature): {"completion": n, "slots": n, "health": n}
+        # — the first n matching requests get their socket closed with no reply
+        self.drop = dict(drop or {})
         self.kv_bytes = b"KV-BYTES-%d" % prompt_n  # what save writes; tests may size it up
         self.requests = []  # (path, parsed body) for assertions
         self.events = []  # ordered phase log: "completion", "save", "restore", "tokenize"
@@ -53,8 +57,18 @@ def _handler(fake):
             self.end_headers()
             self.wfile.write(body)
 
+        def _drop(self, kind):
+            """Close the socket without a reply (a connection-level reload signature)."""
+            if fake.drop.get(kind, 0) > 0:
+                fake.drop[kind] -= 1
+                self.connection.close()
+                return True
+            return False
+
         def do_GET(self):
             if self.path == "/health":
+                if self._drop("health"):
+                    return
                 return self._reply(200, {"status": "ok"})
             return self._reply(404, {"error": "not found"})
 
@@ -67,6 +81,8 @@ def _handler(fake):
             fake.requests.append((self.path, req))
             parsed = urlparse(self.path)
             if parsed.path == "/completion":
+                if self._drop("completion"):
+                    return
                 if fake.fail_completion:
                     return self._reply(fake.fail_completion, {"error": "boom"})
                 fake.events.append("completion")
@@ -78,6 +94,8 @@ def _handler(fake):
                                 "predicted_n": fake.predicted_n, "predicted_ms": 5000.0,
                                 "predicted_per_second": fake.predicted_per_second}})
             if parsed.path.startswith("/slots/"):
+                if self._drop("slots"):
+                    return
                 action = parse_qs(parsed.query).get("action", [""])[0]
                 if fake.fail_slots.get(action):
                     return self._reply(fake.fail_slots[action], {"error": "slots disabled"})
@@ -115,9 +133,11 @@ def _handler(fake):
 
 @pytest.fixture
 def llama_pair(tmp_path):
-    """Two fake llama-servers with their own slot dirs. Yields (prefill, decode)."""
+    """Two fake llama-servers with their own slot dirs. Yields (prefill, decode).
+    The decode fake reports prompt_n=1: its restored slot serves the whole
+    prompt, so the real server would evaluate only the boundary token."""
     prefill = FakeLlama(str(tmp_path / "pf"))
-    decode = FakeLlama(str(tmp_path / "dec"))
+    decode = FakeLlama(str(tmp_path / "dec"), prompt_n=1)
     servers = []
     for fake in (prefill, decode):
         os.makedirs(fake.slot_dir)

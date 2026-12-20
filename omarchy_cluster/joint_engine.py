@@ -19,6 +19,18 @@ interleave save/restore on the same slot file. Both servers need the same model
 and context, and exclusive use of the configured slot — run them `-np 1` or keep
 other clients off that slot.
 
+Reload invariant (Workbook #144): a request is never dropped because a
+llama-server reloaded mid-handoff. A connection-level phase failure — refused,
+reset, silent close — waits a bounded time for that side's /health, then
+replays the whole chain once: prefill always precedes decode on the new server
+generation, so a request never resumes decode onto a stale or empty slot. An
+HTTP refusal is a live server answering, not a reload, and fails as before.
+After decode, `telemetry.prefill_before_decode` records the check itself:
+"held" when the decode server evaluated only boundary tokens (the restored KV
+served the prompt), "violated" when it re-prefilled a real share (llama.cpp
+keeps the reply correct either way; the flag is how a silent degradation
+shows), "unchecked" when the timings do not say.
+
 Every request replies with `telemetry`: the card's eight metrics — token digest,
 TTFT, decode tok/s, total time, per-node memory, errors, LAN throughput for the
 KV hop, and power (null: no agent power probe exists yet; sample out of band).
@@ -44,6 +56,10 @@ from . import agent, client, facts, roce_transport, tract
 KV_DIR = os.path.expanduser("~/.local/state/omarchy-cluster/kv")
 PREFILL_N_PREDICT = 1  # warm the slot; this one token is dropped by prefix reuse on decode
 _CHUNK = 1 << 20
+RELOAD_WAIT_S = 120.0  # bounded /health wait for a llama-server that dropped mid-request (a reload)
+REPLAY_MAX = 1         # a request replays the prefill -> decode chain at most once
+PREFILL_BOUNDARY = 4   # decode may evaluate this many boundary tokens itself
+PREFILL_TAIL = 10      #   plus up to 1/10th of the prompt before the restore counts as missed
 
 _REQUEST_LOCK = threading.Lock()
 
@@ -99,9 +115,15 @@ def _tract_region(path, node_id):
 
 
 class JointError(Exception):
-    def __init__(self, phase, message):
+    def __init__(self, phase, message, down=False, url=None):
         super().__init__(message)
         self.phase = phase
+        # down marks a connection-level failure (refused, reset, silent close,
+        # timeout): the server went away mid-request — a reload signature. An
+        # HTTP reply means the server is alive and refused; that is not a
+        # reload and does not earn a replay.
+        self.down = down
+        self.url = url
 
 
 def _post(url, payload, timeout=600):
@@ -115,9 +137,9 @@ def _post(url, payload, timeout=600):
             detail = json.loads(e.read()).get("error") or e.read().decode(errors="replace")
         except (ValueError, OSError):
             detail = str(e)
-        raise JointError(url, "%s: %s" % (e.code, detail)) from None
+        raise JointError(url, "%s: %s" % (e.code, detail), url=url) from None
     except OSError as e:
-        raise JointError(url, str(e)) from None
+        raise JointError(url, str(e), down=True, url=url) from None
 
 
 class _HashingReader:
@@ -445,7 +467,55 @@ def joint_generate(cfg, req, transport=None):
                 except roce_transport.RoceUnavailable:
                     return base(name, src, dst, timeout)  # tools absent: TCP as before
     with _REQUEST_LOCK:
-        return _joint_generate_locked(cfg, req, transport)
+        res = _joint_generate_locked(cfg, req, transport)
+    for attempt in range(REPLAY_MAX):
+        down_url = _reload_url(res, cfg)
+        if down_url is None:
+            break
+        # Zero-drop reload (Workbook #144, INTELLECT-4 App C.3): a llama-server
+        # that went away mid-request gets a bounded /health wait, then the
+        # request replays the whole chain — prefill before decode on the new
+        # server generation, never a decode resumed onto stale slot state.
+        # The health wait runs outside the request lock so one reloading
+        # server cannot stall every other queued request for reload_wait_s;
+        # only the replay's chain is exclusive. wait_http is imported lazily:
+        # llamacpp_engine imports this module.
+        from .llamacpp_engine import wait_http
+        try:
+            wait_http(down_url + "/health",
+                      deadline_s=float(cfg.get("reload_wait_s", RELOAD_WAIT_S)))
+        except (TimeoutError, OSError) as e:
+            res["telemetry"]["errors"].append(
+                {"phase": "reload-wait", "message": str(e)})
+            break
+        with _REQUEST_LOCK:
+            replay = _joint_generate_locked(cfg, req, transport)
+        replay["telemetry"]["reload_replay"] = {
+            "attempt": attempt + 1,
+            "after_phase": res["telemetry"]["errors"][-1]["phase"],
+            "waited_on": down_url}
+        replay["telemetry"]["errors"] = res["telemetry"]["errors"] + replay["telemetry"]["errors"]
+        res = replay
+    return res
+
+
+def _reload_url(res, cfg):
+    """The llama-server base url whose connection-level drop ended a failed
+    attempt — the reload signature — or None when the failure is an HTTP
+    refusal, a local/agent problem, or the request simply succeeded."""
+    if "error" not in res:
+        return None
+    errs = (res.get("telemetry") or {}).get("errors") or []
+    if not errs:
+        return None
+    last = errs[-1]
+    url = last.get("url")
+    if not last.get("down") or not url:
+        return None
+    for side in (cfg["prefill_url"], cfg["decode_url"]):
+        if url == side or url.startswith(side + "/"):
+            return side
+    return None
 
 
 def _check_kv_visible(kv, name, sent, tel):
@@ -482,7 +552,8 @@ def _joint_generate_locked(cfg, req, transport):
             try:
                 prompt = _post(cfg["decode_url"] + "/apply-template", {"messages": req["messages"]})["prompt"]
             except (JointError, KeyError, TypeError) as e:
-                raise JointError("template", "the decode llama-server could not apply its chat template: %s" % e)
+                raise JointError("template", "the decode llama-server could not apply its chat template: %s" % e,
+                                 down=getattr(e, "down", False), url=getattr(e, "url", None))
         # Phase 1 — prefill on the prefill server (one token warms the slot).
         pf = _post(cfg["prefill_url"] + "/completion",
                    {"prompt": prompt, "n_predict": PREFILL_N_PREDICT, "id_slot": slot,
@@ -500,7 +571,8 @@ def _joint_generate_locked(cfg, req, transport):
                           {"filename": kv_name})
         except JointError as e:
             raise JointError("save", "%s (the prefill llama-server needs "
-                                     "--slot-save-path for slot save/restore)" % e)
+                                     "--slot-save-path for slot save/restore)" % e,
+                             down=e.down, url=e.url)
         if saved.get("error"):
             raise JointError("save", str(saved["error"]))
         tel["kv_bytes"] = int(saved.get("n_written", 0))
@@ -527,7 +599,8 @@ def _joint_generate_locked(cfg, req, transport):
                              {"filename": kv_name})
         except JointError as e:
             raise JointError("restore", "%s (the decode llama-server needs "
-                                        "--slot-save-path for slot save/restore)" % e)
+                                        "--slot-save-path for slot save/restore)" % e,
+                             down=e.down, url=e.url)
         if restored.get("error"):
             raise JointError("restore", str(restored["error"]))
         tel["phases"]["restore_ms"] = float((restored.get("timings") or {}).get("restore_ms", 0.0))
@@ -542,7 +615,20 @@ def _joint_generate_locked(cfg, req, transport):
             raise JointError("decode", str(dec["error"]))
         dt = dec.get("timings") or {}
         tel["phases"]["decode_ms"] = float(dt.get("predicted_ms", 0.0))
-        tel["phases"]["decode_prompt_n"] = int(dt.get("prompt_n", 0))
+        decode_prompt_n_raw = dt.get("prompt_n")
+        tel["phases"]["decode_prompt_n"] = int(decode_prompt_n_raw or 0)
+        # prefill-before-decode: the restored slot must serve the prompt, so a
+        # working handoff leaves the decode server only the boundary token(s)
+        # to evaluate. Evaluating a real share means the restore did not hold
+        # (a decode-server reload between restore and decode wipes slot
+        # memory). llama.cpp re-prefilled internally, so the reply is still
+        # correct — the marker records the break instead of failing or
+        # silently paying for a second handoff.
+        prefill_n = tel["phases"]["prefill_eval_n"]
+        tel["prefill_before_decode"] = (
+            ("held" if tel["phases"]["decode_prompt_n"] <= max(PREFILL_BOUNDARY, prefill_n // PREFILL_TAIL)
+             else "violated")
+            if prefill_n and decode_prompt_n_raw is not None else "unchecked")
         tokps = dt.get("predicted_per_second")
         tel["decode_tokps"] = float(tokps) if tokps is not None else None
         text = dec.get("content") or ""
@@ -554,7 +640,12 @@ def _joint_generate_locked(cfg, req, transport):
             tel["token_ids_sha256"] = hashlib.sha256(
                 json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
         except JointError as e:
-            tel["errors"].append({"phase": "tokenize", "message": str(e)})
+            entry = {"phase": "tokenize", "message": str(e)}
+            if e.down:
+                entry["down"] = True
+                if e.url:
+                    entry["url"] = e.url
+            tel["errors"].append(entry)
         for side in ("prefill", "decode"):
             probe = (cfg.get("probes") or {}).get(side)
             if probe is not None:
@@ -574,7 +665,12 @@ def _joint_generate_locked(cfg, req, transport):
                 "tokps": tel["decode_tokps"] or 0.0, "finish_reason": finish,
                 "telemetry": tel}
     except JointError as e:
-        tel["errors"].append({"phase": e.phase, "message": str(e)})
+        entry = {"phase": e.phase, "message": str(e)}
+        if e.down:
+            entry["down"] = True
+            if e.url:
+                entry["url"] = e.url
+        tel["errors"].append(entry)
         tel["total_s"] = round(time.perf_counter() - t0, 3)
         return {"error": str(e), "telemetry": tel}
 
