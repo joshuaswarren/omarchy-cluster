@@ -42,7 +42,7 @@ import sys
 import threading
 import time
 from collections import deque
-from concurrent.futures import Future
+from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass
 
 BLOCK_ELEMS = 64  # default block: 64 prompt bytes, or 64 token IDs with elem_size=4
@@ -394,11 +394,25 @@ class PrefixHasher:
         self._stop_worker()
         # Settle the backlog inline (the same degrade path this class documents
         # for an oversize request or a dead worker) instead of dropping it or
-        # raising at a caller whose submit() was already accepted.
+        # raising at a caller whose submit() was already accepted. Claim each
+        # future before hashing: a concurrent cancel() must not win the race
+        # and strand the rest of the backlog.
         for data, elem_size, block, fut in pending:
-            if not fut.done():
-                self.inline_fallbacks += 1
-                fut.set_result(prefix_digest(data, elem_size, block))
+            if fut.done() or not fut.set_running_or_notify_cancel():
+                continue
+            self.inline_fallbacks += 1
+            try:
+                result = prefix_digest(data, elem_size, block)
+            except Exception as exc:  # noqa: BLE001 - one bad parked item must not strand the rest
+                try:
+                    fut.set_exception(exc)
+                except InvalidStateError:
+                    pass
+                continue
+            try:
+                fut.set_result(result)
+            except InvalidStateError:
+                pass
 
     # -- worker plumbing ---------------------------------------------------
     def _ensure_started(self) -> None:

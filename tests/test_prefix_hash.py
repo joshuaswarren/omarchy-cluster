@@ -7,6 +7,8 @@ import threading
 import time
 import struct
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from omarchy_cluster import prefix_hash as ph
@@ -234,6 +236,135 @@ def test_prefix_hasher_close_settles_a_backlog_behind_the_in_flight_request():
         assert h.inline_fallbacks == 2  # the two backlogged requests settled inline
     finally:
         gate.set()
+        h.close()
+
+
+def test_prefix_hasher_close_cancellation_during_drain_still_settles_later_items():
+    # wB repro on #278: A is in flight, B and C are parked. close() drains B
+    # inline; if B is still PENDING during prefix_digest it can be cancelled,
+    # and set_result then raises InvalidStateError and strands C. Claiming B
+    # before hashing must make cancel() lose, let close() return normally,
+    # and still settle C.
+    h = ph.PrefixHasher()
+    gate = threading.Event()
+    entered = threading.Event()
+    digest_entered = threading.Event()
+    digest_release = threading.Event()
+    real_round_trip = h._round_trip
+    real_prefix_digest = ph.prefix_digest
+    close_errors = []
+
+    def hold_first(data, elem_size, block):
+        if not entered.is_set():
+            entered.set()
+            gate.wait(10)
+        return real_round_trip(data, elem_size, block)
+
+    def pause_second_digest(data, elem_size=1, block=ph.BLOCK_ELEMS):
+        if data == b"second prompt":
+            digest_entered.set()
+            digest_release.wait(15)
+        return real_prefix_digest(data, elem_size, block)
+
+    def run_close():
+        try:
+            h.close()
+        except BaseException as exc:  # noqa: BLE001 - asserted empty below
+            close_errors.append(exc)
+
+    h._round_trip = hold_first
+    ph.prefix_digest = pause_second_digest
+    closer = None
+    try:
+        first = h.submit(b"first prompt")
+        assert entered.wait(10), "the worker never entered the first round trip"
+        second = h.submit(b"second prompt")
+        third = h.submit(b"third prompt")
+        assert len(h._queue) == 2
+
+        closer = threading.Thread(target=run_close)
+        closer.start()
+        deadline = time.monotonic() + 10
+        while len(h._queue) == 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(h._queue) == 0, "close() did not take the parked backlog"
+
+        gate.set()
+        assert digest_entered.wait(10), "close() never reached the inline backlog drain"
+        # B was claimed for the inline drain before hashing, so this cancel
+        # must be refused rather than winning and raising InvalidStateError.
+        assert second.cancel() is False
+        digest_release.set()
+        closer.join(timeout=15)
+        assert not closer.is_alive()
+        assert close_errors == []
+        assert first.done() and second.done() and third.done()
+        assert first.result(timeout=1).digest == real_prefix_digest(b"first prompt").digest
+        assert second.result(timeout=1).digest == real_prefix_digest(b"second prompt").digest
+        assert third.result(timeout=1).digest == real_prefix_digest(b"third prompt").digest
+        assert h._queued_bytes == 0
+        assert h.inline_fallbacks == 2
+    finally:
+        gate.set()
+        digest_release.set()
+        ph.prefix_digest = real_prefix_digest
+        if closer is not None and closer.is_alive():
+            closer.join(timeout=15)
+        h.close()
+
+
+def test_prefix_hasher_close_one_failed_backlog_item_does_not_strand_the_rest():
+    h = ph.PrefixHasher()
+    gate = threading.Event()
+    entered = threading.Event()
+    real_round_trip = h._round_trip
+    real_prefix_digest = ph.prefix_digest
+    close_errors = []
+
+    def hold_first(data, elem_size, block):
+        if not entered.is_set():
+            entered.set()
+            gate.wait(10)
+        return real_round_trip(data, elem_size, block)
+
+    def fail_second_digest(data, elem_size=1, block=ph.BLOCK_ELEMS):
+        if data == b"second prompt":
+            raise ValueError("bad parked prompt")
+        return real_prefix_digest(data, elem_size, block)
+
+    def run_close():
+        try:
+            h.close()
+        except BaseException as exc:  # noqa: BLE001 - asserted empty below
+            close_errors.append(exc)
+
+    h._round_trip = hold_first
+    ph.prefix_digest = fail_second_digest
+    closer = None
+    try:
+        first = h.submit(b"first prompt")
+        assert entered.wait(10), "the worker never entered the first round trip"
+        second = h.submit(b"second prompt")
+        third = h.submit(b"third prompt")
+        closer = threading.Thread(target=run_close)
+        closer.start()
+        deadline = time.monotonic() + 10
+        while len(h._queue) == 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(h._queue) == 0, "close() did not take the parked backlog"
+        gate.set()
+        closer.join(timeout=15)
+        assert not closer.is_alive()
+        assert close_errors == []
+        assert first.done() and second.done() and third.done()
+        with pytest.raises(ValueError, match="bad parked prompt"):
+            second.result(timeout=1)
+        assert third.result(timeout=1).digest == real_prefix_digest(b"third prompt").digest
+    finally:
+        gate.set()
+        ph.prefix_digest = real_prefix_digest
+        if closer is not None and closer.is_alive():
+            closer.join(timeout=15)
         h.close()
 
 
