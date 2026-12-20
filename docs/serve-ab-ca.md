@@ -1,14 +1,14 @@
-# C-a cross-machine serve A/B: one spec, five arms on four machines
+# C-a cross-machine serve A/B: one spec, five arms on five machines
 
-Card C-a asks for the same serving workload measured on four devices with one
-method, three rounds each, published as a unified medians receipt. The sibling
-arms were never measured under a common spec, so per the queue ruling all four
-arms run fresh under this one. CL07 consumes the receipts.
+Card C-a asks for the same serving workload measured on five serve nodes with
+one method, three rounds each, published as a unified medians receipt
+(`receipts/2026-12-19-ca-serve-ab-5node/README.md`). The sibling arms were
+never measured under a common spec first, so the queue re-ran the 16-inch arms
+under one runner. CL07 consumes the receipts.
 
-The M6 mini joins as a fifth arm on a fourth machine (R44, Main 2026-11-30
-19:20 CST). Its arm runs the same spec against the same pinned GGUF bytes, so
-the medians table spans four machines: the 16-inch M1 Max MacBook Pro (two
-arms), the 14-inch M2 Max MacBook Pro, the DGX Spark and the M6 mini.
+The 13-inch M1 (G13G, jwm1) is the fifth node (R103 cluster follow-through,
+Main 2026-12-19). It uses the same pinned GGUF bytes and prompts as the other
+four nodes. The M6-mini arm named in the R44 extension remains unmeasured.
 
 ## What every arm runs
 
@@ -45,7 +45,7 @@ arms), the 14-inch M2 Max MacBook Pro, the DGX Spark and the M6 mini.
 | b60 | 16-inch M1 Max MacBook Pro | Arc B60 (Pro B60) | Vulkan |
 | m2max-apple | 14-inch M2 Max MacBook Pro | Apple M2 Max GPU | Vulkan |
 | spark-cuda | DGX Spark (GB10) | GB10 CUDA | CUDA |
-| m6-mini-apple | M6 mini (Mac18,5, Apple M6) | Apple M6 GPU | Vulkan |
+| g13g-apple-vulkan | 13-inch M1 MacBook Pro (jwm1) | Apple M1 (G13G) GPU | Vulkan |
 
 Each host provisions its own llama.cpp build with the backend above; a build
 whose `--list-devices` lists no GPU device is refused by the runner with exit 3
@@ -58,7 +58,8 @@ internal card only.
 ```sh
 python -m omarchy_cluster.serve_ab --label <arm> --device <cuda|vulkan> \
     --llama-server <path to the host's GPU llama-server> --dev <Vulkan0\|CUDA0> \
-    --out <receipt.json> [--port 8129] [--gguf ~/scratch/serve-ab/<file>]
+    --out <receipt.json> [--port 8129] [--gguf ~/scratch/serve-ab/<file>] \
+    [--ubatch 64]
 ```
 
 The runner starts its own llama-server on 127.0.0.1:PORT with `-ngl 99`, waits
@@ -66,10 +67,12 @@ for `/health`, runs the rounds, terminates the server, and writes the receipt
 JSON plus one `Card row:` summary line. On a host that exposes more than one
 GPU device, pass `--dev <name>`: without the pin llama-server may spread layers
 across every visible device, which is a split serve rather than one arm. The
-runner refuses a `--dev` name its llama-server does not list. The first C-a
-B60 attempt ran without the pin on a three-device host and is superseded; its
-receipt stays on file as the audit record. The four receipts then feed the
-unified medians receipt committed under `receipts/`.
+runner refuses a `--dev` name its llama-server does not list. On jwm1 under the
+idle-guard, Vulkan rows need `--ubatch 64` (or `-ub 64` in the ticket text) so
+the guard admits the job. The first C-a B60 attempt ran without the pin on a
+three-device host and is superseded; its receipt stays on file as the audit
+record. The five receipts feed the unified medians receipt under
+`receipts/2026-12-19-ca-serve-ab-5node/`.
 
 ## Shared host notes
 
@@ -78,9 +81,8 @@ concurrently, so each medians set measures an idle card. The GGUF download is
 shared: the first arm fetches it, the second verifies the same sha256 and
 skips the download.
 
-The M6 mini arm runs under the idle-guard's M6 GPU lock like every other GPU
-row on a lab Mac: the build and the serve both happen inside the guard's
-ticket, never by hand, so the arm measures an idle GPU. It provisions its own
-llama.cpp build and runs on the M6's own Vulkan device with `--dev Vulkan0`.
-The runner fetches the pinned GGUF on the M6 when the file is absent there and
-verifies the sha256 before anything runs.
+The G13G arm runs on the 13-inch lab Mac under the idle-guard GPU ticket like
+every other GPU row: provision llama-server with Vulkan, pin `--dev Vulkan0`,
+verify the GGUF sha256, then `python -m omarchy_cluster.serve_ab`. Receipt:
+`receipts/2026-12-04-ca-serve-ab-g13g/g13g-apple-vulkan.json` (rolled into the
+five-node medians receipt).

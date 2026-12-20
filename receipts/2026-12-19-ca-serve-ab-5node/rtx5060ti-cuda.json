@@ -1,0 +1,260 @@
+{
+  "card": "C-a",
+  "device": "cuda",
+  "gguf": {
+    "path": "~/scratch/serve-ab/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+    "sha256": "8cdb57cbb880d313736a9bc4e3d3d2485f145b5e19cf33783746e753e82641fc"
+  },
+  "host": {
+    "chip": "apple,t6001",
+    "model": "apple,j316c",
+    "uname": "Linux 7.1.12-2-20261103.2-lab-ARCH #3 SMP PREEMPT_DYNAMIC Tue Nov  3 08:18:50 UTC 2026 aarch64"
+  },
+  "label": "r44-rtx5060ti-cuda",
+  "llama_server": {
+    "devices": [
+      "CUDA0: NVIDIA GeForce RTX 5060 Ti (15941 MiB, 15804 MiB free)"
+    ],
+    "path": "~/scratch/serve-ab/llama-cuda-build/bin/llama-server",
+    "pinned_dev": "CUDA0",
+    "sha256": "bad57b76c157cd3493dd2d08180f9cfd38bd39f78ed3efcdcac6ffb867bb78d0",
+    "version": "version: 0.8.0-dev (build 614, commit 29c720ea) built with GNU 16.1.1 for Linux aarch64"
+  },
+  "medians": {
+    "p1-short": {
+      "tokps_median": 110.71,
+      "ttft_ms_median": 12.38
+    },
+    "p2-switch": {
+      "tokps_median": 110.72,
+      "ttft_ms_median": 12.92
+    },
+    "p3-long": {
+      "tokps_median": 110.51,
+      "ttft_ms_median": 27.79
+    }
+  },
+  "run_digest": "e2e785b607fbaec379f3290b6fb8ae3cdcb16beb704f411cee0039b31cf9023e",
+  "runs": [
+    {
+      "completion_tokens": 128,
+      "decode_ms": 1149.796,
+      "digest": "40f9e199ff1a0e4517943a2dcc7723875cf5ddde5b3785df72a150d0d6e1da37",
+      "finish_reason": "length",
+      "prefill_ms": 31.053,
+      "prompt": "p1-short",
+      "prompt_tokens": 10,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 1149.796,
+        "predicted_n": 128,
+        "predicted_per_second": 110.45437625457038,
+        "predicted_per_token_ms": 9.053511811023622,
+        "prompt_ms": 31.053,
+        "prompt_n": 10,
+        "prompt_per_second": 322.0300776092487,
+        "prompt_per_token_ms": 3.1053
+      },
+      "round": 1,
+      "tokps": 110.45
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 1147.063,
+      "digest": "4da649a1b2d61e8ce820d4bb459333153e8b7031f5d33cdf2e7a5590464a4588",
+      "finish_reason": "length",
+      "prefill_ms": 12.922,
+      "prompt": "p2-switch",
+      "prompt_tokens": 15,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 1147.063,
+        "predicted_n": 128,
+        "predicted_per_second": 110.71754559252629,
+        "predicted_per_token_ms": 9.031992125984253,
+        "prompt_ms": 12.922,
+        "prompt_n": 15,
+        "prompt_per_second": 1160.8110199659495,
+        "prompt_per_token_ms": 0.8614666666666667
+      },
+      "round": 1,
+      "tokps": 110.72
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 1149.265,
+      "digest": "997aef1828c846124e79b0eae9a5b866aff6c697ff4fd7d6a0f64e1442c58b78",
+      "finish_reason": "length",
+      "prefill_ms": 28.869,
+      "prompt": "p3-long",
+      "prompt_tokens": 89,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 1149.265,
+        "predicted_n": 128,
+        "predicted_per_second": 110.50540997942161,
+        "predicted_per_token_ms": 9.049330708661419,
+        "prompt_ms": 28.869,
+        "prompt_n": 89,
+        "prompt_per_second": 3082.891683120302,
+        "prompt_per_token_ms": 0.3243707865168539
+      },
+      "round": 1,
+      "tokps": 110.51
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 1147.153,
+      "digest": "40f9e199ff1a0e4517943a2dcc7723875cf5ddde5b3785df72a150d0d6e1da37",
+      "finish_reason": "length",
+      "prefill_ms": 12.38,
+      "prompt": "p1-short",
+      "prompt_tokens": 10,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 1147.153,
+        "predicted_n": 128,
+        "predicted_per_second": 110.7088592367365,
+        "predicted_per_token_ms": 9.032700787401575,
+        "prompt_ms": 12.38,
+        "prompt_n": 10,
+        "prompt_per_second": 807.7544426494344,
+        "prompt_per_token_ms": 1.238
+      },
+      "round": 2,
+      "tokps": 110.71
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 1146.761,
+      "digest": "4da649a1b2d61e8ce820d4bb459333153e8b7031f5d33cdf2e7a5590464a4588",
+      "finish_reason": "length",
+      "prefill_ms": 12.929,
+      "prompt": "p2-switch",
+      "prompt_tokens": 15,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 1146.761,
+        "predicted_n": 128,
+        "predicted_per_second": 110.74670310552939,
+        "predicted_per_token_ms": 9.029614173228346,
+        "prompt_ms": 12.929,
+        "prompt_n": 15,
+        "prompt_per_second": 1160.1825353855675,
+        "prompt_per_token_ms": 0.8619333333333333
+      },
+      "round": 2,
+      "tokps": 110.75
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 1141.73,
+      "digest": "997aef1828c846124e79b0eae9a5b866aff6c697ff4fd7d6a0f64e1442c58b78",
+      "finish_reason": "length",
+      "prefill_ms": 27.77,
+      "prompt": "p3-long",
+      "prompt_tokens": 89,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 1141.73,
+        "predicted_n": 128,
+        "predicted_per_second": 111.23470522803115,
+        "predicted_per_token_ms": 8.99,
+        "prompt_ms": 27.77,
+        "prompt_n": 89,
+        "prompt_per_second": 3204.897371263954,
+        "prompt_per_token_ms": 0.31202247191011234
+      },
+      "round": 2,
+      "tokps": 111.23
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 1145.398,
+      "digest": "40f9e199ff1a0e4517943a2dcc7723875cf5ddde5b3785df72a150d0d6e1da37",
+      "finish_reason": "length",
+      "prefill_ms": 12.189,
+      "prompt": "p1-short",
+      "prompt_tokens": 10,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 1145.398,
+        "predicted_n": 128,
+        "predicted_per_second": 110.87848939844491,
+        "predicted_per_token_ms": 9.01888188976378,
+        "prompt_ms": 12.189,
+        "prompt_n": 10,
+        "prompt_per_second": 820.411846747067,
+        "prompt_per_token_ms": 1.2189
+      },
+      "round": 3,
+      "tokps": 110.88
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 1147.487,
+      "digest": "4da649a1b2d61e8ce820d4bb459333153e8b7031f5d33cdf2e7a5590464a4588",
+      "finish_reason": "length",
+      "prefill_ms": 12.746,
+      "prompt": "p2-switch",
+      "prompt_tokens": 15,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 1147.487,
+        "predicted_n": 128,
+        "predicted_per_second": 110.6766351165634,
+        "predicted_per_token_ms": 9.035330708661418,
+        "prompt_ms": 12.746,
+        "prompt_n": 15,
+        "prompt_per_second": 1176.8397928761965,
+        "prompt_per_token_ms": 0.8497333333333333
+      },
+      "round": 3,
+      "tokps": 110.68
+    },
+    {
+      "completion_tokens": 128,
+      "decode_ms": 1149.182,
+      "digest": "997aef1828c846124e79b0eae9a5b866aff6c697ff4fd7d6a0f64e1442c58b78",
+      "finish_reason": "length",
+      "prefill_ms": 27.786,
+      "prompt": "p3-long",
+      "prompt_tokens": 89,
+      "raw_timings": {
+        "cache_n": 0,
+        "predicted_ms": 1149.182,
+        "predicted_n": 128,
+        "predicted_per_second": 110.51339126439503,
+        "predicted_per_token_ms": 9.04867716535433,
+        "prompt_ms": 27.786,
+        "prompt_n": 89,
+        "prompt_per_second": 3203.051896638595,
+        "prompt_per_token_ms": 0.31220224719101125
+      },
+      "round": 3,
+      "tokps": 110.51
+    }
+  ],
+  "schema": "omarchy-cluster-serve-ab-v1",
+  "settings": {
+    "cache_prompt": false,
+    "ctx": 4096,
+    "n_predict": 128,
+    "prompts": [
+      "p1-short",
+      "p2-switch",
+      "p3-long"
+    ],
+    "rounds": 3,
+    "sampling": "greedy",
+    "threads": 8
+  },
+  "spec": {
+    "bytes": 2497280448,
+    "file": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+    "repo": "lmstudio-community/Qwen3-4B-Instruct-2507-GGUF",
+    "revision": "4edb920b6f14e3b9284d4502a6485103d72cde05",
+    "sha256": "8cdb57cbb880d313736a9bc4e3d3d2485f145b5e19cf33783746e753e82641fc"
+  },
+  "utc": "2026-12-01T01:35:47.026611+00:00"
+}

@@ -236,7 +236,7 @@ RPC servers have no authentication. Keep raw RPC on loopback and use the
 - [Wire a Mac Studio to a DGX Spark](docs/mac-studio-spark-connectx.md): set up the link and test TCP speed.
 - [RDMA on M1 Macs](docs/m1-rdma.md): the DriverKit path to RoCEv2 and the tensor collectives omarchy-cluster runs on it.
 - [Authenticate a cross-host RPC link](docs/secure-rpc.md): mutual TLS around an unauthenticated `ggml-rpc-server` hop.
-- [C-a serve A/B spec](docs/serve-ab-ca.md): the four-device llama.cpp A/B method and its receipt shape.
+- [C-a serve A/B spec](docs/serve-ab-ca.md): the five-node llama.cpp A/B method and its receipt shape.
 - [CL08 test inventory](docs/cl08-test-inventory.md): the loopback/mock test suite map and its gaps.
 
 ## Contributing
@@ -302,7 +302,11 @@ with the post-merge states of PRs #150, #153, #155, #156 and #157.
 | `receipts/milestone1-exo-pair/live-*/run.json` | missing |
 | staged Spark arm + the one timed-out arm | documented in `receipts/milestone1-status-2026-11-26.md` (PR #155) |
 
-### CL07 — unified four-device C-a serve medians — measured
+### CL07 — unified five-node C-a serve medians — measured
+
+| `receipts/2026-12-19-ca-serve-ab-5node/README.md` | exists (five arms inc. G13G) |
+
+### CL07 — unified four-device C-a serve medians — superseded by five-node receipt
 
 | Receipt path | State |
 |---|---|

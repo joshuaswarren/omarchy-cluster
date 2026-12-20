@@ -155,12 +155,22 @@ def medians(runs: list[dict]) -> dict:
     return out
 
 
-def server_command(llama_server: str, gguf: Path, port: int, threads: int, ctx: int, dev: str | None) -> list[str]:
+def server_command(
+    llama_server: str,
+    gguf: Path,
+    port: int,
+    threads: int,
+    ctx: int,
+    dev: str | None,
+    ubatch: int | None = None,
+) -> list[str]:
     """llama-server argv for one arm. `-dev <name>` pins the GPU: a host that
     exposes several Vulkan devices would otherwise let llama-server spread
     layers across all of them, which is a split serve, not one arm."""
     cmd = [llama_server, "-m", str(gguf), "--host", "127.0.0.1",
            "--port", str(port), "-c", str(ctx), "-t", str(threads), "-ngl", "99"]
+    if ubatch is not None:
+        cmd += ["-ub", str(ubatch)]
     if dev:
         cmd += ["-dev", dev]
     return cmd
@@ -182,6 +192,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--threads", type=int, default=DEFAULT_THREADS)
     p.add_argument("--ctx", type=int, default=DEFAULT_CTX)
+    p.add_argument("--ubatch", type=int, default=None,
+                   help="llama-server prefill ubatch (-ub); use 64 on jwm1 Vulkan guarded rows")
     args = p.parse_args(argv)
 
     devices = llama_devices(args.llama_server)
@@ -197,7 +209,8 @@ def main(argv: list[str] | None = None) -> int:
     version = llama_version(args.llama_server)
     binary_sha = sha256_file(Path(args.llama_server))
 
-    cmd = server_command(args.llama_server, args.gguf, args.port, args.threads, args.ctx, args.dev)
+    cmd = server_command(args.llama_server, args.gguf, args.port, args.threads, args.ctx, args.dev,
+                         args.ubatch)
     print("llama-server: %s" % " ".join(cmd), flush=True)
     server = subprocess.Popen(cmd, env=server_env(), stdin=subprocess.DEVNULL)
     server_url = "http://127.0.0.1:%d" % args.port
@@ -226,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
         "gguf": {"path": scrub(str(args.gguf)), "sha256": SPEC["sha256"]},
         "settings": {"rounds": args.rounds, "prompts": [pid for pid, _ in PROMPTS],
                      "n_predict": N_PREDICT, "ctx": args.ctx, "threads": args.threads,
-                     "sampling": "greedy", "cache_prompt": False},
+                     "ubatch": args.ubatch, "sampling": "greedy", "cache_prompt": False},
         "runs": runs, "medians": medians(runs), "run_digest": digest,
         "host": machine_info(),
     }

@@ -55,6 +55,8 @@ def test_server_command_pins_device_when_given():
     assert "-dev" not in base
     pinned = serve_ab.server_command("/bin/llama-server", serve_ab.Path("/m.gguf"), 8129, 8, 4096, "Vulkan0")
     assert pinned[-2:] == ["-dev", "Vulkan0"]
+    capped = serve_ab.server_command("/bin/llama-server", serve_ab.Path("/m.gguf"), 8129, 8, 4096, "Vulkan0", 64)
+    assert capped[-4:-2] == ["-ub", "64"]
     assert "-ngl" in pinned and "99" in pinned
 
 
