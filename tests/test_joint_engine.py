@@ -467,3 +467,94 @@ def test_a_decode_agent_that_lists_a_different_size_fails_the_remote_handoff(lla
     res = je.joint_generate(cfg, {"prompt": "x", "max_tokens": 4})
     assert res["telemetry"]["errors"][0]["phase"] == "visibility"
     assert "lists joint-kv.bin at 5 bytes; the transport wrote 8" in res["error"]
+
+
+def test_prefill_before_decode_held_when_the_restore_serves_the_prompt(llama_pair):
+    prefill, decode = llama_pair
+    res = je.joint_generate(cfg_for(prefill, decode), {"prompt": "p" * 800, "max_tokens": 8})
+    assert "error" not in res
+    # prefill evaluated the whole prompt; decode only the boundary token
+    assert res["telemetry"]["phases"]["prefill_eval_n"] == 8192
+    assert res["telemetry"]["phases"]["decode_prompt_n"] == 1
+    assert res["telemetry"]["prefill_before_decode"] == "held"
+
+
+def test_prefill_before_decode_violated_when_decode_reprefilled(llama_pair):
+    prefill, decode = llama_pair
+    decode.prompt_n = 4000  # half the prompt re-evaluated: the restore did not hold
+    res = je.joint_generate(cfg_for(prefill, decode), {"prompt": "p" * 800, "max_tokens": 8})
+    assert "error" not in res  # llama.cpp re-prefilled internally; the reply stays correct
+    assert res["telemetry"]["prefill_before_decode"] == "violated"
+
+
+def test_prefill_before_decode_unchecked_without_timings(llama_pair):
+    prefill, decode = llama_pair
+
+    def no_timings(url, payload, timeout=600):
+        out = original(url, payload, timeout)
+        if url == decode.url + "/completion":
+            out["timings"] = {}
+        return out
+
+    original = je._post
+    monkey = je
+    try:
+        je._post = no_timings
+        res = je.joint_generate(cfg_for(prefill, decode), {"prompt": "x", "max_tokens": 4})
+    finally:
+        je._post = original
+    assert "error" not in res
+    assert res["telemetry"]["prefill_before_decode"] == "unchecked"
+
+
+def test_a_decode_reload_mid_request_replays_prefill_before_decode(llama_pair):
+    """Zero-drop: a connection-level drop on the decode /completion (the reload
+    signature) waits for /health and replays the whole chain — prefill first."""
+    prefill, decode = llama_pair
+    decode.drop = {"completion": 1}
+    res = je.joint_generate(cfg_for(prefill, decode, reload_wait_s=5),
+                            {"prompt": "p" * 400, "max_tokens": 8})
+    assert "error" not in res
+    assert res["text"] == "decoded text"
+    # attempt 1 died at decode; attempt 2 re-ran prefill -> save -> restore -> decode
+    assert prefill.events == ["completion", "save", "completion", "save"]
+    # the dropped call logged no event: two restores, one completion, decode last
+    assert decode.events == ["restore", "restored:%d" % len(prefill.kv_bytes),
+                             "restore", "restored:%d" % len(prefill.kv_bytes),
+                             "completion", "tokenize"]
+    tel = res["telemetry"]
+    assert tel["reload_replay"]["attempt"] == 1
+    assert tel["reload_replay"]["waited_on"] == decode.url
+    assert any(e.get("down") for e in tel["errors"])  # the first attempt's drop is recorded
+
+
+def test_a_prefill_reload_mid_request_replays_the_chain(llama_pair):
+    prefill, decode = llama_pair
+    prefill.drop = {"completion": 1}
+    res = je.joint_generate(cfg_for(prefill, decode, reload_wait_s=5),
+                            {"prompt": "p" * 400, "max_tokens": 8})
+    assert "error" not in res
+    assert prefill.events == ["completion", "save"]  # only the replay's phases logged
+    assert decode.events.index("restore") < decode.events.index("completion")
+    assert res["telemetry"]["reload_replay"]["waited_on"] == prefill.url
+
+
+def test_a_reload_that_never_recovers_fails_bounded(llama_pair):
+    prefill, decode = llama_pair
+    decode.drop = {"completion": 1, "health": 1000}  # server drops the request and stays gone
+    t0 = time.monotonic()
+    res = je.joint_generate(cfg_for(prefill, decode, reload_wait_s=2),
+                            {"prompt": "p" * 400, "max_tokens": 8})
+    assert time.monotonic() - t0 < 30  # bounded: the wait gave up, no hang
+    assert "error" in res
+    assert res["telemetry"]["errors"][-1]["phase"] == "reload-wait"
+
+
+def test_an_http_refusal_is_not_a_reload_and_does_not_replay(llama_pair):
+    prefill, decode = llama_pair
+    decode.fail_completion = 500  # the server answered: a live refusal, not a reload
+    res = je.joint_generate(cfg_for(prefill, decode, reload_wait_s=5),
+                            {"prompt": "x", "max_tokens": 4})
+    assert "error" in res
+    assert "reload_replay" not in res["telemetry"]
+    assert prefill.events == ["completion", "save"]  # one attempt only
