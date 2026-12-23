@@ -39,7 +39,9 @@ SIZES = (0, 1, 7, 255, 256, 257, 700, 1024, 1500)  # around the chunk sizes the 
 
 def tcp_pair():
     """Two connected loopback TCP sockets (dialer, listener's end). The port is the kernel's choice and is
-    listening before it is known, so no other process can take it in between."""
+    listening before it is known, so no other process can take it in between. Both carry SO_REUSEADDR, so
+    the minute their ports spend in TIME_WAIT after they close does not refuse a later test's listener that
+    happens to be given the same port."""
     srv = socket.create_server(("127.0.0.1", 0))
     try:
         a = socket.create_connection(srv.getsockname(), timeout=20)
@@ -47,6 +49,8 @@ def tcp_pair():
     finally:
         srv.close()
     a.settimeout(None)
+    for s in (a, b):
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     return a, b
 
 

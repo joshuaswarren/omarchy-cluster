@@ -1128,11 +1128,23 @@ def test_roce_bench_ab_loopback_fakeshim_and_tcp():
     import time as _time
     from omarchy_cluster import roce_bench
 
-    # Pick two adjacent free loopback ports
-    s_probe = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-    s_probe.bind(("127.0.0.1", 0))
-    base_port = s_probe.getsockname()[1]
-    s_probe.close()
+    # Pick two adjacent free loopback ports. Both are bound here before either is used: run_ab listens on
+    # port and port + 1, and the one above a free port is often some other connection's own port (CI,
+    # ubuntu 3.9, 2026-12-23: "Address already in use" on port + 1).
+    base_port = None
+    for _ in range(50):
+        probes = [_socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) for _ in range(2)]
+        try:
+            probes[0].bind(("127.0.0.1", 0))
+            probes[1].bind(("127.0.0.1", probes[0].getsockname()[1] + 1))
+            base_port = probes[0].getsockname()[1]
+            break
+        except (OSError, OverflowError):
+            continue
+        finally:
+            for s_probe in probes:
+                s_probe.close()
+    assert base_port is not None, "no two adjacent free loopback ports in 50 tries"
 
     s_srv = roce_transport.FakeShim(qp=21, local_ip="169.254.162.115")
     s_cli = roce_transport.FakeShim(qp=22, local_ip="169.254.162.106")
