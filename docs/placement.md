@@ -31,9 +31,10 @@ the llama.cpp engine.
    layer is left out of every set. It used to try the largest set only: three
    nodes any two of which could hold a model got "no feasible plan" when the link
    between the two largest flapped, and a busy large node blocked every split. The
-   search is bounded per stage count: at most 20000 sets looked at (every set of
-   a cluster of up to 16 nodes) and at most 5040 ring orders weighed (840 sets of
-   four stages, 7 of seven, one of eight or more).
+   search is bounded per stage count: at most 20000 sets are looked at (every set
+   of a cluster of up to 16 nodes), and of those that hold the model only the
+   first few get their ring ordered: 840 sets of four stages, 7 of seven, and
+   from eight stages up the one set the planner always tried.
 3. Boundary cost is the bf16 activation (2 bytes x hidden x 2) over the pinned
    route's measured Gb/s plus its TCP RTT, printed as ms/token.
 4. `serve` without an explicit `--nodes`/`--split` launches the planned stages:

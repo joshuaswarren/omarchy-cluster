@@ -35,6 +35,12 @@ def test_both_ends_of_a_hop_arrive_at_the_same_path_mtu_and_it_is_the_smaller_on
             got = rt.shared_mtu_enum(a, b)
             assert got == rt.shared_mtu_enum(b, a), (a, b)
             assert SIZE_OF[got] <= int(a or 1024) and SIZE_OF[got] <= int(b or 1024), (a, b)
+    # an announcement that is not a size is no reason to fail the hop: it counts as none, on both ends alike
+    for junk in ("abc", "", -1, [], 4096.5, float("inf"), float("nan")):
+        for b in said:
+            assert rt.shared_mtu_enum(junk, b) == rt.shared_mtu_enum(b, junk), (junk, b)
+    assert SIZE_OF[rt.shared_mtu_enum("abc", 4096)] == SIZE_OF[rt.shared_mtu_enum(-1, 4096)] == 1024
+    assert SIZE_OF[rt.shared_mtu_enum(4096.5, 4096)] == 4096 and SIZE_OF[rt.shared_mtu_enum(float("inf"), 512)] == 512
     assert [SIZE_OF[rt.shared_mtu_enum(a, a)] for a in MTUS] == list(MTUS)  # two ends that agree keep their size
     assert SIZE_OF[rt.shared_mtu_enum(None, None)] == SIZE_OF[rt.shared_mtu_enum(4096, None)] == 1024
     assert SIZE_OF[rt.shared_mtu_enum(9000, 4096)] == 4096 and SIZE_OF[rt.shared_mtu_enum(1500, 4096)] == 1024
@@ -170,6 +176,9 @@ def test_keepalive_is_set_where_the_system_has_it_and_skipped_where_it_has_not()
         assert a.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 7
     elif sys.platform == "darwin":
         assert a.getsockopt(socket.IPPROTO_TCP, 0x10) == 7  # TCP_KEEPALIVE, by number: Python 3.9 has no name for it
+    for name, want in (("TCP_KEEPINTVL", 3), ("TCP_KEEPCNT", 2)):  # set wherever this Python names them
+        if hasattr(socket, name):
+            assert a.getsockopt(socket.IPPROTO_TCP, getattr(socket, name)) == want
     a.close()
     b.close()
 

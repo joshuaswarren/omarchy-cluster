@@ -62,15 +62,26 @@ FRAME_HEAD = struct.Struct("<QIII")  # payload len, crc32, chunk seq, total
 MTU_ENUM = {256: 1, 512: 2, 1024: 3, 2048: 4, 4096: 5}
 
 
+def _announced_mtu(value):
+    """A path MTU as an end announced it, as a number of bytes; 1024 for none
+    and for anything that is not a positive number."""
+    try:
+        n = int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 1024
+    return n if n > 0 else 1024
+
+
 def shared_mtu_enum(local, peer):
     """The path MTU both ends of a hop put on their queue pair: the smaller of
     the two they announced, so neither sends a packet the other's port or
     queue pair cannot take. Each end used to take the peer's figure, which
     crosses them over whenever the two differ (one end at 1024, the other at
-    4096, each set to the other's). An end that announced none counts as
-    1024; a size that is not a RoCE MTU falls back to 1024, on both ends
-    alike."""
-    return MTU_ENUM.get(min(int(local or 1024), int(peer or 1024)), 3)
+    4096, each set to the other's). An end that announced none, or something
+    that is not a number, counts as 1024; a size that is not a RoCE MTU falls
+    back to 1024. Both ends see the same two announcements, so both arrive
+    at the same answer whatever was announced."""
+    return MTU_ENUM.get(min(_announced_mtu(local), _announced_mtu(peer)), 3)
 _PORT = 1
 DTYPE_F32 = 0
 DTYPE_BF16 = 1

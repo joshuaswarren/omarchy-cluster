@@ -542,7 +542,11 @@ def order_ring_by_links(names, links, anchor=None, keep_last=None, anchor_at_end
     return best if best is not None else list(names)
 
 
-RING_ORDERS_PER_SIZE = 5040  # ring orders weighed for one stage count: one set of eight stages (7!), 840 sets of four
+# How many node sets get their ring ordered for one stage count: as many as weigh about this many orders
+# (840 sets of four stages, 7 of seven) and never fewer than one. From eight stages up that is the one set
+# the planner always tried: nine stages weigh 8! orders for it, and beyond MAX_RING_ORDER_NAMES
+# order_ring_by_links takes the order as given.
+RING_ORDERS_PER_SIZE = 5040
 STAGE_SETS_PER_SIZE = 20000  # node sets looked at for one stage count: every set of a cluster of up to 16 nodes
 
 
@@ -604,7 +608,7 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
                                               key=lambda n: -nodes[n]["memory_free_bytes"]) if caps[n] >= L][:1]
         else:
             candidates = stage_sets(ranks, caps, no_decode, n_stages)
-        # of the sets that hold the model, as many as RING_ORDERS_PER_SIZE lets their rings be ordered
+        # of the sets that hold the model, the first `budget` get their ring ordered (see RING_ORDERS_PER_SIZE)
         ordered, budget = 0, max(1, RING_ORDERS_PER_SIZE // math.factorial(n_stages - 1))
         for chosen in itertools.islice(candidates, STAGE_SETS_PER_SIZE):
             if sum(caps[n] for n in chosen) < L:

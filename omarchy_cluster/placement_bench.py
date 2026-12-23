@@ -186,7 +186,11 @@ def _weights(links, names):
 def best_pipeline(nodes, links, info, ctx_tokens=CTX_TOKENS):
     """The fewest stages any set of nodes can run, and the highest weakest hop a ring of that many stages
     can have, by looking at every set and every order. None when no set can run the model. This is the
-    answer ``plan_placement`` is held against; it has no budget and is meant for a handful of nodes."""
+    answer ``plan_placement`` is held against; it has no budget and is meant for a handful of nodes.
+
+    It goes by free memory and routes alone. It does not know a node's model volume or ``no_decode``, so on
+    facts that carry either it can call a plan possible that the planner rightly refuses; the benchmark's
+    clusters carry neither."""
     caps = {n: planner.max_layers(f["memory_free_bytes"], info, ctx_tokens)
             for n, f in nodes.items() if f.get("unified_memory", True)}
     names, layers = sorted(n for n in caps if caps[n] >= 1), info["layers"]

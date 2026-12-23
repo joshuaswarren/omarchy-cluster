@@ -212,8 +212,9 @@ pipeline parallelism, and allreduce-style collectives for tensor parallelism.
   once. The hop's socket has no timeout, because a rank may rightly wait long
   for its neighbour's compute, so a peer whose machine vanished (power, cable)
   used to hold a `recv` for ever. TCP keepalive is now on for these sockets
-  (probes after 15 quiet seconds, every 5 s, given up after 6): the wait ends
-  with an error about 45 s after the machine goes. Not covered: a machine that
+  (probes after 15 quiet seconds, every 5 s, given up after 6): on Linux the
+  wait ends with an error about 45 s after the machine goes. A system that
+  lacks one of the three settings keeps its own default for it. Not covered: a machine that
   answers while its rank process has stopped, and a send already in flight when
   the machine went, which ends when the kernel's retransmissions give up.
 - A rank that hits any of these raises; nothing reconnects a hop in place. The
