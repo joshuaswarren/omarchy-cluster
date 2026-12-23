@@ -208,14 +208,19 @@ class Device:
         return bytes(self.rx[:n])
 
     def close(self):
-        if self._rxv is not None:
-            self._rxv.release()  # a mapping with a window still on it refuses to close
-        for m in (self.tx, self.rx):
-            if m is not None:
-                m.close()
-        if self.fd is not None:
-            self._closer(self.fd)
-        self.fd = self.tx = self.rx = self._rxv = None
+        """Let go of the window, the two mappings and the descriptor. Each
+        step is tried whatever the one before it did, so the descriptor (and
+        with it the kernel's one-opener slot) is always given back."""
+        steps = [self._rxv.release] if self._rxv is not None else []  # a mapping with a window on it refuses to close
+        steps += [m.close for m in (self.tx, self.rx) if m is not None]
+        fd, self.fd, self.tx, self.rx, self._rxv = self.fd, None, None, None, None
+        for step in steps:
+            try:
+                step()
+            except (BufferError, ValueError, OSError):
+                pass
+        if fd is not None:
+            self._closer(fd)
 
 
 # ---- detection, for facts and probe -----------------------------------------
@@ -292,7 +297,10 @@ MAGIC = b"OCTBX01\n"
 HEAD_LEN = 64
 _HEAD = struct.Struct("<8sBBHQQQI")  # magic, kind, flags, reserved, epoch, seq, length, payload crc32
 _PAD = HEAD_LEN - 4 - _HEAD.size
-MAX_MESSAGE = 1 << 32                # 4 GiB: larger payloads go as several messages (send_file does)
+# 1 GiB. A receiver makes room for a whole message on the word of its 64-byte head, so the limit
+# is what one head may make the other end allocate. Larger payloads go as several messages
+# (send_file does).
+MAX_MESSAGE = 1 << 30
 INLINE_BYTES = 1 << 16               # a TCP body up to this size is written together with its head
 HELLO, DATA, ACK, NAK, PING, PONG, RESYNC, RESYNC_ACK, TBX_OK, TBX_BAD, BYE, CHUNK_ACK, PROBE = range(1, 14)
 VIA_TBX = 1                          # DATA: the body crosses the cable, not the socket
@@ -831,7 +839,7 @@ def connect_link(sock, key, initiator, device_path=None, use_cable=True, **link_
     introduce, pick and open the device, handshake. Returns (link, note); the
     note says which device was chosen and why, or why none. The socket is
     closed when this raises LinkError."""
-    link = None
+    link = device = None
     try:
         authenticate(sock, key, initiator=initiator)
         peer = introduce(sock)
@@ -840,14 +848,16 @@ def connect_link(sock, key, initiator, device_path=None, use_cable=True, **link_
             device, why = open_device(path) if path else (None, note)
             note = why or "%s: %s" % (path, note)
         else:
-            device, note = None, "the cable was left out on request"
+            note = "the cable was left out on request"
         link = Link(sock, device, initiator=initiator, **link_kw)
         link.handshake()
         return link, note
-    except LinkError:
+    except BaseException:  # whatever went wrong, the socket and the device do not outlive it
         if link is not None:
             link.close()
         else:
+            if device is not None:
+                device.close()
             sock.close()
         raise
 

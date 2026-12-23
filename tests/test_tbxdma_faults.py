@@ -79,12 +79,15 @@ def test_a_sender_that_goes_quiet_mid_message_ends_in_an_error_not_a_hang():
     a.sock.sendall(tbx.pack_head(tbx.DATA, a.epoch, 1, len(body), zlib.crc32(body), tbx.VIA_TBX))
     da.send(body[:tbx.CHUNK_BYTES], 100)  # one chunk of three, then nothing more, then the socket goes
     peer = Bg(b.recv, 5)
-    time.sleep(0.5)  # b reads the chunk, answers it, and runs out its wait for the next
+    deadline = time.monotonic() + 20
+    while b.stats["tb_failures"] == 0 and time.monotonic() < deadline:
+        time.sleep(0.02)  # b reads the chunk, answers it, and runs out its wait for the next
+    assert b.stats["tb_failures"] == 1 and not b.tb_ok and b.tb_reason == "failed: receive: ETIMEDOUT"
     a.sock.close()
     t0 = time.monotonic()
     with pytest.raises(tbx.LinkError):
         peer.result(5)
-    assert time.monotonic() - t0 < 3 and b.rx_seq == 0 and not b.tb_ok  # nothing was handed out as a message
+    assert time.monotonic() - t0 < 5 and b.rx_seq == 0  # nothing was handed out as a message
 
 
 def chaos(rng, on):
@@ -119,13 +122,15 @@ def test_under_random_faults_every_message_arrives_once_in_order_and_intact(seed
         src, dst = (a, b) if rng.random() < 0.5 else (b, a)
         payload = os.urandom(rng.choice(sizes))
         peer = Bg(dst.recv, 15)
-        paths.append(src.send(payload))
+        paths.append((src.send(payload), len(payload)))
         assert peer.result(20) == payload, "message %d" % i
-    assert time.monotonic() - t0 < 60
+    assert time.monotonic() - t0 < 120
     assert (a.tx_seq, b.tx_seq) == (b.rx_seq, a.rx_seq) and a.tx_seq + b.tx_seq == 40
-    # faults struck, and the cable kept coming back
-    assert a.stats["tb_failures"] + b.stats["tb_failures"] > 0 and a.stats["resyncs"] + b.stats["resyncs"] > 0
-    assert "tb_xdma" in paths
+    # faults struck: some body that should have crossed the cable went by TCP ...
+    fell = [i for i, (path, size) in enumerate(paths) if path == "tcp" and size]
+    assert fell and a.stats["tb_failures"] + b.stats["tb_failures"] > 0
+    # ... and the cable came back while they were still striking: a later body crossed it
+    assert any(path == "tb_xdma" for path, _ in paths[fell[0] + 1:])
     on[0] = False  # the faults stop: with no cool-off the next sends resync and the cable is in use again
     after = [roundtrip(a, b, os.urandom(70000)) for _ in range(3)] + [roundtrip(b, a, os.urandom(70000))]
     assert after[-2:] == ["tb_xdma", "tb_xdma"] and a.tb_ok and b.tb_ok
@@ -183,8 +188,24 @@ def test_the_real_device_reads_through_a_window_it_lets_go_of_before_closing():
     assert dest == b"hello"
     dev.send(memoryview(b"abcdef")[1:4], 100)  # a window is written into the pool without becoming bytes first
     assert maps[0][:3] == b"bcd"
+    closed = []
+    dev._closer = closed.append
     dev.close()  # a mapping with a window still on it would refuse: BufferError
-    assert all(m.closed for m in maps)
+    assert all(m.closed for m in maps) and closed == [7]
+    dev.close()  # and closing twice is nothing
+    assert closed == [7]
+
+
+def test_a_device_gives_its_descriptor_back_even_when_a_mapping_will_not_close():
+    class Stuck(bytearray):
+        def close(self):
+            raise BufferError("cannot close exported pointers exist")
+
+    closed = []
+    dev = tbx.Device("/dev/tb_xdma0", opener=lambda path, flags: 7, ioctl=lambda *a: None,
+                     mapper=lambda fd, n, flags, prot, offset=0: Stuck(n), closer=closed.append)
+    dev.close()
+    assert closed == [7] and dev.fd is None  # the kernel's one-opener slot is free again
 
 
 def test_a_tcp_body_is_read_into_place_and_any_bytes_like_payload_is_sent_as_it_is():

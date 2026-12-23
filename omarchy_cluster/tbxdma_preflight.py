@@ -258,8 +258,9 @@ def _echo(link, sizes, each=2):
             payload = os.urandom(size)
             wrong += link.send(payload) != "tb_xdma"
             wrong += link.recv(bench.ECHO_WAIT) != payload
-    status = bench._hear(link, bench.STATUS_WAIT)
-    return wrong + (status.get("paths") or {}).get("tcp", 0), total
+    paths = bench._hear(link, bench.STATUS_WAIT).get("paths")
+    echoed = paths.get("tb_xdma") if isinstance(paths, dict) else None
+    return wrong + (0 if echoed == total else 1), total  # the peer must say every echo went back on the cable
 
 
 def pair_checks(link, local, drill=True, pings=5):
@@ -268,7 +269,15 @@ def pair_checks(link, local, drill=True, pings=5):
     "peer_link"}. Raises LinkError when the control channel is lost."""
     bench._say(link, op="preflight")
     peer = bench._hear(link, bench.STATUS_WAIT)
-    peer_local, theirs, mine = peer.get("local") or [], peer.get("link") or {}, link_facts(link)
+    # What the peer sent is taken for what it is only where it has the expected shape: a peer on
+    # other code gets "sent no checks" and skipped comparisons, not a traceback here.
+    peer_local = [c for c in peer.get("local") or [] if isinstance(c, dict)
+                  and all(isinstance(c.get(k), str) for k in ("check", "status", "detail"))
+                  and isinstance(c.get("params", {}), dict)] if isinstance(peer.get("local"), list) else []
+    theirs = {k: v for k, v in (peer.get("link") if isinstance(peer.get("link"), dict) else {}).items()
+              if not (k in ("socket", "info", "code") and not isinstance(v, dict))
+              and not (k == "local_uuids" and not isinstance(v, list))}
+    mine = link_facts(link)
     checks = []
     bad = ["%s: %s" % (c["check"], c["detail"]) for c in peer_local if c["status"] == FAIL]
     checks.append(_check("peer", FAIL if bad or not peer_local else OK,
@@ -283,8 +292,8 @@ def pair_checks(link, local, drill=True, pings=5):
                              "peer %s)" % (" and ".join(differ), {k: a.get(k) for k in differ},
                                            {k: b.get(k) for k in differ})) if differ else
                              "hopid=%s e2e=%s on both ends" % (a.get("hopid"), a.get("e2e"))))
-    ends = (mine.get("device_peer"), theirs.get("local_uuids") or [], theirs.get("device_peer"),
-            mine.get("local_uuids") or [])
+    ends = (mine.get("device_peer"), [u for u in theirs.get("local_uuids") or [] if isinstance(u, str)],
+            theirs.get("device_peer"), mine.get("local_uuids") or [])
     if not ends[0] or not ends[2] or not ends[1] or not ends[3]:
         checks.append(_check("cable-ends", SKIP, "sysfs does not give both ends' ids to compare"))
     elif ends[0] in ends[1] and ends[2] in ends[3]:
@@ -296,22 +305,22 @@ def pair_checks(link, local, drill=True, pings=5):
     if not ca.get("commit") or not cb.get("commit"):
         checks.append(_check("code", SKIP, "one end does not run from a git checkout: commits not compared"))
     else:
+        here, there = str(ca["commit"])[:12], str(cb["commit"])[:12]
         same, dirty = ca["commit"] == cb["commit"], ca.get("clean") is False or cb.get("clean") is False
         checks.append(_check("code", OK if same and not dirty else WARN, (
-            "both ends run %s" % ca["commit"][:12] if same else "the ends run different commits (%s here, %s at "
-            "the peer)" % (ca["commit"][:12], cb["commit"][:12])) + ("; a checkout has uncommitted changes" if dirty
-                                                                    else "")))
+            "both ends run %s" % here if same else "the ends run different commits (%s here, %s at the peer)"
+            % (here, there)) + ("; a checkout has uncommitted changes" if dirty else "")))
     up = link.tb_ok
     checks.append(_check("cable", OK if up else FAIL, "SYNC and a nonce probe confirmed by both ends: this cable "
                          "ends at the authenticated peer" if up else "the cable is not in use: %s" % link.tb_reason))
     ia, ib = mine.get("info") or {}, theirs.get("info") or {}
     if up and "link_speed_gbps" in ia and "link_speed_gbps" in ib:
-        same = (ia["link_speed_gbps"], ia["link_width"]) == (ib["link_speed_gbps"], ib["link_width"])
+        same = (ia["link_speed_gbps"], ia.get("link_width")) == (ib["link_speed_gbps"], ib.get("link_width"))
         gone = not ia.get("peer_ready") or not ib.get("peer_ready")
         checks.append(_check("link-speed", FAIL if gone else (OK if same else WARN), "%s Gb/s x %s here, %s Gb/s x %s "
-                             "at the peer%s" % (ia["link_speed_gbps"], ia["link_width"], ib["link_speed_gbps"],
-                                                ib["link_width"], "; a device reports its peer not ready" if gone
-                                                else "")))
+                             "at the peer%s" % (ia["link_speed_gbps"], ia.get("link_width"), ib["link_speed_gbps"],
+                                                ib.get("link_width"), "; a device reports its peer not ready"
+                                                if gone else "")))
     else:
         checks.append(_check("link-speed", SKIP, "no device on both ends to ask"))
     sa, sb = mine.get("socket") or {}, theirs.get("socket") or {}
@@ -334,7 +343,7 @@ def pair_checks(link, local, drill=True, pings=5):
         for name in ("echo", "recovery-drill", "counters"):
             checks.append(_check(name, SKIP, "the cable is not in use"))
     else:
-        before = (bench._errors(link.device), ib if "crc_errors" in ib else None)
+        before = (bench._errors(link.device), ib)
         wrong, total = _echo(link, ECHO_SIZES)
         checks.append(_check("echo", FAIL if wrong else OK, "%d of %d round trips over the cable were not intact or "
                              "left the cable" % (wrong, total) if wrong else "%d round trips of %s bytes crossed "
@@ -351,9 +360,11 @@ def pair_checks(link, local, drill=True, pings=5):
             checks.append(_check("recovery-drill", SKIP, "left out on request"))
         bench._say(link, op="info")
         after = (bench._errors(link.device), bench._hear(link, bench.STATUS_WAIT).get("errors"))
-        moved = {side: bench._delta({k: b4[k] for k in ("crc_errors", "overrun_errors")}, now)
-                 for side, b4, now in (("here", before[0], after[0]), ("peer", before[1], after[1]))
-                 if b4 is not None and now is not None}
+        moved = {}
+        for side, b4, now in (("here", before[0], after[0]), ("peer", before[1], after[1])):
+            if isinstance(b4, dict) and isinstance(now, dict) and all(
+                    type(d.get(k)) is int for d in (b4, now) for k in ("crc_errors", "overrun_errors")):
+                moved[side] = {k: now[k] - b4[k] for k in ("crc_errors", "overrun_errors")}
         clean = len(moved) == 2 and not any(v for d in moved.values() for v in d.values())
         checks.append(_check("counters", OK if clean else FAIL, "0 CRC errors and 0 overruns on both devices during "
                              "these checks" if clean else "device counters moved or could not be read: %s"
@@ -440,28 +451,29 @@ def hardware_run(link, receipt, busy_files=(), label=None, cpu=None, progress=No
     if os.listdir(receipt):
         raise ValueError("%s is not empty: a receipt is written once" % receipt)
     say = progress or (lambda text: None)
-    report = preflight(link, busy_files, locks=locks)
-    _write(receipt, "preflight.json", report)
-    say(format_preflight(report))
     code, verdict = 2, {"measured": False, "passed": False, "preregistered": bench.PREREGISTERED,
                         "reason": "the pair was not ready: nothing was measured"}
-    if report["ready"]:
-        captures = {"before": _both_captures(link)}
-        result = bench.run_bench(link, label=label, cpu=cpu, progress=progress, bye=False, **{
-            k: (tuple(v) if isinstance(v, list) else v) for k, v in bench.PREREGISTERED["config"].items()})
-        try:
-            captures["after"] = _both_captures(link)
-        except tbx.LinkError as e:
-            captures["after"] = {"error": str(e)}
-        _write(receipt, "bench.json", result)
-        _write(receipt, "capture.json", captures)
-        say(bench.format_table(result))
-        verdict = dict(bench.judge(result), measured=True, preregistered=bench.PREREGISTERED)
-        code = 0 if verdict["passed"] else 1
-    try:
+    try:  # a link lost at any point still leaves a receipt that says so
+        report = preflight(link, busy_files, locks=locks)
+        _write(receipt, "preflight.json", report)
+        say(format_preflight(report))
+        if report["ready"]:
+            captures = {"before": _both_captures(link)}
+            result = bench.run_bench(link, label=label, cpu=cpu, progress=progress, bye=False, **{
+                k: (tuple(v) if isinstance(v, list) else v) for k, v in bench.PREREGISTERED["config"].items()})
+            _write(receipt, "bench.json", result)
+            say(bench.format_table(result))
+            verdict = dict(bench.judge(result), measured=True, preregistered=bench.PREREGISTERED)
+            code = 0 if verdict["passed"] else 1
+            try:
+                captures["after"] = _both_captures(link)
+            except tbx.LinkError as e:
+                captures["after"] = {"error": str(e)}
+            _write(receipt, "capture.json", captures)
         bench._say(link, op="bye")
-    except tbx.LinkError:
-        pass
+    except tbx.LinkError as e:
+        if not verdict.get("measured"):
+            verdict["reason"] = "the link was lost before anything was measured: %s" % e
     _write(receipt, "verdict.json", verdict)
     for c in verdict.get("criteria", []):
         say("  %-4s %s: %s" % ("met" if c["met"] else "NOT", c["criterion"], c["seen"]))
@@ -491,7 +503,8 @@ def main(argv=None):
     p.add_argument("--lock-file", action="append", default=[],
                    help="a flock-style lock of this machine (its GPU or run lock). It is taken without waiting "
                         "and held until this command ends; not ready when another job holds it. Repeatable. "
-                        "Do not also wrap this command in the same lock.")
+                        "The file is created when missing, as flock(1) does. Do not also wrap this command in "
+                        "the same lock.")
     p.add_argument("--no-drill", action="store_true", help="pair: leave out the deliberate failure and resync")
     p.add_argument("--receipt", help="run: a new or empty directory for the receipt")
     p.add_argument("--label", help="run: free text stored in the benchmark report")

@@ -150,6 +150,17 @@ def test_connect_link_picks_the_cable_that_ends_at_the_peer(monkeypatch):
         tbx.connect_link(sa, "k", True)
     t.join(5)
     assert sa.fileno() == -1  # a link that did not come up leaves no socket behind
+    # nor a device: any failure after the device was opened gives it back, whatever kind of failure it is
+    sa, sb = socket.socketpair()
+    spare, _ = tbxdma_sim.sim_cable()
+    devices["/dev/tb_xdma1"] = spare
+    t = threading.Thread(target=lambda: out.append(pytest.raises(tbx.LinkError, tbx.connect_link, sb, "k", False,
+                                                                 use_cable=False)), daemon=True)
+    t.start()
+    with pytest.raises(ValueError, match="chunk_bytes"):
+        tbx.connect_link(sa, "k", True, chunk_bytes=1000)
+    t.join(5)
+    assert spare.closed and sa.fileno() == -1
 
 
 # ---- one node ----
@@ -320,6 +331,14 @@ def test_what_the_peer_reports_and_parameters_that_differ_fail_the_pair(monkeypa
     assert p.done() is None
 
 
+def test_a_peer_on_other_code_is_reported_not_crashed_on(monkeypatch):
+    p = Pair(monkeypatch, peer_local=["nonsense", {"check": "os", "status": 3, "detail": None}, {"check": "x"}])
+    out = pf.pair_checks(p.link, GOOD_LOCAL, drill=False)
+    assert status(out["checks"])["peer"] == "fail" and detail(out["checks"], "peer") == "the peer sent no checks"
+    assert out["peer_local"] == [] and not pf.ready(out["checks"])
+    assert p.done() is None
+
+
 def test_a_cable_that_damages_data_fails_the_echo_and_one_that_cannot_resync_fails_the_drill(monkeypatch):
     da, db = tbxdma_sim.sim_cable()
     p = Pair(monkeypatch, da, db)
@@ -418,6 +437,23 @@ def test_a_pair_that_is_not_ready_is_not_measured(monkeypatch, tmp_path):
     assert verdict["measured"] is False and verdict["passed"] is False
     assert said[-1] == "VERDICT: NOT READY, nothing measured" and "NOT READY: cable (the pair)" in said[0]
     p.t.join(10)
+    p.link.close()
+
+
+def test_a_link_lost_before_the_measurement_still_leaves_a_receipt_that_says_so(monkeypatch, tmp_path):
+    monkeypatch.setattr(bench, "PREREGISTERED", SMALL)
+    p = Pair(monkeypatch, *tbxdma_sim.sim_cable())
+    bench._say(p.link, op="bye")
+    p.t.join(10)
+    p.peer.close()  # the peer is gone before the run starts
+    receipt = tmp_path / "receipt"
+    said = []
+    assert pf.hardware_run(p.link, str(receipt), progress=said.append) == 2
+    assert sorted(os.listdir(receipt)) == ["SHA256SUMS", "verdict.json"]
+    verdict = json.loads((receipt / "verdict.json").read_text())
+    assert verdict["measured"] is False and verdict["passed"] is False
+    assert verdict["reason"].startswith("the link was lost before anything was measured: ")
+    assert said[-1] == "VERDICT: NOT READY, nothing measured"
     p.link.close()
 
 

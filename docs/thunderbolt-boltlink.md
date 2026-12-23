@@ -95,7 +95,7 @@ checks that failed; the exit code is 0 or 2. A node or a pair is ready when noth
 | `module` | `tb_xdma` is not loaded. Warns on `rx_cached=0`. |
 | `device` | There is no `/dev/tb_xdmaN`, or this user may not open it. It also says which host each device's cable ends at, when sysfs gives the id. |
 | `token` | The cluster token is missing. |
-| `busy` | A lock named with `--lock-file` is held by another job, or a file named with `--busy-file` exists. A receive busy-polls a CPU, and a run beside someone else's timed job would disturb it. `--lock-file` is for a `flock`-style lock such as a machine's GPU lock: it is taken without waiting and held until the command ends, so a job that honours the lock does not start during the run. |
+| `busy` | A lock named with `--lock-file` is held by another job, or a file named with `--busy-file` exists. A receive busy-polls a CPU, and a run beside someone else's timed job would disturb it. `--lock-file` is for a `flock`-style lock such as a machine's GPU lock: it is taken without waiting and held until the command ends, so a job that honours the lock does not start during the run. The file is created when it is missing, as `flock` does. |
 | `load` | Never fails. Warns when the 1-minute load is above 0.9. |
 
 `pair` connects to the peer's `tbxdma_bench serve` and adds what only two ends can say:
@@ -107,7 +107,7 @@ checks that failed; the exit code is 0 or 2. A node or a pair is ready when noth
 | `cable-ends` | Each end's sysfs names the other as the far end of its cable. A warning, not a failure, when the ids do not pair up: sysfs is a hint. |
 | `code` | Both ends run the same commit from a clean checkout. A warning when they do not: the two ends must speak the same version of the link, and a receipt should name one commit. |
 | `cable` | SYNC and a nonce probe, confirmed by both ends: this cable ends at the authenticated peer. |
-| `link-speed` | Speed and lanes as both devices report them. Fails when a device says its peer is not ready. |
+| `link-speed` | Speed and lanes as both devices report them. Warns when the two ends differ. Fails when a device does not say its peer is ready. |
 | `control-channel` | Interface, MTU and TCP segment size under the control channel on both ends. Warns when it is on Wi-Fi (every message's head and confirmation ride it) or the two MTUs differ. |
 | `ping` | A round trip on the control channel. |
 | `echo` | Messages of 4097 bytes and 256 KiB crossed the cable both ways intact, and none fell back. |
@@ -210,7 +210,8 @@ The run passes (exit code 0) when all of these hold, and fails (exit code 1) oth
 - no `link-cable` row fell back to TCP;
 - both devices counted 0 CRC errors and 0 overruns over the run.
 
-There is no speed threshold: the first run gives the first figures. `preflight.json` and `capture.json`
+A link lost before the measurement leaves `verdict.json` saying so, with exit code 2. There is no speed
+threshold: the first run gives the first figures. `preflight.json` and `capture.json`
 carry the Thunderbolt ids and kernel log lines of both machines, so read them before publishing a
 receipt. Reading the kernel log may need root; when it cannot be read the capture says so and the run
 goes on.

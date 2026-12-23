@@ -142,7 +142,8 @@ def judge(report, floor_bytes=PREREGISTERED["floor_bytes"]):
     missing = ["%s at %d" % (leg, s) for s in sizes for leg in LEGS if (leg, s) not in have]
     mixed = ["%d bytes: %d bodies" % (c["bytes"], c["fell_back"]) for c in cells if c.get("fell_back")]
     errors = report.get("device_errors") or {}
-    quiet = all(errors.get(side) is not None and not any(errors[side].values()) for side in ("client", "server"))
+    quiet = all(isinstance(errors.get(side), dict) and errors[side].get("crc_errors") == 0
+                and errors[side].get("overrun_errors") == 0 for side in ("client", "server"))
     criteria = [
         ("a real cable was measured, not the pretend one", not report.get("simulated"), "simulated" if
          report.get("simulated") else "not simulated"),
@@ -211,7 +212,15 @@ def _say(to, **message):
 
 
 def _hear(link, wait):
-    return json.loads(link.recv(wait))
+    """The peer's answer, which is always a JSON object. Anything else means
+    the two ends do not speak the same version: LinkError, not a traceback."""
+    try:
+        said = json.loads(link.recv(wait))
+    except ValueError:
+        said = None
+    if not isinstance(said, dict):
+        raise tbx.LinkError("the peer's answer is not a JSON object: the two ends may run different code")
+    return said
 
 
 def _errors(device):
