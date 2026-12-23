@@ -11,8 +11,9 @@ its pool-mode ioctls directly (no C library), pinned to the ABI of
 What the kernel interface gives, and what it leaves to the caller:
 
 - A frame carries no sequence number and no length. A receive must ask for
-  exactly the bytes the peer sent, or the kernel fails it (EIO); a stream that
-  slips by a whole transfer is accepted silently.
+  the bytes the peer sent (the check is on each frame's size, padded to 4
+  bytes), or the kernel fails it (EIO); a stream that slips by a whole
+  transfer is accepted silently.
 - One process may hold the device, every ioctl holds it for its whole run, and
   a receive busy-polls a CPU until its timeout. There is no poll() or select().
 - Frames are raw application bytes: no peer authentication, no encryption.

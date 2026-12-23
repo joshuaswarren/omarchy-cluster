@@ -289,7 +289,8 @@ def test_a_body_of_one_frame_rides_the_socket_and_cable_false_keeps_any_body_the
     assert a.tb_ok and a.stats["tb_failures"] == 0
 
 
-def test_exchange_is_paced_for_a_whole_pool():
+def test_the_pretend_cable_keeps_an_exchange_of_a_whole_pool_inside_its_window():
+    # About the model, not the module: the bench's exchange leg runs on it at sizes up to the pool.
     da, db = cable()
     x, y = os.urandom(tbx.BUF_SIZE), os.urandom(tbx.BUF_SIZE - 3)
     peer = Bg(db.exchange, y + b"end", 2000)

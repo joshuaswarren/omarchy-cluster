@@ -180,7 +180,7 @@ trusted peers. Keep the control channel off shared networks.
 
 ## When it does not work
 
-| `status` or `check` says | Do |
+| `status`, `probe`, `check` or the benchmark says | Do |
 |---|---|
 | `tb_xdma module not loaded` | `sudo insmod ./tb_xdma.ko` on this Mac. |
 | `module loaded, no Thunderbolt peer running it` | Load it on the other Mac; check the cable is a Thunderbolt or USB4 data cable; `dmesg \| grep tb_xdma`. |

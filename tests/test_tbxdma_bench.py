@@ -147,7 +147,7 @@ def test_the_legs_take_turns_and_an_idle_gap_is_timed_for_small_messages_only():
     assert got == [(64, 0, "cable-exchange", 6), (64, 0, "link-tcp", 6), (64, 50000, "cable-exchange", 6),
                    (64, 50000, "link-tcp", 6), (1 << 17, 0, "cable-exchange", 6), (1 << 17, 0, "link-tcp", 6)]
     gapped = [c for c in report["cells"] if c["gap_us"]]
-    assert all(c["min_us"] < 50000 for c in gapped)  # the gap is before the clock starts, not inside it
+    assert all(c["p50_us"] < 50000 for c in gapped)  # the gap is before the clock starts, not inside it
 
 
 def test_without_a_cable_the_tcp_legs_run_and_the_others_say_why():
@@ -225,11 +225,28 @@ def test_the_server_refuses_what_it_cannot_run():
     s = Served()
     for cmd, error in ((dict(op="tcp-raw", size=bench.MAX_BYTES + 1, n=1), "size or count out of range"),
                        (dict(op="echo", n=0), "size or count out of range"),
+                       (dict(op="echo", n=True), "size or count out of range"),
+                       (dict(op="tcp-raw", size=4.0, n=1), "size or count out of range"),
                        (dict(op="nonsense"), "unknown op 'nonsense'"),
                        (dict(op="cable-exchange", size=64, n=1, seed="00"),
                         "the cable is not in use here: no local tb_xdma device")):
         bench._say(s.link, **cmd)
         assert bench._hear(s.link, 5) == {"ok": False, "error": error}
+    for raw in (b"[1, 2]", b'"bye"', b"not json", b"\xff\xfe"):  # none of these ends the server
+        s.link.send(raw, cable=False)
+        assert bench._hear(s.link, 5) == {"ok": False, "error": "a command is a JSON object"}
+    bench._say(s.link, op="bye")
+    assert s.done() is None
+
+
+def test_a_seed_that_is_not_hex_is_refused_without_touching_the_cable():
+    da, db = tbxdma_sim.sim_cable()
+    s = Served(da, db)
+    used = db.sent
+    for seed in ("xyz", 5, None, ["00"]):
+        bench._say(s.link, op="cable-exchange", size=64, n=1, seed=seed)
+        assert bench._hear(s.link, 5) == {"ok": False, "error": "the seed is not hex"}
+    assert db.sent == used and s.peer.tb_ok
     bench._say(s.link, op="bye")
     assert s.done() is None
 
@@ -271,7 +288,8 @@ def test_serve_and_run_over_loopback_tcp_write_a_report(tmp_path, monkeypatch, c
         try:
             code = bench.main(argv)
             break
-        except ConnectionRefusedError:  # the serving thread has not bound yet
+        except SystemExit as e:  # the serving thread has not bound yet
+            assert str(e).startswith("cannot connect to " + addr)
             time.sleep(0.1)
     t.join(10)
     assert code == 0 and served == [0]

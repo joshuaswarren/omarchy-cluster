@@ -18,6 +18,10 @@ The rules it keeps:
 - SYNC needs both ends at once and discards what was queued.
 - A wait that runs out is ETIMEDOUT.
 
+What it leaves out: the module's ``e2e=1`` (hardware flow control that holds a
+sender back), the Thunderbolt controller's own buffers, and time. Nothing
+holds a SEND back here, as with ``e2e=0``.
+
 ``corrupt``, ``drop`` and ``fail_sync`` make the next transfers go wrong.
 """
 from __future__ import annotations

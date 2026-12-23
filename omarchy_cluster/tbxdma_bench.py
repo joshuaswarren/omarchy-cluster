@@ -190,14 +190,23 @@ def _delta(before, after):
 # ---- the server ----------------------------------------------------------------
 
 def serve_link(link, io_timeout_s=2.0, cpu=None):
-    """Answer one client's commands until it says bye. Raises LinkError when the link ends."""
+    """Answer one client's commands until it says bye. Raises LinkError when
+    the link ends. A command that makes no sense gets an answer saying so; it
+    does not end the server. The peer holds the cluster token, and can ask
+    for an echo of up to MAX_BYTES: serve only while measuring."""
     io_ms = max(1, int(io_timeout_s * 1000))
     while True:
-        cmd = _hear(link, None)
+        try:
+            cmd = json.loads(link.recv(None))
+        except ValueError:
+            cmd = None
+        if not isinstance(cmd, dict):
+            _say(link, ok=False, error="a command is a JSON object")
+            continue
         op, size, n = cmd.get("op"), cmd.get("size", 1), cmd.get("n", 1)
         if op == "bye":
             return
-        if not (isinstance(size, int) and isinstance(n, int) and 0 < size <= MAX_BYTES and 0 < n <= MAX_COUNT):
+        if not (type(size) is int and type(n) is int and 0 < size <= MAX_BYTES and 0 < n <= MAX_COUNT):
             _say(link, ok=False, error="size or count out of range")
         elif op == "info":
             _say(link, env=environment(link.device, cpu), tb_ok=link.tb_ok, tb_reason=link.tb_reason,
@@ -220,7 +229,7 @@ def serve_link(link, io_timeout_s=2.0, cpu=None):
                 raise tbx.LinkError("the tcp-raw leg lost the stream: %s" % (e,))
             _say(link, ok=True)
         elif op in DEVICE_LEGS:
-            _say(link, **_serve_device_leg(link, op, size, n, cmd.get("seed", ""), io_ms))
+            _say(link, **_serve_device_leg(link, op, size, n, cmd.get("seed"), io_ms))
         else:
             _say(link, ok=False, error="unknown op %r" % (op,))
 
@@ -233,6 +242,9 @@ def _serve_device_leg(link, op, size, n, seed, io_ms):
         return {"ok": False, "error": "over the module's pool"}
     try:
         seed = bytes.fromhex(seed)
+    except (ValueError, TypeError):
+        return {"ok": False, "error": "the seed is not hex"}
+    try:
         mine, theirs = _base(seed, b"server", size), _base(seed, b"client", size)
         for i in range(n):
             if op == "cable-pingpong":
@@ -242,8 +254,6 @@ def _serve_device_leg(link, op, size, n, seed, io_ms):
                 break
     except OSError as e:
         err = "%s at round trip %d" % (tbx._errname(e), i)
-    except ValueError as e:
-        err = str(e)
     if err:
         link.cable_failed("bench %s: %s" % (op, err))
     return {"ok": err is None, "error": err}
@@ -583,19 +593,23 @@ def main(argv=None):
         return 1 if problems else 0
     if not o.addr:
         p.error("--addr is required")
+    chunk = o.chunk_kib << 10
+    if chunk % tbx.FRAME_SIZE or not 0 < chunk <= tbx.MAX_CHUNK:
+        p.error("--chunk-kib is a multiple of 4 from 4 to %d" % (tbx.MAX_CHUNK >> 10))
     key, cpu = token.read(), pin_cpu(o.cpu)
     if not key:
         raise SystemExit("no cluster token in ~/.config/omarchy-cluster/token: both nodes need the same one")
-    kw = dict(chunk_bytes=o.chunk_kib << 10, min_cable_bytes=0, io_timeout_s=o.io_timeout)
+    kw = dict(chunk_bytes=chunk, min_cable_bytes=0, io_timeout_s=o.io_timeout)
 
     def open_link(sock, initiator):
         tbx.authenticate(sock, key, initiator=initiator)
         device, why = (None, "left out by --tcp") if o.tcp else tbx.open_device(o.device)
+        link = tbx.Link(sock, device, initiator=initiator, **kw)
         try:
-            link = tbx.Link(sock, device, initiator=initiator, **kw)
-        except ValueError as e:
-            raise SystemExit("--chunk-kib: %s" % e)
-        link.handshake()
+            link.handshake()
+        except tbx.LinkError:
+            link.close()
+            raise
         return link, why
 
     if o.mode == "serve":
@@ -617,7 +631,10 @@ def main(argv=None):
                         sock.close()
                 if o.once:
                     return 0
-    sock = socket.create_connection(tbx._endpoint(o.addr), timeout=10)
+    try:
+        sock = socket.create_connection(tbx._endpoint(o.addr), timeout=10)
+    except OSError as e:
+        raise SystemExit("cannot connect to %s: %s" % (o.addr, e))
     sock.settimeout(None)
     try:
         link, why = open_link(sock, True)
