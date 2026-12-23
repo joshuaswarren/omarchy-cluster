@@ -77,6 +77,53 @@ each other` to the pair's line, with the device on each end. It says neither whe
 `omarchy-cluster check-links` ([command reference](cli.md)) then says, for each pair a cable joins,
 whether `tb_xdma` can use it and why not, and whether the cluster still has the links it was built with.
 
+### A machine with two cables: one network per cable
+
+This is about the IP network on the cable (`thunderbolt-net`), which the link's control channel, the
+probe and every TCP fallback use. It applies to any machine in the middle of a chain of Macs and to every
+machine of a closed ring.
+
+Each cable gives a machine one interface (`thunderbolt0`, `thunderbolt1`), and NetworkManager's default
+gives each a link-local address, all in `169.254.0.0/16`. A machine with two cables then has two routes
+for that one network and sends everything for it out of the interface with the lower metric.
+
+Read on 2026-12-23 from three lab Macs cabled M5 Max to M2 Max to M1 Max (sysfs and `/proc/net` only,
+nothing sent): both cables negotiated 2 lanes at 20 Gb/s each way; the M2 Max had `169.254.0.0/16` on
+`thunderbolt0` (metric 101, the M1 Max's cable) and on `thunderbolt1` (metric 102, the M5 Max's cable);
+and its ARP table held the M5 Max's address as an unanswered entry on `thunderbolt0`, the wrong cable.
+
+Run on Linux 7.0.14 with that addressing and those metrics, in three network namespaces joined by veth
+pairs (not on the Macs, and not over Thunderbolt), one TCP connection each. The script and its output are
+in [`receipts/2026-12-23-two-cables-one-network`](../receipts/2026-12-23-two-cables-one-network/README.md):
+
+| From, to | As addressed | Source rule on the middle | Cable on its own /30 |
+|---|---|---|---|
+| middle to the neighbour on the higher-metric cable, plain connect | no connection | no connection | connects |
+| the same, source address bound (as `probe` does) | no connection | connects | connects |
+| that neighbour to the middle | no connection | connects | connects |
+| middle and the other neighbour, either way | connects | connects | connects |
+| the two ends to each other | no connection | not run | not run |
+
+So as addressed, one of the two cables carries no IPv4, and the pair falls back to the LAN. `check-links`
+reports it as a failed `direct-link` with the reason, and as an `addresses` warning on the machine in the
+middle. A source rule (`ip rule add from <address> lookup <table>` with the network's route in that table)
+is enough for the probe and for replies, but not for a program that connects without binding its source
+address. A network of its own on each cable needs nothing of the programs. In the namespaces the change
+was this, written with the interface names of the Macs:
+
+```sh
+# middle, on the interface of the cable in question    # the neighbour on that cable
+ip addr del 169.254.25.1/16 dev thunderbolt1         ip addr del 169.254.2.5/16 dev thunderbolt0
+ip addr add 10.78.0.1/30 dev thunderbolt1              ip addr add 10.78.0.2/30 dev thunderbolt0
+```
+
+On a machine where NetworkManager manages the interface, set the address in its connection instead, or it
+puts the link-local address back; that has not been tried here. Use a different `/30` for each cable. After
+the change run `omarchy-cluster probe` again: the stored table still holds the old addresses.
+
+The agent tells the cluster which bus device each Thunderbolt interface sits on, so with or without this
+fault `probe` counts as a pair's cable only the interfaces of the cable that joins them.
+
 ## 3. Preflight: is this node ready, is this pair ready
 
 The link needs an IP path between the two Macs for its control channel, and both need the same cluster

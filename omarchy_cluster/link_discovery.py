@@ -211,6 +211,40 @@ def strangers(facts_by_name):
     return out
 
 
+def shared_networks(facts):
+    """Networks that more than one Thunderbolt interface of this node has an address in: [(network, [interface
+    names])], the widest network of each group. A cable reaches one machine, and a kernel sends what is for a
+    network out of one interface, so of two cables in one network only one carries it."""
+    held = []
+    for ifc in (facts or {}).get("interfaces", []):
+        if not isinstance(ifc, dict) or not ifc.get("thunderbolt"):
+            continue
+        for addr in ifc.get("ips", []):
+            net = _network(facts, addr.get("ip"))
+            if net is not None:
+                held.append((net, ifc.get("name")))
+    groups = []
+    for net, name in sorted(held, key=lambda h: (h[0].prefixlen, str(h[0]), str(h[1]))):  # widest first
+        group = next((g for g in groups if net.overlaps(g[0])), None)
+        if group is None:
+            groups.append((net, [name]))
+        elif name not in group[1]:
+            group[1].append(name)
+    return [(net, sorted(names)) for net, names in groups if len(names) > 1]
+
+
+def _shared_note(facts, iface):
+    """The words for a link that carried nothing, when its interface on this Linux node shares its network with
+    another cable of the node: the likely cause, said as what is known."""
+    if (facts or {}).get("os") != "Linux":
+        return None
+    for net, names in shared_networks(facts):
+        if iface in names:
+            return "%s has %s in one network, %s, and sends what is for it out of one of them only" % (
+                facts.get("name"), " and ".join(names), net)
+    return None
+
+
 def direct_routes(pair, fa, fb, cable=None):
     """The pair's routes that are a link of their own between the two nodes:
     both ends on the Thunderbolt bus or both on an active RDMA port, with
@@ -293,6 +327,14 @@ def _node_checks(nodes, facts, links):
                                  % ", ".join("%s (%s x %s in, %s x %s out)" % (
                                      p.get("name"), p.get("rx_speed"), p.get("rx_lanes"), p.get("tx_speed"),
                                      p.get("tx_lanes")) for p in odd), node=name))
+    for name, f in facts.items():
+        # Observed on Linux only (three network namespaces, 7.0.14): the machine on the cable whose route has the
+        # higher metric is reached neither way at its address in the shared network.
+        for net, names in shared_networks(f) if f.get("os") == "Linux" else []:
+            checks.append(_check("addresses", WARN, "%s each have an address in %s: this machine sends what is for "
+                                 "that network out of one of them only, so a machine on another of these cables is "
+                                 "not reached there. Give each cable a network of its own "
+                                 "(docs/thunderbolt-boltlink.md)" % (" and ".join(names), net), node=name))
     unknown = {}
     for s in strangers(facts):
         unknown.setdefault(s["node"], []).append(s)
@@ -332,7 +374,8 @@ def _direct_checks(pair, fa, fb, cable):
     pin = pair.get("pinned")
     found = direct_routes(pair, fa, fb, cable)
     # In 169.254.0.0/16 every Thunderbolt interface of one node shares the subnet with every one of the other, and
-    # the facts do not say which interface sits on which cable. Such routes of a pair are judged together: once
+    # facts without "tb_peer" (macOS, an older agent) do not say which interface sits on which cable. Where they
+    # do, `probe` leaves one Thunderbolt route a cable and this is moot. Such routes of a pair are judged together: once
     # one of them carried traffic the cable is accounted for and the rest are combinations across cables; when
     # none did, that is one fault, reported once.
     loose = [r for r, kind, _ in found if kind == "thunderbolt"
@@ -349,10 +392,12 @@ def _direct_checks(pair, fa, fb, cable):
                 continue  # link-local, and nothing answered: not evidence of a link between these two
             told = told or shared
             others = len(loose) - 1 if shared else 0
-            checks.append(_check("direct-link", FAIL, "%s did not carry traffic both ways%s%s: the pair is on %s" % (
+            why = (_shared_note(fa, r.get("a_iface")) or _shared_note(fb, r.get("b_iface"))) if (
+                kind == "thunderbolt") else None
+            checks.append(_check("direct-link", FAIL, "%s did not carry traffic both ways%s%s: the pair is on %s%s" % (
                 what, " (%s)" % "; ".join(str(e) for e in r["errors"]) if r.get("errors") else "",
                 ", nor did the %d other Thunderbolt route(s) between them in that subnet" % others if others else "",
-                _route_name(pin) if pin else "no route at all"), pair=names))
+                _route_name(pin) if pin else "no route at all", "; " + why if why else ""), pair=names))
             continue
         notes = []
         sa, sb = _speed(fa, r.get("a_iface")), _speed(fb, r.get("b_iface"))

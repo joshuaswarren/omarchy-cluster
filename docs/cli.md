@@ -104,6 +104,17 @@ behind an ACTIVE non-`rxe`/`siw` port in `/sys/class/infiniband` on Linux, an
 `rdma_en*` interface with `rdma_ctl` enabled on macOS). These two flags only label the
 route. The pinned route is still the fastest measured decode-eligible one.
 
+A Linux node also reports, for each Thunderbolt interface, the bus device it sits on
+(`tb_peer`, for example `2-1`: the entry of the machine at the other end of that cable).
+A machine with two cables has two such interfaces, and by default both get an address in
+`169.254.0.0/16`, so the addresses do not say which interface reaches which machine.
+Where the facts do, `thunderbolt` is set only on the interfaces of the cable that joins
+the pair. An address pair through an interface that sits on a cable to some other machine
+is recorded with `other_cable: true`: it is not decode-eligible, gets no bandwidth test
+and is never pinned, even when something answers on it (with `arp_ignore` 0, the default,
+the kernel carries it over another interface). A node that does not report `tb_peer`
+(macOS, an older agent) is treated as before.
+
 An `rdma_capable` route is then proved by one small transfer each way through the two
 agents (`roce_verify`), and only a verified route gets a `latency_us`; hops use the route
 when that is 50 us or less. The sending agent reports two times. `write_us` is one RDMA
@@ -141,9 +152,10 @@ exit code. A `--baseline` that cannot be read as a links table is a usage error 
 | `facts` | Fails when a node's agent did not answer. |
 | `thunderbolt-lanes` | Warns when a Thunderbolt cable to another host runs on one lane or unevenly. |
 | `thunderbolt-guest` | A host on a node's Thunderbolt bus is no node that reports that id. Ok when a node that reports no ids (macOS) has a Thunderbolt route there that carried traffic; otherwise a warning. Such a node accounts for one host: with more unknown hosts on the bus than nodes that could be them, a warning names them all. |
+| `addresses` | Warns when two Thunderbolt interfaces of one Linux node have an address in the same network. The node then sends what is for that network out of one of them only, and a machine on the other cable is not reached there: see [one network per cable](thunderbolt-boltlink.md#a-machine-with-two-cables-one-network-per-cable). |
 | `probed` | Fails when a pair is not in `links.json` or its probe failed. |
 | `route` | Fails when no route of the pair carried traffic both ways. Warns when the pinned route is Wi-Fi or an overlay. |
-| `direct-link` | A link the two nodes hold between them carried traffic: both ends on the Thunderbolt bus, or both on an active RDMA port, with addresses in one subnet, or both in a `/30` or `/31`. Fails when it did not. Warns when it is not the pinned route or its ends report different speeds. |
+| `direct-link` | A link the two nodes hold between them carried traffic: both ends on the Thunderbolt bus, or both on an active RDMA port, with addresses in one subnet, or both in a `/30` or `/31`. Fails when it did not, and says so when an end has that interface in one network with another of its cables. Warns when it is not the pinned route or its ends report different speeds. |
 | `rdma` | An RDMA route was verified by a transfer each way, its hop is inside the 50 us bound and it is the pinned route. A warning otherwise, with the reason: the pair's hops stay on TCP. |
 | `boltlink` | A Thunderbolt cable joins the pair and `tb_xdma` can use it. Warns when the cable is there and the module, its parameters or the device are not, or when only one end sees the other. |
 | `control-channel` | A pair `tb_xdma` can carry has a route off the Thunderbolt bus that answered, for the link's TCP channel. Warns when the cable is the pair's only link, or when the only route off it is Wi-Fi or an overlay. |

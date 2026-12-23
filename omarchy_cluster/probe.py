@@ -37,15 +37,41 @@ def iface_ips(node_facts):
     return out
 
 
+def _on_cable_to(ifc, bus, other_ids):
+    """Whether this interface sits on a Thunderbolt cable to the other node: True or False when the node says
+    which bus device the interface is on ("tb_peer"), lists that device on its bus, and the other node reports
+    router ids to match it against. None when it cannot be told: no Thunderbolt interface, an agent that does
+    not report "tb_peer", a device the node does not list, or an other node that reports no ids (macOS)."""
+    port = ifc.get("tb_peer")
+    if not ifc.get("thunderbolt") or not isinstance(port, str) or not port or not bus or not other_ids:
+        return None
+    entry = next((p for p in bus["peers"] if p.get("name") == port), None)
+    return None if entry is None else entry["unique_id"] in other_ids
+
+
 def candidate_routes(a, b):
-    """Every (interface, interface) route between two nodes, deduped by IP pair."""
+    """Every (interface, interface) route between two nodes, deduped by IP pair.
+
+    A machine with two Thunderbolt cables has two thunderbolt-net interfaces, and by default both get an address
+    in 169.254.0.0/16, as does every interface of every machine on the other ends. The addresses then say
+    nothing about which interface reaches which machine. Where both nodes report which bus device each
+    interface sits on, a route counts as the pair's Thunderbolt link only on the interfaces of the cable that
+    joins them. An address pair through an interface that sits on a cable to some other machine is marked
+    "other_cable": it is not this pair's cable, whatever answers on it (the kernel may carry it over another
+    interface), so it is not eligible, not bandwidth-tested and never pinned."""
+    from . import tbxdma_transport as tbx
+    bus_a, bus_b = tbx.bus_of(a), tbx.bus_of(b)
+    ids_a, ids_b = (bus_a or {}).get("local_uuids") or [], (bus_b or {}).get("local_uuids") or []
     routes = []
     seen = set()
     for ifa, ipa in iface_ips(a):
+        on_a = _on_cable_to(ifa, bus_a, ids_b)
         for ifb, ipb in iface_ips(b):
             if (ipa, ipb) in seen:
                 continue
             seen.add((ipa, ipb))
+            on_b = _on_cable_to(ifb, bus_b, ids_a)
+            elsewhere = on_a is False or on_b is False
             wireless = bool(ifa.get("wireless") or ifb.get("wireless"))
             ts = _is_tailscale(ipa) or _is_tailscale(ipb)
             roce = bool(ifa.get("rdma") and ifb.get("rdma"))
@@ -54,13 +80,15 @@ def candidate_routes(a, b):
                 "a_iface": ifa["name"], "a_ip": ipa,
                 "b_iface": ifb["name"], "b_ip": ipb,
                 "media": "tailscale" if ts else ("wifi" if wireless else "wired"),
-                "eligible_for_decode": not (wireless or ts),
-                "thunderbolt": bool(ifa.get("thunderbolt") and ifb.get("thunderbolt")),
+                "eligible_for_decode": not (wireless or ts or elsewhere),
+                "thunderbolt": bool(ifa.get("thunderbolt") and ifb.get("thunderbolt")) and not elsewhere,
                 "rdma_capable": roce,
                 "rtt_tcp_ms": None, "rtt_udp_ms": None,
                 "gbps_a2b": None, "gbps_b2a": None,
                 "latency_us": None, "path_mtu": None,
             }
+            if elsewhere:
+                route["other_cable"] = True
             route["link_class"] = link_class(route)
             routes.append(route)
     return routes
@@ -427,7 +455,7 @@ def rank_routes(routes):
             measured_gbps(r),
             -(rtt if rtt is not None else 1e9),
         )
-    return sorted((r for r in routes if measured_gbps(r) > 0), key=key, reverse=True)
+    return sorted((r for r in routes if measured_gbps(r) > 0 and not r.get("other_cable")), key=key, reverse=True)
 
 
 def pin_pair(routes):
@@ -469,7 +497,8 @@ def probe_all(nodes, seconds=3.0, names=None):
     """Probe every node pair; returns the links dict. Liveness for every route of every
     pair runs in parallel; bandwidth then runs one route at a time (parallel tests would
     share NICs and skew each other), on live decode-eligible routes only, or on the live
-    routes of a pair that has no eligible one."""
+    routes of a pair that has no eligible one; never on a route through an interface that
+    is cabled to some other machine ("other_cable")."""
     from concurrent.futures import ThreadPoolExecutor
     keys = sorted(names or nodes.keys())
     pairs, todo = [], []
@@ -495,7 +524,7 @@ def probe_all(nodes, seconds=3.0, names=None):
         up = {id(r) for r, ok in zip(todo, ex.map(live, todo)) if ok}
     for pair in pairs:
         alive = [r for r in pair["routes"] if id(r) in up]
-        for r in [r for r in alive if r["eligible_for_decode"]] or alive:
+        for r in [r for r in alive if r["eligible_for_decode"]] or [r for r in alive if not r.get("other_cable")]:
             try:
                 measure_bandwidth(r, nodes, seconds)
             except Exception as e:  # noqa: BLE001 - record and keep probing
