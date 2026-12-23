@@ -617,7 +617,10 @@ class Link:
         took. Returns only after the peer confirmed the exact bytes.
         ``cable=False`` keeps this message on the socket. ``payload`` is any
         bytes-like object and is not copied here: the cable path copies it
-        once, chunk by chunk, into the device's pool."""
+        once, chunk by chunk, into the device's pool. ``timeout`` (at least
+        three device waits and a second) bounds two waits, each on its own:
+        for the receiver to start reading, which a body for the cable is not
+        started without, and then for its confirmation."""
         self._alive()
         data = memoryview(payload)
         if data.format != "B" or data.ndim != 1:

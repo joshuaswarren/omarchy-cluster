@@ -133,6 +133,17 @@ def test_an_ack_that_never_comes_ends_the_send_at_its_deadline(monkeypatch, tmp_
     assert 3.0 <= clock.now - t0 < 3.01
 
 
+def test_a_send_that_fails_leaves_no_write_time_from_the_one_before(monkeypatch, tmp_path):
+    """A link is kept and used again. What it reports is of the last transfer, or nothing."""
+    link, _clock, path = scripted_sender(monkeypatch, tmp_path, [12e-6, 7e-6, 12e-6, 9e-6], ack_after_s=100e-6)
+    link.send_file(path, {}, deadline_s=5)
+    assert link.last_write_s == pytest.approx(7.1e-6, abs=0.2e-6)
+    link.shim.ack_after_s = 1e9  # the second transfer's ack never comes
+    with pytest.raises(rt.RoceUnavailable, match="receiver ack timeout"):
+        link.send_file(path, {}, deadline_s=1.0)
+    assert link.last_write_s is None
+
+
 # -- the agent --
 
 def _req(url, method, path, body=None, timeout=20):
@@ -145,17 +156,32 @@ def _req(url, method, path, body=None, timeout=20):
         return e.code, json.loads(e.read())
 
 
-def _post(url, path, obj):
-    return _req(url, "POST", path, body=json.dumps(obj).encode())
+def _post(url, path, obj, timeout=20):
+    return _req(url, "POST", path, body=json.dumps(obj).encode(), timeout=timeout)
+
+
+class Polled(rt.FakeShim):
+    """A receiving end that says when its owner first looks at the commit flag: the flag word is cleared and
+    the receive loop is polling, so a sender let go now is not ahead of its receiver."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.polling = threading.Event()
+
+    def read(self, off, n):
+        if n == 4 and off == len(self.wire) - 4:
+            self.polling.set()
+        return super().read(off, n)
 
 
 @pytest.fixture
 def one_agent(monkeypatch, tmp_path):
     """The real Handler with a FakeShim pair behind load_shim: the first link an agent opens is the receiving
-    end, the second the sending end, and a WRITE through one lands in the other's buffer."""
+    end, the second the sending end, and a WRITE through one lands in the other's buffer. Yields the agent's
+    address, its KV directory and the receiving end's shim."""
     monkeypatch.setattr(cluster_token, "read", lambda: TOKEN)
     monkeypatch.setattr(agent, "KV_DIR", str(tmp_path))
-    rx, tx = rt.FakeShim(qp=22, local_ip="169.254.1.2"), rt.FakeShim(qp=11, local_ip="169.254.1.1")
+    rx, tx = Polled(qp=22, local_ip="169.254.1.2"), rt.FakeShim(qp=11, local_ip="169.254.1.1")
     rx.peer, tx.peer = tx, rx
     order = iter([rx, tx])
 
@@ -173,7 +199,7 @@ def one_agent(monkeypatch, tmp_path):
     server = ThreadingHTTPServer(("127.0.0.1", 0), agent.Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        yield "http://127.0.0.1:%d" % server.server_port, str(tmp_path)
+        yield "http://127.0.0.1:%d" % server.server_port, str(tmp_path), rx
     finally:
         server.shutdown()
         server.server_close()
@@ -190,24 +216,24 @@ def armed_pair(url, kv_dir, name):
 
 
 def test_go_reports_the_write_time_beside_the_ack_wait(one_agent):
-    url, kv_dir = one_agent
+    url, kv_dir, rx = one_agent
     listen, arm = armed_pair(url, kv_dir, ".late-a")
     got = {}
     receiver = threading.Thread(target=lambda: got.update(_post(url, "/v1/roce-recv", {
-        "token": listen["token"], "peer": arm, "name": ".late-a-rx", "seconds": 20})[1]), daemon=True)
+        "token": listen["token"], "peer": arm, "name": ".late-a-rx", "seconds": 60}, timeout=90)[1]), daemon=True)
     receiver.start()
-    for _ in range(400):  # the receiver has claimed its session: it is past the lock and about to poll
-        if listen["token"] not in agent.Handler.roce_recv:
-            break
-        time.sleep(0.01)
-    code, go = _post(url, "/v1/roce-go", {"name": ".late-a", "seconds": 20, **{k: listen[k] for k in QP_KEYS}})
-    receiver.join(25)
+    assert rx.polling.wait(60), "the receiving end never began to poll"
+    code, go = _post(url, "/v1/roce-go", {"name": ".late-a", "seconds": 60, **{k: listen[k] for k in QP_KEYS}},
+                     timeout=90)
+    receiver.join(90)
     assert code == 200 and go["bytes"] == got["bytes"] == 256
-    assert go["write_us"] >= 0.1 and go["hop_us"] >= 0  # both are there, and a write is never reported as free
+    link = agent.Handler.roce_armed[".late-a"][1][0]  # kept armed: the link that sent
+    assert go["write_us"] == max(round(link.last_write_s * 1e6, 1), 0.1)  # its own WRITE time, in microseconds
+    assert go["hop_us"] == round(link.last_ack_wait_s * 1e6, 1)  # and the ack wait under its old name
 
 
 def test_a_go_whose_receiver_never_acks_gives_the_agent_back_in_the_callers_own_seconds(one_agent):
-    url, kv_dir = one_agent
+    url, kv_dir, _rx = one_agent
     listen, _arm = armed_pair(url, kv_dir, ".late-b")
     t0 = time.monotonic()
     code, go = _post(url, "/v1/roce-go", {"name": ".late-b", "seconds": 1, **{k: listen[k] for k in QP_KEYS}})
@@ -222,7 +248,7 @@ def test_a_go_whose_receiver_never_acks_gives_the_agent_back_in_the_callers_own_
 def test_a_seconds_field_that_is_not_a_time_is_refused_and_one_too_small_is_raised(one_agent, seconds, status_code):
     """Text is a bad request, and so is NaN, which would make a deadline that never arrives. A negative wait
     is raised to the 1 s floor: the send is tried, and ends there."""
-    url, kv_dir = one_agent
+    url, kv_dir, _rx = one_agent
     listen, _arm = armed_pair(url, kv_dir, ".late-c")
     code, _go = _post(url, "/v1/roce-go", {"name": ".late-c", "seconds": seconds, **{k: listen[k] for k in QP_KEYS}})
     assert code == status_code
@@ -231,7 +257,7 @@ def test_a_seconds_field_that_is_not_a_time_is_refused_and_one_too_small_is_rais
 
 
 def test_the_receiving_side_refuses_a_wait_that_is_not_a_number_too(one_agent):
-    url, kv_dir = one_agent
+    url, kv_dir, _rx = one_agent
     listen, arm = armed_pair(url, kv_dir, ".late-d")
     code, said = _post(url, "/v1/roce-recv", {"token": listen["token"], "peer": arm, "name": ".late-d-rx",
                                                "seconds": float("nan")})
@@ -307,6 +333,12 @@ def test_a_direction_with_no_timing_at_all_still_fails_the_verify(monkeypatch):
     route, _ = verified(monkeypatch, lambda ip: {"write_us": 7.0} if ip == "192.0.2.1" else {})
     assert route["roce_verify"].startswith("failed") and route["latency_us"] is None and route["roce_ack_us"] is None
     assert not rt.prefer_roce(route)
+
+
+def test_a_write_time_alone_is_enough_for_a_direction(monkeypatch):
+    route, _ = verified(monkeypatch, lambda ip: {"write_us": 7.0 if ip == "192.0.2.1" else 9.5})
+    assert (route["roce_verify"], route["latency_us"], route["roce_ack_us"]) == ("verified", 9.5, None)
+    assert rt.prefer_roce(route)
 
 
 # -- the four-node cluster: Studio and Spark on 100GbE, with agents that answer late --

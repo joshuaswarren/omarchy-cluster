@@ -229,9 +229,9 @@ def _roce_exchange(s_ip, s_port, r_ip, r_port, name, sender_ip, local_ip):
     host in it. ``hop_us`` is the sender's wait for the receiving agent to
     consume the chunk and ack it. That agent is started 0.3 s ahead and its
     receive loop sleeps 1 ms between polls by then, so ``hop_us`` is mostly
-    that sleep and the agent's scheduling. ``latency_us`` here is the first
-    when the sending agent reports it, and the second from an agent that
-    predates it."""
+    that sleep and the agent's scheduling. The ``latency_us`` returned here
+    is the first when the sending agent reports it, and the second from an
+    agent that predates it; ``ack_us`` is the second, when there is one."""
     listen = post(r_ip, r_port, "/v1/roce-listen",
                   {"local_ip": local_ip, "path_mtu": 1024}, timeout=30)
     arm = post(s_ip, s_port, "/v1/roce-arm",
@@ -264,7 +264,7 @@ def _roce_exchange(s_ip, s_port, r_ip, r_port, name, sender_ip, local_ip):
                            % (recv_result.get("error") or "no response"))
     write_us = go.get("write_us")
     return {"bytes": go["bytes"], "ack_us": go.get("hop_us"),
-            "hop_us": go.get("hop_us") if write_us is None else write_us,
+            "latency_us": go.get("hop_us") if write_us is None else write_us,
             "sha256": recv_result["sha256"],
             "path_mtu": listen.get("path_mtu")}
 
@@ -296,9 +296,9 @@ def verify_roce(route, nodes):
             raise RuntimeError("verify transfer corrupted the payload")
         # a one-direction timing is not a bidirectional latency bound:
         # without both, prefer_roce must not select the route
-        if ab["hop_us"] is None or ba["hop_us"] is None:
+        if ab["latency_us"] is None or ba["latency_us"] is None:
             raise RuntimeError("verify hop reported no measured latency")
-        route["latency_us"] = max(ab["hop_us"], ba["hop_us"])
+        route["latency_us"] = max(ab["latency_us"], ba["latency_us"])
         route["path_mtu"] = ab["path_mtu"] or ba["path_mtu"]
         route["roce_verify"] = "verified"
         # how long the receiving agents took to answer, for whoever reads the table: not a property of the link

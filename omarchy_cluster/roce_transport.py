@@ -1003,6 +1003,7 @@ class RoceLink:
         (the ack is itself an RDMA WRITE)."""
         if self.role != "sender":
             raise RoceUnavailable("send on a receiver link")
+        self.last_write_s = None  # of this transfer only: a send that fails, or a ring send, reports none
         if self.windowed:
             return self._send_windowed(path, deadline_s)
         # a reused QP carries the PREVIOUS transfer's consumed-count ack in
@@ -1052,10 +1053,12 @@ class RoceLink:
                 ack_wait_s += time.monotonic() - t_wait
         # Two timings, and they are different things.
         # last_write_s: the shortest 4-byte flag WRITE of this transfer, from
-        # the post to its completion. The shim returns from a WRITE once the
-        # peer's adapter has acknowledged it, so this is a round trip on the
-        # live path that no software on the other host takes part in (the
-        # chunk's data WRITE goes first and takes any first-packet cost).
+        # the post to its completion. The queue pair is reliable-connected
+        # (roce_shim.c, IBV_QPT_RC) and the shim polls for the completion, so
+        # the call returns once the peer's adapter has acknowledged the
+        # WRITE: a round trip on the live path that no software on the other
+        # host takes part in (the chunk's data WRITE goes first and takes
+        # any first-packet cost).
         # last_ack_wait_s: the wait, summed over chunks, for the peer's
         # receive loop to consume a chunk and write its ack back. That loop
         # sleeps between polls, 1 ms at a time once it has waited 5 ms, so

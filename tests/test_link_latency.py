@@ -9,10 +9,12 @@ a retry was spent, and a long body went by TCP, with not one frame lost. In a
 cluster of unlike machines the slow one is late every time.
 
 All of it runs on the pretend cable (``tbxdma_sim``) and, for the last tests,
-the four pretend nodes of ``tests/hetero.py``. No clock decides an outcome:
-the receiver is held back until the sender is seen to have started, and a
-device wait that would have to sit out its timeout meanwhile ends at once in
-the error the timeout ends in, and is counted.
+the four pretend nodes of ``tests/hetero.py``. No clock decides an outcome.
+The receiver is held back until the sender, having written its head, waits
+on its socket for an answer: with the ping that is the first thing it does,
+and without it the device calls come first. A device wait that would have to
+sit out its timeout while the receiver is held ends at once in the error the
+timeout ends in, and is counted.
 """
 import errno
 import os
@@ -30,7 +32,32 @@ from omarchy_cluster import tbxdma_sim
 from omarchy_cluster import tbxdma_transport as tbx
 from test_tbxdma_transport import Bg
 
-GRACE_S = 0.3  # how long a sender is given to walk into a device wait before its receiver is let go
+OPEN = []  # links made by held_pair, closed after each test
+
+
+@pytest.fixture(autouse=True)
+def close_what_was_opened():
+    yield
+    while OPEN:
+        try:
+            OPEN.pop().close()
+        except (OSError, tbx.LinkError):
+            pass
+
+
+class Watching:
+    """A link's socket that says when its owner next waits on it for something to read (``Link`` selects on
+    its socket before every read, and select asks for the descriptor)."""
+
+    def __init__(self, sock):
+        self._sock, self.reading = sock, threading.Event()
+
+    def fileno(self):
+        self.reading.set()
+        return self._sock.fileno()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
 
 
 def starved(dev):
@@ -66,6 +93,7 @@ def held_pair(**kw):
     sa, sb = socket.socketpair()
     kw = dict({"io_timeout_s": 2.0, "sync_timeout_s": 5.0, "cooloff_s": 1000.0, "min_cable_bytes": 0}, **kw)
     a, b = tbx.Link(sa, da, initiator=True, **kw), tbx.Link(sb, db, initiator=False, **kw)
+    OPEN.extend((a, b))
     peer = Bg(b.handshake)
     a.handshake()
     peer.result(30)
@@ -74,16 +102,18 @@ def held_pair(**kw):
 
 
 def to_a_late_receiver(tx, rx, payload, hold=None, **send_kw):
-    """``tx`` sends; ``rx`` reaches ``recv()`` only after the sender has started and has had time to walk into
-    a device wait if it is going to. Returns (the path the body took, what arrived)."""
+    """``tx`` sends; ``rx`` reaches ``recv()`` only once the sender has written its head and is waiting on its
+    socket for an answer. Whatever the sender does to the device before it asks the socket for anything, it
+    has done by then, against a receiver that was not there. Returns (the path the body took, what arrived)."""
+    if not isinstance(tx.sock, Watching):
+        tx.sock = Watching(tx.sock)
+    tx.sock.reading.clear()
     if hold is not None:
         hold.hold.set()
     sending = Bg(lambda: tx.send(payload, **send_kw))
-    assert select.select([rx.sock], [], [], 60)[0], "the sender never started"
+    assert tx.sock.reading.wait(60), "the sender never waited for an answer"
+    assert select.select([rx.sock], [], [], 60)[0], "the sender's head never reached the receiver"
     if hold is not None:
-        deadline = time.monotonic() + GRACE_S
-        while not hold.ran_out and time.monotonic() < deadline:
-            time.sleep(0.005)
         hold.hold.clear()
     got = bytes(rx.recv(60))
     return sending.result(60), got
