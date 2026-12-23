@@ -26,10 +26,15 @@ device:
   sequence number, length, payload CRC-32, and a CRC over the head itself. The
   receiver therefore knows each length before it touches the device, and
   waits in select() on the socket, not in a busy-polling ioctl.
-- The body then crosses the cable in chunks of at most 512 KiB. The receiver
-  answers each chunk on the cable with the CRC it read; the sender goes on
-  only when that matches. This paces the sender (the receive ring holds 256
-  frames) and bounds every wait.
+- The body then crosses the cable in chunks of 64 KiB (16 frames). The
+  receiver answers each chunk on the cable with the CRC it read; the sender
+  goes on only when that matches, so one chunk at most is in flight. That
+  pacing is the caller's job: SEND pushes a whole transfer at once and the
+  module keeps 128 receive buffers posted, so a burst the receiver is not yet
+  reading must fit them. Sixteen frames is the burst upstream's own one-way
+  soak sends between turns. The two ends settle the chunk size at the hello.
+- A body of one frame or less rides the socket with its head: the cable
+  would add a round trip of its own for bytes that fit the head's segment.
 - The receiver confirms the whole message on TCP (ACK) or refuses it (NAK).
   A message is delivered once, in order, or not at all.
 - Any device error, timeout or checksum mismatch switches the link to TCP:
@@ -50,8 +55,9 @@ round trip through the peer's ``recv()``; every device wait is bounded by
 What this does not do: it does not make a small message faster than TCP,
 because every message pays one TCP round trip for its head and its ACK. The
 cable carries the bulk. Nothing in the engines routes through it yet:
-``facts`` and ``probe`` report it, and ``python -m
-omarchy_cluster.tbxdma_transport`` checks and times a link. Setup:
+``facts`` and ``probe`` report it, ``python -m
+omarchy_cluster.tbxdma_transport`` checks a link, and ``python -m
+omarchy_cluster.tbxdma_bench`` measures one against TCP. Setup:
 docs/thunderbolt-boltlink.md.
 """
 from __future__ import annotations
@@ -75,7 +81,8 @@ import zlib
 
 # ---- kernel ABI: include/tb_xdma_uapi.h -------------------------------------
 FRAME_SIZE = 4096
-BUF_SIZE = FRAME_SIZE * 128          # one mmap pool each way: 512 KiB
+POOL_FRAMES = 128                    # frames in each pool, and receive buffers the module keeps posted
+BUF_SIZE = FRAME_SIZE * POOL_FRAMES  # one mmap pool each way: 512 KiB
 FLAG_FLUSH = 1
 MAX_TIMEOUT_MS = 600000              # the module clamps longer waits to this
 INFO_FMT = struct.Struct("=10I")     # struct tb_xdma_info
@@ -94,6 +101,15 @@ IOCTL_INFO = _ioc(2, 1, INFO_FMT.size)
 IOCTL_SYNC = _ioc(3, 2, SYNC_FMT.size)
 IOCTL_SEND = _ioc(3, 3, XFER_FMT.size)
 IOCTL_RECV = _ioc(3, 4, XFER_FMT.size)
+IOCTL_EXCHANGE = _ioc(3, 5, XFER_FMT.size)
+
+# SEND does not pace itself, and a burst the receiver is not yet reading has to
+# fit the posted receive buffers. Upstream's own one-way soak moves 16 frames,
+# then waits for the other side's turn; EXCHANGE holds itself to the same 16.
+CHUNK_BYTES = 16 * FRAME_SIZE                  # 64 KiB
+# The most a burst may be: with its sentinel and one sentinel not yet read it
+# still fits the 128 buffers. Larger than CHUNK_BYTES is for measurement.
+MAX_CHUNK = (POOL_FRAMES - 2) * FRAME_SIZE
 
 SYS_CLASS = "/sys/class/tb_xdma"
 SYS_PARAMS = "/sys/module/tb_xdma/parameters"
@@ -129,6 +145,7 @@ class Device:
     def __init__(self, path, opener=os.open, ioctl=fcntl.ioctl, mapper=mmap.mmap, closer=os.close):
         self.path, self._ioctl, self._closer = path, ioctl, closer
         self.fd = self.tx = self.rx = None
+        self.kernel_ns = 0  # the module's own clock for the last transfer, without our copies or the syscall
         try:
             self.fd = opener(path, os.O_RDWR)
             self.tx = mapper(self.fd, BUF_SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0)
@@ -152,18 +169,33 @@ class Device:
         self._ioctl(self.fd, IOCTL_SYNC, buf)
         return SYNC_FMT.unpack(buf)[1]
 
-    def send(self, data, timeout_ms):
-        n = len(data)
-        if not 0 < n <= BUF_SIZE:
-            raise ValueError("a transfer is 1 to %d bytes, not %d" % (BUF_SIZE, n))
-        self.tx[:n] = data
-        self._ioctl(self.fd, IOCTL_SEND, bytearray(XFER_FMT.pack(0, n, FLAG_FLUSH, int(timeout_ms), 0)))
-
-    def recv(self, nbytes, timeout_ms):
+    def _xfer(self, request, nbytes, flags, timeout_ms):
         if not 0 < nbytes <= BUF_SIZE:
             raise ValueError("a transfer is 1 to %d bytes, not %d" % (BUF_SIZE, nbytes))
-        self._ioctl(self.fd, IOCTL_RECV, bytearray(XFER_FMT.pack(0, nbytes, 0, int(timeout_ms), 0)))
+        buf = bytearray(XFER_FMT.pack(0, nbytes, flags, int(timeout_ms), 0))
+        self._ioctl(self.fd, request, buf)
+        self.kernel_ns = XFER_FMT.unpack(buf)[4]
+
+    def send(self, data, timeout_ms):
+        n = len(data)
+        if 0 < n <= BUF_SIZE:
+            self.tx[:n] = data
+        self._xfer(IOCTL_SEND, n, FLAG_FLUSH, timeout_ms)
+
+    def recv(self, nbytes, timeout_ms):
+        self._xfer(IOCTL_RECV, nbytes, 0, timeout_ms)
         return bytes(self.rx[:nbytes])
+
+    def exchange(self, data, timeout_ms):
+        """Send ``data`` and receive as many bytes in one call. Both ends make
+        the same call with the same length at the same point. The module keeps
+        the two directions within 16 frames of each other, so this is paced
+        for any length up to the pool."""
+        n = len(data)
+        if 0 < n <= BUF_SIZE:
+            self.tx[:n] = data
+        self._xfer(IOCTL_EXCHANGE, n, FLAG_FLUSH, timeout_ms)
+        return bytes(self.rx[:n])
 
     def close(self):
         for m in (self.tx, self.rx):
@@ -249,6 +281,7 @@ HEAD_LEN = 64
 _HEAD = struct.Struct("<8sBBHQQQI")  # magic, kind, flags, reserved, epoch, seq, length, payload crc32
 _PAD = HEAD_LEN - 4 - _HEAD.size
 MAX_MESSAGE = 1 << 32                # 4 GiB: larger payloads go as several messages (send_file does)
+INLINE_BYTES = 1 << 16               # a TCP body up to this size is written together with its head
 HELLO, DATA, ACK, NAK, PING, PONG, RESYNC, RESYNC_ACK, TBX_OK, TBX_BAD, BYE, CHUNK_ACK, PROBE = range(1, 14)
 VIA_TBX = 1                          # DATA: the body crosses the cable, not the socket
 HAS_TBX = 2                          # HELLO: this end holds a device
@@ -323,10 +356,18 @@ class Link:
     receives; one thread at a time. See the module docstring for the rules."""
 
     def __init__(self, sock, device=None, initiator=True, io_timeout_s=2.0, sync_timeout_s=15.0,
-                 cooloff_s=30.0, max_resyncs=3, clock=time.monotonic):
+                 cooloff_s=30.0, max_resyncs=3, clock=time.monotonic, chunk_bytes=CHUNK_BYTES,
+                 min_cable_bytes=FRAME_SIZE):
+        if chunk_bytes % FRAME_SIZE or not 0 < chunk_bytes <= MAX_CHUNK:
+            raise ValueError("chunk_bytes is a multiple of %d up to %d, not %r" % (FRAME_SIZE, MAX_CHUNK, chunk_bytes))
         self.sock, self.device, self.initiator = sock, device, initiator
         self.io_timeout_s, self.sync_timeout_s = io_timeout_s, sync_timeout_s
         self.cooloff_s, self.max_resyncs, self._clock = cooloff_s, max_resyncs, clock
+        # chunk: bytes per burst on the cable; the two ends settle on the smaller at the hello.
+        # min_cable_bytes: a body up to this size rides the socket with its head. One frame by
+        # default: such a body fits the segment its head is in, and the cable would add a round
+        # trip of its own. Set it from a measured crossover (tbxdma_bench reports one).
+        self.chunk, self.min_cable_bytes = chunk_bytes, min_cable_bytes
         self.epoch = 0
         self.tx_seq = self.rx_seq = 0
         self.tb_ok = False
@@ -336,7 +377,7 @@ class Link:
         self._dead = None
         self.stats = {"tb_messages": 0, "tb_bytes": 0, "tcp_messages": 0, "tcp_bytes": 0, "tb_failures": 0,
                       "resyncs": 0}
-        _keepalive(sock)
+        _tune(sock)
 
     # -- socket side: any fault here ends the link --
     def _die(self, exc):
@@ -468,10 +509,15 @@ class Link:
         reason in ``tb_reason``. Call it on both ends at once."""
         self._alive()
         mine = secrets.randbits(63) | 1
-        self._send_raw(pack_head(HELLO, 0, mine, flags=HAS_TBX if self.device else 0))
+        self._send_raw(pack_head(HELLO, 0, mine, self.chunk if self.device else 0,
+                                 flags=HAS_TBX if self.device else 0))
         h = self._read_head(timeout, (HELLO,))
         self.epoch = (mine ^ h.seq) or 1
         self._peer_has_tb = bool(h.flags & HAS_TBX)
+        if self._peer_has_tb:
+            if h.length % FRAME_SIZE or not 0 < h.length <= MAX_CHUNK:
+                self._die(FramingError("the peer's hello names a chunk of %d bytes" % h.length))
+            self.chunk = min(self.chunk, h.length)
         if self.device is None:
             return False
         if not self._peer_has_tb:
@@ -488,10 +534,25 @@ class Link:
             self.stats["resyncs"] += 1
             self._bring_up()
 
+    def cable_failed(self, reason):
+        """For a caller that used ``device`` itself and saw it fail: leave the
+        cable alone until a resync. Messages go by the socket meanwhile."""
+        self._tb_fail(reason)
+
+    def resync(self):
+        """Bring the cable up again now instead of after the cool-off: SYNC,
+        then a probe both ends confirm. The peer must be in ``recv()``.
+        Returns whether the cable is in use."""
+        self._alive()
+        if self.device is None or not self._peer_has_tb:
+            return False
+        self.stats["resyncs"] += 1
+        return self._bring_up()
+
     def _tb_send_body(self, data, seq):
         try:
-            for idx, off in enumerate(range(0, len(data), BUF_SIZE)):
-                chunk = data[off:off + BUF_SIZE]
+            for idx, off in enumerate(range(0, len(data), self.chunk)):
+                chunk = data[off:off + self.chunk]
                 self.device.send(chunk, self._io_ms())
                 want = pack_head(CHUNK_ACK, self.epoch, seq, idx, zlib.crc32(chunk))
                 if self.device.recv(HEAD_LEN, self._io_ms()) != want:
@@ -503,17 +564,18 @@ class Link:
     def _tb_recv_body(self, length, seq):
         parts = []
         try:
-            for idx, off in enumerate(range(0, length, BUF_SIZE)):
-                chunk = self.device.recv(min(BUF_SIZE, length - off), self._io_ms())
+            for idx, off in enumerate(range(0, length, self.chunk)):
+                chunk = self.device.recv(min(self.chunk, length - off), self._io_ms())
                 self.device.send(pack_head(CHUNK_ACK, self.epoch, seq, idx, zlib.crc32(chunk)), self._io_ms())
                 parts.append(chunk)
         except OSError as e:
             return None, "receive: %s" % _errname(e)
         return b"".join(parts), None
 
-    def send(self, payload, timeout=30.0):
+    def send(self, payload, timeout=30.0, cable=True):
         """Deliver one message; returns "tb_xdma" or "tcp", the path its body
-        took. Returns only after the peer confirmed the exact bytes."""
+        took. Returns only after the peer confirmed the exact bytes.
+        ``cable=False`` keeps this message on the socket."""
         self._alive()
         data = bytes(payload)
         if len(data) > MAX_MESSAGE:
@@ -522,12 +584,16 @@ class Link:
         self._maybe_resync()
         # The receiver may sit out a whole device wait before it can refuse.
         wait = max(timeout, 3 * self.io_timeout_s + 1)
-        for via_tb in ((True, False) if self.tb_ok and data else (False,)):
-            self._send_head(DATA, seq, len(data), crc, VIA_TBX if via_tb else 0)
+        for via_tb in ((True, False) if cable and self.tb_ok and len(data) > self.min_cable_bytes else (False,)):
+            head = pack_head(DATA, self.epoch, seq, len(data), crc, VIA_TBX if via_tb else 0)
             fault = None
             if via_tb:
+                self._send_raw(head)
                 fault = self._tb_send_body(data, seq)
-            elif data:
+            elif len(data) <= INLINE_BYTES:
+                self._send_raw(head + data)  # one write: the head never waits in the kernel for its body
+            else:
+                self._send_raw(head)
                 self._send_raw(data)
             verdict = self._read_head(wait, (ACK, NAK), seq)
             if via_tb and (fault or verdict.kind == NAK):
@@ -605,10 +671,18 @@ class Link:
             pass
 
 
-def _keepalive(sock, idle_s=5, interval_s=2, count=3):
-    """Kernel-side heartbeat on the control channel: a host that vanished is
-    noticed after about idle + interval * count seconds, whatever this
-    process is doing. Sockets that are not TCP (tests) are left alone."""
+def _tune(sock, idle_s=5, interval_s=2, count=3):
+    """Two settings on the control channel. TCP_NODELAY: a head and its body
+    are two writes and the answer is awaited after them, the pattern Nagle's
+    algorithm holds back until the peer's delayed ACK; without it the echo
+    of a small message took about 90 ms on loopback. Keepalive: a host
+    that vanished is noticed after about idle + interval * count seconds,
+    whatever this process is doing. Sockets that are not TCP (tests) are
+    left alone."""
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         for name, value in (("TCP_KEEPIDLE", idle_s), ("TCP_KEEPALIVE", idle_s), ("TCP_KEEPINTVL", interval_s),
