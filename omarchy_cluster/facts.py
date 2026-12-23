@@ -474,6 +474,12 @@ def cached_models():
         return {}
 
 
+def transports():
+    """What this node could carry beyond plain TCP. Detection only: nothing here opens a device."""
+    from . import tbxdma_transport
+    return {"mcdma": mcdma(), "tb_xdma": tbxdma_transport.detect()}
+
+
 def collect_facts():
     facts = {
         "agent_version": AGENT_VERSION,
@@ -490,7 +496,7 @@ def collect_facts():
         "interfaces": interfaces(),
         "boot_id": boot_id(),
         "tools": {"iperf3": bool(shutil.which("iperf3"))},
-        "transports": {"mcdma": mcdma()},
+        "transports": transports(),
     }
     if platform.system() == "Darwin":
         facts.update(macos_memory())

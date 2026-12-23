@@ -381,6 +381,10 @@ def links_table(links):
         m = pair.get("mcdma")
         if m:
             lines.append("  rdma: %s (%s)" % ("eligible" if m.get("eligible") else "not available", m.get("reason")))
+        t = pair.get("tb_xdma")
+        if t:
+            lines.append("  tb_xdma: %s (%s)%s" % ("eligible" if t.get("eligible") else "not available",
+                                                   t.get("reason"), "; " + t["warning"] if t.get("warning") else ""))
         pinned = pair.get("pinned") or {}
         for r in pair["routes"]:
             is_pin = bool(pinned and (r["a_ip"], r["b_ip"]) == (pinned.get("a_ip"), pinned.get("b_ip")))
