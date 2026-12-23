@@ -372,6 +372,7 @@ def cmd_probe(args):
 
 
 def links_table(links):
+    from . import tbxdma_transport
     lines = []
     for pair in links.get("pairs", []):
         lines.append("%s <-> %s" % (pair["a"], pair["b"]))
@@ -384,7 +385,9 @@ def links_table(links):
         t = pair.get("tb_xdma")
         if t:
             cable = {True: "; cabled to each other", False: "; not cabled to each other"}.get(t.get("cabled"), "")
-            if cable and t.get("a_device") and t.get("b_device"):
+            if t.get("cabled") is True and t.get("cable") != tbxdma_transport.BOTH_ENDS:
+                cable = "; cabled (%s)" % t.get("cable")  # one end's word: say whose
+            elif cable and t.get("a_device") and t.get("b_device"):
                 cable += " (%s, %s)" % (t["a_device"], t["b_device"])
             lines.append("  tb_xdma: %s (%s)%s%s" % ("eligible" if t.get("eligible") else "not available",
                                                      t.get("reason"), "; " + t["warning"] if t.get("warning") else "",
@@ -419,9 +422,9 @@ def cmd_check_links(args):
         if baseline is None:  # a baseline the user named must be read; without it nothing is held to it
             sys.exit("--baseline %s: cannot read it as a links file" % args.baseline)
     nodes = discover.discover_nodes(mdns_timeout=args.mdns_timeout)
-    report = link_discovery.check(nodes, probe_mod.load_links(args.links), baseline)
-    print(json.dumps(report, indent=2) if args.json else link_discovery.format_report(report, args.strict))
-    if not link_discovery.ready(report["checks"], args.strict):
+    report = link_discovery.check(nodes, probe_mod.load_links(args.links), baseline, strict=args.strict)
+    print(json.dumps(report, indent=2) if args.json else link_discovery.format_report(report))
+    if not report["ready"]:  # the same verdict the report carries, whichever way it was printed
         sys.exit(2)
     return report
 

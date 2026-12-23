@@ -244,11 +244,15 @@ def test_a_cable_on_one_lane_and_a_cable_only_one_end_sees_are_flagged(cluster):
     assert detail(report, "thunderbolt-lanes", node="m5") == [
         "one lane or uneven directions on 0-1 (20.0 Gb/s x 1 in, 20.0 Gb/s x 1 out): check the cable"]
     cluster.edit(lambda base: base["m2max"]["thunderbolt"].update(peers=[], device_peers={}))
-    report = ld.check(*cluster.probe())
+    nodes, links = cluster.probe()
+    report = ld.check(nodes, links)
     assert status(report, "boltlink", BOLT) == ["warn"]
     assert detail(report, "boltlink", BOLT) == [
         "a Thunderbolt cable joins them and tb_xdma can use it; only b's sysfs names the other end: a has not "
         "found it on its bus"]
+    # the probe's own table says whose word it is, and names no pair of devices it cannot place
+    assert ("  tb_xdma: eligible (both ends have a tb_xdma link); cabled (only b's sysfs names the other end: a has "
+            "not found it on its bus)\n") in cli.links_table(links)
 
 
 def test_agents_that_report_no_bus_leave_the_cable_to_the_handshake(cluster):
@@ -293,6 +297,22 @@ def test_link_local_addresses_alone_do_not_make_a_link():
     assert ld._direct_checks(pair, fa, fb, tbx.pair_cable(fa, fb))[0]["detail"] == (
         "the Thunderbolt link thunderbolt0 169.254.1.1 -> thunderbolt0 169.254.2.2 did not carry traffic both ways "
         "(unreachable): the pair is on no route at all")
+    # a second Thunderbolt port on a, cabled to some third host: its address shares 169.254.0.0/16 with b's, and
+    # nothing says which of a's interfaces sits on the cable to b. One carried traffic: the other is no fault.
+    fa["interfaces"].append({"name": "thunderbolt1", "ips": [{"ip": "169.254.9.9", "prefix": 16}], "thunderbolt": True})
+    good, cross = probe.candidate_routes(fa, fb)
+    good.update(gbps_a2b=18.0, gbps_b2a=18.0, rtt_tcp_ms=0.2)
+    cross["errors"] = ["unreachable"]
+    both = {"a": "a", "b": "b", "routes": [cross, good], "pinned": good}
+    assert [(c["status"], c["detail"]) for c in ld._direct_checks(both, fa, fb, tbx.pair_cable(fa, fb))] == [
+        ("ok", "the Thunderbolt link thunderbolt0 169.254.1.1 -> thunderbolt0 169.254.2.2 carried 18.00 Gb/s")]
+    # neither carried traffic: the cable sysfs names is not working, and that is one fault, said once
+    good.update(gbps_a2b=None, gbps_b2a=None, rtt_tcp_ms=None, errors=["unreachable"])
+    neither = ld._direct_checks(dict(both, pinned=None), fa, fb, tbx.pair_cable(fa, fb))
+    assert [(c["status"], c["detail"]) for c in neither] == [
+        ("fail", "the Thunderbolt link thunderbolt1 169.254.9.9 -> thunderbolt0 169.254.2.2 did not carry traffic "
+                 "both ways (unreachable), nor did the 1 other Thunderbolt route(s) between them in that subnet: "
+                 "the pair is on no route at all")]
 
 
 # ---- a link that is gone ----
@@ -527,3 +547,10 @@ def test_check_links_prints_the_report_and_exits_2_when_a_link_is_gone(cluster, 
         cli.main(["check-links", "--links", now, "--strict"])
     assert e.value.code == 2
     assert capsys.readouterr().out.splitlines()[-1] == "NOT AS DISCOVERED: rdma (spark <-> studio)"
+    with pytest.raises(SystemExit) as e:  # and the report says what the exit code says, in either form
+        cli.main(["check-links", "--links", now, "--strict", "--json"])
+    report = json.loads(capsys.readouterr().out)
+    assert e.value.code == 2 and (report["ready"], report["strict"]) == (False, True)
+    cli.main(["check-links", "--links", now, "--json"])
+    report = json.loads(capsys.readouterr().out)
+    assert (report["ready"], report["strict"]) == (True, False)

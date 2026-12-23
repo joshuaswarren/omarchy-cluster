@@ -820,6 +820,9 @@ def bus_of(facts):
                              if isinstance(dev, str) and isinstance(uid, str)}}
 
 
+BOTH_ENDS = "each end's sysfs names the other"
+
+
 def pair_cable(fa, fb):
     """Whether a Thunderbolt cable joins these two nodes, from both nodes'
     facts: {"cabled": True, False or None, "reason", "a_sees_b", "b_sees_a",
@@ -844,7 +847,7 @@ def pair_cable(fa, fb):
                                        if uid in theirs["local_uuids"]), None)
     out["a_sees_b"], out["b_sees_a"] = out["a_link"] is not None, out["b_link"] is not None
     if out["a_sees_b"] and out["b_sees_a"]:
-        out.update(cabled=True, reason="each end's sysfs names the other")
+        out.update(cabled=True, reason=BOTH_ENDS)
     elif out["a_sees_b"] or out["b_sees_a"]:
         seer, blind = ("a", "b") if out["a_sees_b"] else ("b", "a")
         out.update(cabled=True, reason="only %s's sysfs names the other end: %s has not found it on its bus"

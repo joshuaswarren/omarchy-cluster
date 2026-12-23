@@ -118,7 +118,8 @@ This does. It reads the nodes' facts and the stored table, sends no traffic and 
 nothing. One line per check (`ok`, `warn`, `fail`, `skip`), then one line per pair saying
 what its hops and its bulk transfers can ride, then `LINKS AS DISCOVERED` or
 `NOT AS DISCOVERED` with the checks that failed. Exit code 0, or 2 when a check failed;
-`--strict` counts a warning as a failure.
+`--strict` counts a warning as a failure, and the report's `ready` says the same as the
+exit code. A `--baseline` that cannot be read as a links table is a usage error (exit 1).
 
 | Check | What it says |
 |---|---|
@@ -134,8 +135,8 @@ what its hops and its bulk transfers can ride, then `LINKS AS DISCOVERED` or
 | `drift` | `links.json` still describes the nodes. Fails when a pinned route's address is gone from its node; warns when the cable or the RDMA port it was measured over is no longer reported. Run `probe` again. |
 | `baseline` | With `--baseline`: every Thunderbolt or RDMA route that carried traffic in that table, and every pinned route, carries traffic now, and `tb_xdma` can carry the pairs it could. Fails when a link carries nothing; warns under half the speed or when a verified RoCE path is no longer one. |
 | `stale` | Warns when `links.json` names a node that was not found now. |
-| `connected` | Fails when the pinned routes leave the nodes in more than one group. |
-| `ring` | Names an order of all nodes that closes a ring and its weakest hop. Warns when none closes. |
+| `connected` | Fails when the pinned routes leave the nodes in more than one group. Skipped when fewer than two nodes answered. |
+| `ring` | With three or more nodes: names an order of all of them that closes a ring and its weakest hop. Warns when none closes. |
 
 A link that dies can take with it the facts that showed it: an unplugged port is no
 longer an active RDMA port, an unplugged cable leaves no host on the bus. After the next

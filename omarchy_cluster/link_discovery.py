@@ -298,15 +298,29 @@ def _node_checks(nodes, facts, links):
 def _direct_checks(pair, fa, fb, cable):
     checks, names = [], (pair["a"], pair["b"])
     pin = pair.get("pinned")
-    for r, kind, sure in direct_routes(pair, fa, fb, cable):
+    found = direct_routes(pair, fa, fb, cable)
+    # In 169.254.0.0/16 every Thunderbolt interface of one node shares the subnet with every one of the other, and
+    # the facts do not say which interface sits on which cable. Such routes of a pair are judged together: once
+    # one of them carried traffic the cable is accounted for and the rest are combinations across cables; when
+    # none did, that is one fault, reported once.
+    loose = [r for r, kind, _ in found if kind == "thunderbolt"
+             and _network(fa, r.get("a_ip")).prefixlen < 30 and _network(fa, r.get("a_ip")).subnet_of(LINK_LOCAL)]
+    accounted, told = any(probe.measured_gbps(r) > 0 for r in loose), False
+    for r, kind, sure in found:
         what = "the %s link %s" % ({"thunderbolt": "Thunderbolt", "rdma": "RDMA"}.get(kind, kind), _route_name(r))
         carried = probe.measured_gbps(r) > 0
         if not carried:
+            shared = any(r is x for x in loose)
+            if shared and (accounted or told):
+                continue
             if not sure and r.get("rtt_tcp_ms") is None:
                 continue  # link-local, and nothing answered: not evidence of a link between these two
-            checks.append(_check("direct-link", FAIL, "%s did not carry traffic both ways%s: the pair is on %s"
-                                 % (what, " (%s)" % "; ".join(str(e) for e in r["errors"]) if r.get("errors") else "",
-                                    _route_name(pin) if pin else "no route at all"), pair=names))
+            told = told or shared
+            others = len(loose) - 1 if shared else 0
+            checks.append(_check("direct-link", FAIL, "%s did not carry traffic both ways%s%s: the pair is on %s" % (
+                what, " (%s)" % "; ".join(str(e) for e in r["errors"]) if r.get("errors") else "",
+                ", nor did the %d other Thunderbolt route(s) between them in that subnet" % others if others else "",
+                _route_name(pin) if pin else "no route at all"), pair=names))
             continue
         notes = []
         sa, sb = _speed(fa, r.get("a_iface")), _speed(fb, r.get("b_iface"))
@@ -541,10 +555,10 @@ def _cluster_checks(facts, links):
     return checks
 
 
-def check(nodes, links, baseline=None):
+def check(nodes, links, baseline=None, strict=False):
     """All the checks, as one report. ``nodes`` is what ``discover.discover_nodes`` returns ({name: {"facts",
     "error", ...}}); ``links`` is probe's table, or None when there is none yet; ``baseline`` is a table saved
-    when the cluster was as built, or None."""
+    when the cluster was as built, or None. ``strict`` makes a warning count against ``ready``."""
     facts = _facts(nodes)
     given, links, baseline = links, table(links), table(baseline)
     checks = _node_checks(nodes, facts, links)
@@ -555,10 +569,11 @@ def check(nodes, links, baseline=None):
     return {"schema": SCHEMA, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "links_generated": (links or {}).get("generated"),
             "baseline_generated": (baseline or {}).get("generated"), "nodes": sorted(nodes or {}),
-            "ready": ready(checks), "checks": checks, "pairs": summary}
+            "strict": bool(strict), "ready": ready(checks, strict), "checks": checks, "pairs": summary}
 
 
-def format_report(report, strict=False):
+def format_report(report, strict=None):
+    strict = report.get("strict", False) if strict is None else strict
     def scope(c):
         if c.get("pair"):
             return "%s <-> %s" % tuple(c["pair"])
