@@ -11,7 +11,8 @@ cable and every machine of each pretend cluster, one at a time and two at a time
 - no stage is on a machine that is gone, and every hop of the ring, the one home included, is on a route that
   carries traffic both ways now, which is the route the plan names;
 - the ring through the machines chosen is the best ring those machines have;
-- a fault on a cable that no hop of the ring rides changes nothing;
+- a fault on a cable that no hop of the ring rides changes nothing, and while the machines of the plan can
+  still reach each other a cable pulled leaves each of them the stage it had;
 - a fault never lets the model run on fewer machines, and where the same machines still run it, never on a
   faster ring; with every fault cleared the plan is the plan as built;
 - a table whose pin still names the pulled cable gives the plan of a table pinned afresh.
@@ -20,6 +21,11 @@ Nothing here is a machine. The clusters are ``placement_bench``'s seeded ones an
 hand like the lab's (two large machines on a 100GbE cable, two laptops on a Thunderbolt cable, all on a
 LAN); every figure in a table is made up. A "probe" here is ``probed()`` below: it writes what a real probe
 records for a route that answers nothing, and pins each pair again. No probe ran.
+
+How far the search is the planner's own judge: ``best_pipeline`` looks at every set and every order by
+itself, and takes a machine's layer count from ``planner.max_layers`` and a pair's speed from
+``planner.pair_weight``. So here a pair's speed is worked out a second time from the table's own figures
+(``weight()``), and a stage's layers are held to the machine's free memory by plain arithmetic.
 """
 import copy
 import itertools
@@ -46,7 +52,9 @@ def cables(links):
 def probed(links, pulled=(), off=(), pin_again=True):
     """The table of a probe run with the cables of the pairs in ``pulled`` out and the machines in ``off``
     without power: a route that cannot carry traffic answers nothing, in either direction. With
-    ``pin_again=False`` each pair keeps the pin it had, as a table does between two probes."""
+    ``pin_again=False`` each pair keeps the pin it had, which for a pulled cable is then a pin on a route that
+    carries nothing. (A probe of the machines that answer leaves a dead machine's pairs out, or records them
+    with no routes: the test of machines going off tries both shapes as well.)"""
     out = copy.deepcopy(links)
     pulled = {frozenset(pair) for pair in pulled}
     for pair in out["pairs"]:
@@ -71,10 +79,36 @@ def ring_of(plan):
     return [stage["node"] for stage in plan.get("stages", [])]
 
 
+def carried(route):
+    """What a route carries both ways by its own two figures: nothing unless both directions were measured."""
+    a2b, b2a = route.get("gbps_a2b"), route.get("gbps_b2a")
+    return min(a2b, b2a) if a2b and b2a else 0.0
+
+
+def weight(links, a, b):
+    """Gb/s of the pair's best route by the pin's rule (a route decode may use first, then the faster, then
+    the shorter round trip), from the table's figures alone: not the planner's code and not the probe's."""
+    best = (0, 0.0, 0.0)
+    for pair in links["pairs"]:
+        if {pair["a"], pair["b"]} == {a, b}:
+            for route in pair.get("routes", []):
+                if carried(route) > 0:
+                    rtt = route.get("rtt_tcp_ms")
+                    best = max(best, (1 if route.get("eligible_for_decode") else 0, carried(route),
+                                      -(rtt if rtt is not None else 1e9)))
+    return best[1]
+
+
 def best_ring_gbps(links, names):
-    """The highest weakest hop any ring through exactly these machines can have."""
+    """The highest weakest hop any ring through exactly these machines can have. A ring is the same ring
+    from any of its machines, so the first stays put and the rest take every order."""
     first, rest = names[0], names[1:]
-    return max(planner.ring_bottleneck(links, [first, *order]) for order in itertools.permutations(rest))
+    return max(min(weight(links, a, b) for a, b in zip([first, *order], [*order, first]))
+               for order in itertools.permutations(rest))
+
+
+def stages_of(plan):
+    return sorted((stage["node"], stage["max_layers"]) for stage in plan.get("stages", []))
 
 
 def hold(nodes, links, info, off=()):
@@ -92,7 +126,9 @@ def hold(nodes, links, info, off=()):
     assert set(ring) <= set(alive) and len(set(ring)) == len(ring)
     assert plan["decode_tail"] == ring[-1] and plan["mode"] == ("pipeline" if len(ring) > 1 else "replica")
     assert sum(stage["max_layers"] for stage in plan["stages"]) >= info["layers"]
-    assert all(stage["max_layers"] >= 1 for stage in plan["stages"])
+    for stage in plan["stages"]:  # at least a layer, and no more layers than the machine's free memory holds
+        assert 1 <= stage["max_layers"]
+        assert stage["max_layers"] * info["weights_bytes"] / info["layers"] <= alive[stage["node"]]["memory_free_bytes"]
     if len(ring) > 1:
         hops = list(zip(ring, ring[1:])) + [(ring[-1], ring[0])]
         for a, b in hops:
@@ -105,7 +141,9 @@ def hold(nodes, links, info, off=()):
             assert boundary["route"] == "%s:%s -> %s:%s" % (route["a_iface"], route["a_ip"], route["b_iface"],
                                                              route["b_ip"])
             assert boundary["gbps"] == probe.measured_gbps(route) and boundary["latency_us"] == route["latency_us"]
-        assert planner.ring_bottleneck(links, ring) == best_ring_gbps(links, ring)
+            assert boundary["gbps"] == weight(links, boundary["from"], boundary["to"])
+        slowest = min(weight(links, a, b) for a, b in hops)
+        assert planner.ring_bottleneck(links, ring) == slowest == best_ring_gbps(links, ring) > 0
     return plan, verdict
 
 
@@ -206,6 +244,8 @@ def test_with_any_one_cable_pulled_the_plan_is_the_best_the_rest_allows_and_come
         assert no_better(plan, built, now, links), pair
         if not rides(built, links, pair):
             assert plan == built, "a cable no hop rides was pulled and the plan moved: %r" % (pair,)
+        elif best_ring_gbps(now, ring_of(built)) > 0:  # its machines still reach each other: each keeps its stage
+            assert stages_of(plan) == stages_of(built), pair
         # between two probes the table still pins the pulled cable: the planner must not ride it
         assert planner.plan_placement(nodes, probed(links, pulled=[pair], pin_again=False), info) == plan, pair
     assert planner.plan_placement(nodes, probed(links), info) == built  # all plugged back in and probed: as built
@@ -238,6 +278,11 @@ def test_with_any_one_machine_off_the_plan_is_on_the_others_and_comes_back_as_bu
         # and one that leaves the machine's pairs out altogether, as a probe of the others writes it
         without = {"pairs": [p for p in now["pairs"] if gone not in (p["a"], p["b"])]}
         assert planner.plan_placement(left(nodes, [gone]), without, info) == plan, gone
+        # and one that records them with no routes, as a probe given a machine without facts writes it
+        no_facts = {"pairs": [p if gone not in (p["a"], p["b"]) else
+                              {"a": p["a"], "b": p["b"], "error": "missing agent facts", "routes": [], "pinned": None}
+                              for p in now["pairs"]]}
+        assert planner.plan_placement(left(nodes, [gone]), no_facts, info) == plan, gone
     assert planner.plan_placement(nodes, links, info) == built
 
 
@@ -269,7 +314,7 @@ def test_the_planner_takes_the_larger_machines_before_the_faster_ring_so_losing_
 
 # -- the lab's four machines, by name --
 
-def test_the_lab_as_built_runs_each_model_on_the_fewest_machines_over_its_cables():
+def test_the_lab_as_built_runs_each_model_on_the_fewest_machines_with_a_cable_under_each_hop_it_can():
     nodes, links = lab()
     assert ring_of(planner.plan_placement(nodes, links, lab_model(40))) == ["studio"]  # ties: the first of the two
     two = planner.plan_placement(nodes, links, lab_model(180))

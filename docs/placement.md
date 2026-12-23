@@ -173,17 +173,19 @@ pretend clusters (`tests/test_placement_failover.py`,
 has been tried by pulling a real cable.
 
 - **A cable pulled.** The pair's route over the cable answers nothing and the
-  pair is pinned to what is left, usually the network. The same machines keep
-  the same stages; the hop moves and its latency and path MTU go from the
-  plan's boundary. A ring of four or more may turn so that no hop needs the
-  pair at all. A cable that no hop rode changes nothing.
+  pair is pinned to what is left, usually the network. While the machines of
+  the plan can still reach each other, each keeps the stage it had; the hop
+  moves and its latency and path MTU go from the plan's boundary. A ring of
+  four or more may turn so that no hop needs the pair at all. A cable that no
+  hop rode changes nothing.
 - **Between two probes** the table still pins the pulled cable. The planner
   does not ride a pinned route that has lost a direction: it ranks the pair's
   stored routes again, and the plan is the one a fresh table gives.
 - **A machine that stops answering** holds no stage. The model moves to the
-  fewest machines that can still hold it, or there is no plan and the reason
-  says which of memory and links is missing. A machine that held no stage
-  leaves the plan as it was.
+  fewest machines that can still hold it, or there is no plan. The reason then
+  is a missing link when some set of the machines left has the memory and its
+  ring cannot close, and memory when no set has it. A machine that held no
+  stage leaves the plan as it was.
 - **Plugged back in, or back up, and probed:** the plan is the plan as built.
   The order faults came and went in leaves nothing behind.
 - **`--stages N` is exact.** With a machine gone the model may need one more

@@ -1,15 +1,16 @@
 """Cables pulled and plugged back under a pipeline of five machines, and the placement that follows them.
 
 ``tests/test_multinode_faults.py`` takes one fault at a time and follows it through. Here three cables come and
-go in every combination between runs, and two of them inside one run; and in the second half the order the
-pipeline is brought up in is the planner's own, made afresh each time from a links table that says what the
-pretend cables are doing at that moment:
+go in every combination between runs, and two of them are set to go inside one run; and in the second half
+the order the pipeline is brought up in is the planner's own, made afresh each time from a links table that
+says what the pretend cables are doing at that moment:
 
 - a hop is on its cable (RoCE) exactly when the cable is in at bring-up, and on TCP otherwise, whatever the
   other cables are doing and whatever came before;
 - a cable that is out carries no WRITE; one that is in carries them from both ends;
-- cables that go inside a run end it cleanly: no rank hangs, none is handed a wrong byte, nobody is more than
-  one step ahead, every socket and queue pair is given back;
+- a run with two cables set to go ends cleanly at whichever goes first (a rank that meets a dead cable ends,
+  and its neighbours with it, so the other cable is usually still in when the run is over): no rank hangs,
+  none is handed a wrong byte, nobody is more than one step ahead, every socket and queue pair is given back;
 - each cable comes back by itself: plugged in again, the next bring-up puts its hop on RoCE and leaves a hop
   whose cable is still out on TCP;
 - the plan made from the table of the moment is a ring the machines left can run, the pipeline comes up in
@@ -152,11 +153,16 @@ def cut_points(count):
 
 
 @pytest.mark.parametrize("first, second", list(itertools.combinations(CABLED, 2)))
-def test_two_cables_going_inside_one_run_end_it_cleanly_and_each_comes_back_by_itself(first, second):
+def test_a_run_with_two_cables_set_to_go_ends_cleanly_at_whichever_goes_first_and_each_comes_back_by_itself(
+        first, second):
+    """Each cable is set to go at its first, middle or last WRITE from one end, in every pairing. The run ends
+    at the one whose WRITE comes first; set at its first WRITE against the other's last, each of the two is
+    that one in turn."""
     net = five()
     one_epoch(net, (), seed=3)
     carried = writes(net)  # what a clean run of this seed posts on each cable, from each end
     assert all(min(carried[pair]) >= 4 for pair in (first, second))
+    went_first = set()
     for side_a, side_b in ((0, 1), (1, 0)):
         for at_a in cut_points(carried[first][side_a]):
             for at_b in cut_points(carried[second][side_b]):
@@ -169,7 +175,15 @@ def test_two_cables_going_inside_one_run_end_it_cleanly_and_each_comes_back_by_i
                 where = (first, side_a, at_a, second, side_b, at_b, records)
                 assert set(ends) <= {"done", "error"} and "error" in ends, where
                 assert max(done) - min(done) <= 1 and net.leaks() == ([], []), where
-                assert not (net.cable(*first).up and net.cable(*second).up), where
+                gone = [pair for pair in (first, second) if not net.cable(*pair).up]
+                assert gone, where
+                last_a, last_b = carried[first][side_a] - 1, carried[second][side_b] - 1
+                if (at_a, at_b) == (0, last_b):
+                    assert gone == [first], where
+                if (at_a, at_b) == (last_a, 0):
+                    assert gone == [second], where
+                went_first.update(gone)
+    assert went_first == {first, second}
     # both out now, whatever the last run left: the pipeline runs on the network alone,
     # and each cable plugged back in takes its own hop back and no other
     assert one_epoch(net, (first, second), seed=4)[0] == expected(list(range(5)), (first, second))
@@ -231,7 +245,10 @@ def placed(net, off=(), seed=0):
                 for b in plan["boundaries"]]
     before = writes(net)
     chain = net.chain([NAMES.index(name) for name in ring])
-    assert chain.transports == promised, (ring, plan["boundaries"])
+    # three things that must agree: what the plan's routes promise, what the cables themselves are doing
+    # (read from the cables, not from the table), and what the hops negotiated
+    out = tuple(pair for pair in CABLED if not net.cable(*pair).up)
+    assert promised == expected(chain.order, out) == chain.transports, (ring, plan["boundaries"])
     assert [b["path_mtu"] for b in plan["boundaries"]] == [
         min(net.mtu[a], net.mtu[b]) if kind == "rocev2" else None
         for kind, (a, b) in zip(promised, zip(chain.order, chain.order[1:]))]
@@ -287,6 +304,8 @@ def test_both_cables_of_the_ring_pulled_leaves_the_ring_on_the_network_and_one_b
 
 @pytest.mark.parametrize("gone", [0, 1, 2, 3])
 def test_a_machine_that_leaves_mid_run_is_replaced_by_the_one_spare_and_taken_back_when_it_returns(gone):
+    """The rank leaves before its third step. Every other rank ends in an error inside that step, wherever in
+    the chain it is: each step ends with a gather that walks the whole chain, through the rank that left."""
     net = five()
     built = placed(net)
     order = [NAMES.index(name) for name in built[0]]

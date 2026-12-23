@@ -40,6 +40,9 @@ NO_LINK = "no feasible plan: a boundary lacks a measured pinned route"
 TCP2, TCP3, TCP4 = ["tcp"] * 2, ["tcp"] * 3, ["tcp"] * 4
 
 # model -> (the ring, or why there is none; each hop's transport for a bulk lap; and for a lap of small hops)
+# The ring orders are the planner's as it is: the largest machines hold the stages, the ring through them has
+# the best weakest hop, and of equal rings the first in list order wins. A change to any of those moves these
+# tables, and should move them on purpose.
 BUILT = {
     "one": (["studio"], None, None),
     "two": (["studio", "spark"], TCP2, ["rocev2", "rocev2"]),
