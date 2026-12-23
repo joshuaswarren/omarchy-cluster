@@ -91,6 +91,7 @@ RoCE arm uses.
 - `results/mtu1500-1.json`, `mtu1500-2.json`, `mtu2034-1.json`, `mtu2034-2.json`: the four `roce_bench --mode tcp`
   reports as the client printed them.
 - `results/iperf-summary.json`: rate, retransmits and MSS of the eight iperf3 runs, taken from iperf3's own JSON.
+- `results/ping.txt`: the three ping summaries (8 pings in all), so the round-trip range above is a small sample.
 
 ## Not checked
 

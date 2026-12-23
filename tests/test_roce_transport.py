@@ -1287,6 +1287,7 @@ def test_roce_bench_ab_loopback_fakeshim_and_tcp():
 def test_roce_bench_tcp_only_runs_without_a_shim(monkeypatch):
     """--mode tcp: the TCP arm alone. No shim is loaded on either end, so it runs on a host whose RDMA driver does
     not have the card, and the report says which addresses and segment size it measured."""
+    import socket as _socket
     from omarchy_cluster import roce_bench
 
     def no_device(*a, **k):
@@ -1314,7 +1315,10 @@ def test_roce_bench_tcp_only_runs_without_a_shim(monkeypatch):
             assert rep["tcp"][sz][m]["ok"] is True
             assert rep["tcp"][sz][m]["p50_us"] > 0
     assert rep["tcp_path"]["local"] == "127.0.0.1" and rep["tcp_path"]["peer"] == "127.0.0.1"
-    assert rep["tcp_path"]["mss"] is None or rep["tcp_path"]["mss"] > 0
+    if hasattr(_socket, "TCP_MAXSEG"):  # Linux and macOS both report it on a connected socket
+        assert isinstance(rep["tcp_path"]["mss"], int) and rep["tcp_path"]["mss"] > 0
+    else:
+        assert rep["tcp_path"]["mss"] is None
     assert rep["reduce_kernel"] in ("c", "python") and srv["reduce_kernel"] == rep["reduce_kernel"]
     table = roce_bench.format_tcp_table(rep)
     assert table.startswith("TCP only: 127.0.0.1 -> 127.0.0.1")
@@ -1323,10 +1327,10 @@ def test_roce_bench_tcp_only_runs_without_a_shim(monkeypatch):
 
 @pytest.mark.parametrize("hello, needle", [
     ({"qpn": 21, "gid": "fe80::1"}, "--mode tcp"),  # what an --mode ab peer sends first
+    (["not", "an", "object"], "--mode tcp"),
     ({"mode": "tcp", "reduce_kernel": "other"}, "reduce kernels differ"),
 ])
 def test_roce_bench_tcp_only_refuses_a_peer_it_cannot_be_compared_with(hello, needle):
-    import socket as _socket
     from omarchy_cluster import roce_bench
 
     base_port = _two_adjacent_loopback_ports()
@@ -1342,6 +1346,8 @@ def test_roce_bench_tcp_only_refuses_a_peer_it_cannot_be_compared_with(hello, ne
     t.start()
     ctrl = roce_bench.connect_retry("127.0.0.1", base_port, 10.0)
     data = roce_bench.connect_retry("127.0.0.1", base_port + 1, 10.0)
+    ctrl.settimeout(10.0)  # a server that never answers fails this test instead of holding it
+    data.settimeout(10.0)
     try:
         roce_bench._send_json_line(ctrl, hello)
         assert roce_bench._recv_json_line(ctrl)["mode"] == "tcp"
@@ -1352,6 +1358,68 @@ def test_roce_bench_tcp_only_refuses_a_peer_it_cannot_be_compared_with(hello, ne
     assert not t.is_alive()
     assert len(srv_err) == 1 and isinstance(srv_err[0], RuntimeError), srv_err
     assert needle in str(srv_err[0])
+
+
+def test_roce_bench_tcp_only_measures_on_the_same_kind_of_socket_as_the_ab(monkeypatch):
+    """A socket with a timeout is polled before each read. run_ab measures TCP with a blocking server and a client at
+    15 s; --mode tcp must hand the measurement the same, or the two modes' figures differ by more than the route."""
+    from omarchy_cluster import roce_bench
+
+    seen = {}
+
+    def record(name, role, ctrl_sock, ch, sizes, is_roce):
+        seen[role] = (name, ctrl_sock.gettimeout(), ch.sock.gettimeout(), is_roce)
+        return {}
+
+    monkeypatch.setattr(roce_bench, "_measure_transport", record)
+    base_port = _two_adjacent_loopback_ports()
+    cli_err = []
+
+    def run_cli():
+        try:
+            roce_bench.run_tcp("client", host="127.0.0.1", port=base_port, sizes=(256,))
+        except BaseException as e:
+            cli_err.append(e)
+
+    t = threading.Thread(target=run_cli, daemon=True)
+    t.start()
+    roce_bench.run_tcp("server", host="127.0.0.1", port=base_port, sizes=(256,), hello_timeout_s=5.0)
+    t.join(timeout=10.0)
+    assert not cli_err, cli_err
+    assert seen == {"server": ("tcp", None, None, False), "client": ("tcp", 15.0, 15.0, False)}
+
+
+@pytest.mark.parametrize("open_data, needle", [(False, "no data connection"), (True, "no hello")])
+def test_roce_bench_tcp_only_server_gives_up_on_a_peer_that_stops_halfway(open_data, needle):
+    """A client that connects and then goes quiet must not hold the server for ever."""
+    import time as _time
+    from omarchy_cluster import roce_bench
+
+    base_port = _two_adjacent_loopback_ports()
+    srv_err = []
+
+    def run_srv():
+        try:
+            roce_bench.run_tcp("server", host="127.0.0.1", port=base_port, sizes=(256,), hello_timeout_s=0.5)
+        except BaseException as e:
+            srv_err.append(e)
+
+    t = threading.Thread(target=run_srv, daemon=True)
+    t.start()
+    held = [roce_bench.connect_retry("127.0.0.1", base_port, 10.0)]
+    try:
+        if open_data:
+            held.append(roce_bench.connect_retry("127.0.0.1", base_port + 1, 10.0))
+        t0 = _time.monotonic()
+        t.join(timeout=10.0)
+        waited = _time.monotonic() - t0
+    finally:
+        for s_held in held:
+            s_held.close()
+    assert not t.is_alive()
+    assert len(srv_err) == 1 and isinstance(srv_err[0], RuntimeError), srv_err
+    assert needle in str(srv_err[0])
+    assert waited < 5.0
 
 
 def test_roce_bench_cli_tcp_mode_prints_the_tcp_table(monkeypatch, capsys):

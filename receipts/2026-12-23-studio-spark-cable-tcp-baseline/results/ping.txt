@@ -1,0 +1,10 @@
+Ping on the cable during the runs, Spark to Mac, as ping printed its summary line.
+
+MTU 1500, before the runs, 3 x 56 bytes:
+rtt min/avg/max/mdev = 0.702/0.750/0.819/0.049 ms
+
+MTU 2034, 3 x 2006 bytes with don't-fragment (-M do -s 2006), 0% loss:
+rtt min/avg/max/mdev = 0.360/0.380/0.401/0.016 ms
+
+MTU 1500, after the MTU was put back, 2 x 56 bytes:
+rtt min/avg/max/mdev = 0.280/0.280/0.281/0.000 ms

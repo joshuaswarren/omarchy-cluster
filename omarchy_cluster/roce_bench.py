@@ -539,7 +539,7 @@ def _tcp_path(sock):
 
 
 def run_tcp(role, host="127.0.0.1", port=19485, sizes=DEFAULT_SIZES,
-            tcp_host=None):
+            tcp_host=None, hello_timeout_s=15.0):
     """The TCP arm of the A/B alone: the same four measurements over a
     persistent TCP_NODELAY socket, with no RDMA device on either end.
 
@@ -548,9 +548,17 @@ def run_tcp(role, host="127.0.0.1", port=19485, sizes=DEFAULT_SIZES,
     `host`, the data socket to `tcp_host` (default `host`), as in run_ab.
 
     The reduce step uses the C kernel of libroce_shim when the library is
-    present and plain Python otherwise; "reduce_kernel" records which, and the
-    client refuses a pair that differs, since the allreduce rows would not be
-    comparable."""
+    present and plain Python otherwise; "reduce_kernel" records which, and
+    either end refuses a pair that differs, since the allreduce rows would not
+    be comparable.
+
+    The server waits for a client as long as it takes. Once one has connected,
+    its data connection and its hello must arrive within `hello_timeout_s`, so
+    a peer that stops halfway ends the server instead of holding it. After the
+    hello the server's sockets block without a timeout and the client's carry
+    15 s, exactly as in run_ab: a socket with a timeout is polled before each
+    read, and the two modes' TCP figures must come from the same kind of
+    socket."""
     lib = roce_transport.load_shim_lib()
     kernel = "c" if lib is not None and hasattr(lib, _C_ADD_SYMS[roce_transport.DTYPE_F32][0]) else "python"
     hello = {"mode": "tcp", "reduce_kernel": kernel}
@@ -568,10 +576,19 @@ def run_tcp(role, host="127.0.0.1", port=19485, sizes=DEFAULT_SIZES,
             srv_data.listen(1)
 
             ctrl, _ = srv_ctrl.accept()
-            data, _ = srv_data.accept()
-            ctrl.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            peer = _recv_json_line(ctrl)
+            srv_data.settimeout(hello_timeout_s)
+            try:
+                data, _ = srv_data.accept()
+                ctrl.settimeout(hello_timeout_s)
+                ctrl.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                peer = _recv_json_line(ctrl)
+            except socket.timeout:
+                raise RuntimeError(
+                    "peer connected and then sent no %s within %.0f s"
+                    % ("hello" if data is not None else "data connection", hello_timeout_s))
             _send_json_line(ctrl, hello)
+            ctrl.settimeout(None)
+            data.settimeout(None)
         else:
             ctrl = connect_retry(host, port, 15.0)
             ctrl.settimeout(15.0)
@@ -580,10 +597,10 @@ def run_tcp(role, host="127.0.0.1", port=19485, sizes=DEFAULT_SIZES,
             data.settimeout(15.0)
             _send_json_line(ctrl, hello)
             peer = _recv_json_line(ctrl)
-        if peer.get("mode") != "tcp":
+        if not isinstance(peer, dict) or peer.get("mode") != "tcp":
             raise RuntimeError(
                 "peer is not in --mode tcp (it sent %r): run the same mode on both ends"
-                % (sorted(peer),))
+                % (sorted(peer) if isinstance(peer, dict) else peer,))
         if peer.get("reduce_kernel") != kernel:
             raise RuntimeError(
                 "reduce kernels differ (here %s, peer %s): build libroce_shim on both ends or neither"
