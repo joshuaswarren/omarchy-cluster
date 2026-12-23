@@ -435,6 +435,13 @@ def mcdma_pair(fa, fb):
     return out
 
 
+def pair_transports(fa, fb):
+    """Per-pair transport eligibility recorded in links.json. Route choice is unchanged (TCP):
+    these say what could carry the pair, not what does."""
+    from . import tbxdma_transport
+    return {"mcdma": mcdma_pair(fa, fb), "tb_xdma": tbxdma_transport.pair_eligible(fa, fb)}
+
+
 def probe_all(nodes, seconds=3.0, names=None):
     """Probe every node pair; returns the links dict. Liveness for every route of every
     pair runs in parallel; bandwidth then runs one route at a time (parallel tests would
@@ -451,8 +458,7 @@ def probe_all(nodes, seconds=3.0, names=None):
                               "pinned": None})
                 continue
             routes = candidate_routes(fa, fb)
-            pairs.append({"a": a, "b": b, "routes": routes, "pinned": None,
-                          "mcdma": mcdma_pair(fa, fb)})
+            pairs.append({"a": a, "b": b, "routes": routes, "pinned": None, **pair_transports(fa, fb)})
             todo += routes
 
     def live(r):

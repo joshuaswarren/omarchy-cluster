@@ -1,0 +1,752 @@
+"""BoltLink (tb_xdma) Thunderbolt transport: bulk bytes over the cable's DMA
+rings, with a TCP control channel that is also the fallback data path.
+
+BoltLink (https://github.com/zachcolem/boltlink) is an out-of-tree Linux
+kernel module. Two Linux hosts joined by a Thunderbolt 3/4 or USB4 cable that
+both load ``tb_xdma.ko`` each get ``/dev/tb_xdmaN``; frames written on one end
+land in the other end's memory without the network stack. This module speaks
+its pool-mode ioctls directly (no C library), pinned to the ABI of
+``include/tb_xdma_uapi.h`` at boltlink commit a8e96d7.
+
+What the kernel interface gives, and what it leaves to the caller:
+
+- A frame carries no sequence number and no length. A receive must ask for
+  exactly the bytes the peer sent, or the kernel fails it (EIO); a stream that
+  slips by a whole transfer is accepted silently.
+- One process may hold the device, every ioctl holds it for its whole run, and
+  a receive busy-polls a CPU until its timeout. There is no poll() or select().
+- Frames are raw application bytes: no peer authentication, no encryption.
+- After any error both peers must run the SYNC handshake before more data.
+
+So this module never lets the device decide what a message is. A ``Link`` is
+one authenticated TCP connection plus, when both ends have one, a tb_xdma
+device:
+
+- Every message is announced on TCP by a 64-byte head: kind, link epoch,
+  sequence number, length, payload CRC-32, and a CRC over the head itself. The
+  receiver therefore knows each length before it touches the device, and
+  waits in select() on the socket, not in a busy-polling ioctl.
+- The body then crosses the cable in chunks of at most 512 KiB. The receiver
+  answers each chunk on the cable with the CRC it read; the sender goes on
+  only when that matches. This paces the sender (the receive ring holds 256
+  frames) and bounds every wait.
+- The receiver confirms the whole message on TCP (ACK) or refuses it (NAK).
+  A message is delivered once, in order, or not at all.
+- Any device error, timeout or checksum mismatch switches the link to TCP:
+  the same message is sent again on the socket, and the cable is used again
+  only after a cool-off and a fresh SYNC plus a nonce probe that both ends
+  confirm. A device problem never raises to the caller.
+- A fault on the TCP channel itself (peer gone, a wait that ran out half way
+  through a frame, a head that fails its checks) ends the link with
+  ``LinkError``: the position in the stream is then unknown, so nothing more
+  is read from it.
+
+Liveness: TCP keepalive probes run in the kernel on the control channel, so a
+dead host is noticed even while this process computes; ``ping()`` measures a
+round trip through the peer's ``recv()``; every device wait is bounded by
+``io_timeout_s``.
+
+What this does not do: it does not make a small message faster than TCP,
+because every message pays one TCP round trip for its head and its ACK. The
+cable carries the bulk. Nothing in the engines routes through it yet:
+``facts`` and ``probe`` report it, and ``python -m
+omarchy_cluster.tbxdma_transport`` checks and times a link. Setup:
+docs/thunderbolt-boltlink.md.
+"""
+from __future__ import annotations
+
+import collections
+import errno
+import fcntl
+import hashlib
+import hmac
+import json
+import mmap
+import os
+import platform
+import secrets
+import select
+import socket
+import struct
+import sys
+import time
+import zlib
+
+# ---- kernel ABI: include/tb_xdma_uapi.h -------------------------------------
+FRAME_SIZE = 4096
+BUF_SIZE = FRAME_SIZE * 128          # one mmap pool each way: 512 KiB
+FLAG_FLUSH = 1
+MAX_TIMEOUT_MS = 600000              # the module clamps longer waits to this
+INFO_FMT = struct.Struct("=10I")     # struct tb_xdma_info
+SYNC_FMT = struct.Struct("=II")      # struct tb_xdma_sync: timeout_ms, drained_frames
+XFER_FMT = struct.Struct("=IIIIQ")   # struct tb_xdma_xfer: offset, len, flags, timeout_ms, elapsed_ns
+INFO_FIELDS = ("domain_index", "link_speed_gbps", "link_width", "tx_hopid", "rx_hopid", "frame_size",
+               "buf_size", "crc_errors", "overrun_errors", "peer_ready")
+
+
+def _ioc(direction, nr, size):
+    """asm-generic/ioctl.h, the layout arm64 and x86_64 use: dir:2 size:14 type:8 nr:8."""
+    return (direction << 30) | (size << 16) | (ord("X") << 8) | nr
+
+
+IOCTL_INFO = _ioc(2, 1, INFO_FMT.size)
+IOCTL_SYNC = _ioc(3, 2, SYNC_FMT.size)
+IOCTL_SEND = _ioc(3, 3, XFER_FMT.size)
+IOCTL_RECV = _ioc(3, 4, XFER_FMT.size)
+
+SYS_CLASS = "/sys/class/tb_xdma"
+SYS_PARAMS = "/sys/module/tb_xdma/parameters"
+DEV_DIR = "/dev"
+
+
+class TbxdmaUnavailable(Exception):
+    """The cable path cannot be used here; the caller stays on TCP."""
+
+
+class LinkError(Exception):
+    """The link's TCP channel failed or lost its place. The link is finished."""
+
+
+class FramingError(LinkError):
+    """A head or a payload failed its checks."""
+
+
+class LinkTimeout(LinkError):
+    """The peer did not answer in time."""
+
+
+def _errname(e):
+    return errno.errorcode.get(e.errno, str(e.errno)) if isinstance(e, OSError) and e.errno else str(e)
+
+
+class Device:
+    """One open /dev/tb_xdmaN in pool mode. The kernel allows one opener per
+    device and starts the rings on open, so nothing opens it just to look.
+    Methods raise OSError with the kernel's errno; ``Link`` turns those into a
+    switch to TCP."""
+
+    def __init__(self, path, opener=os.open, ioctl=fcntl.ioctl, mapper=mmap.mmap, closer=os.close):
+        self.path, self._ioctl, self._closer = path, ioctl, closer
+        self.fd = self.tx = self.rx = None
+        try:
+            self.fd = opener(path, os.O_RDWR)
+            self.tx = mapper(self.fd, BUF_SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0)
+            self.rx = mapper(self.fd, BUF_SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE,
+                             offset=BUF_SIZE)
+        except (OSError, ValueError) as e:
+            self.close()
+            why = {errno.EBUSY: "another process holds it", errno.EACCES: "no permission (root-only by default)",
+                   errno.ENOENT: "no such device", errno.ENODEV: "the Thunderbolt peer is gone"}
+            raise TbxdmaUnavailable("%s: %s" % (path, why.get(getattr(e, "errno", None), _errname(e))))
+
+    def info(self):
+        buf = bytearray(INFO_FMT.size)
+        self._ioctl(self.fd, IOCTL_INFO, buf)
+        return dict(zip(INFO_FIELDS, INFO_FMT.unpack(buf)))
+
+    def sync(self, timeout_ms):
+        """The rendezvous both peers run before data and after any error.
+        Returns the stale frames it discarded."""
+        buf = bytearray(SYNC_FMT.pack(min(int(timeout_ms), MAX_TIMEOUT_MS), 0))
+        self._ioctl(self.fd, IOCTL_SYNC, buf)
+        return SYNC_FMT.unpack(buf)[1]
+
+    def send(self, data, timeout_ms):
+        n = len(data)
+        if not 0 < n <= BUF_SIZE:
+            raise ValueError("a transfer is 1 to %d bytes, not %d" % (BUF_SIZE, n))
+        self.tx[:n] = data
+        self._ioctl(self.fd, IOCTL_SEND, bytearray(XFER_FMT.pack(0, n, FLAG_FLUSH, int(timeout_ms), 0)))
+
+    def recv(self, nbytes, timeout_ms):
+        if not 0 < nbytes <= BUF_SIZE:
+            raise ValueError("a transfer is 1 to %d bytes, not %d" % (BUF_SIZE, nbytes))
+        self._ioctl(self.fd, IOCTL_RECV, bytearray(XFER_FMT.pack(0, nbytes, 0, int(timeout_ms), 0)))
+        return bytes(self.rx[:nbytes])
+
+    def close(self):
+        for m in (self.tx, self.rx):
+            if m is not None:
+                m.close()
+        if self.fd is not None:
+            self._closer(self.fd)
+        self.fd = self.tx = self.rx = None
+
+
+# ---- detection, for facts and probe -----------------------------------------
+
+def _param(sys_params, name):
+    try:
+        with open(os.path.join(sys_params, name)) as f:
+            raw = f.read().strip()
+    except OSError:
+        return None
+    if raw in ("Y", "N"):
+        return raw == "Y"
+    try:
+        return int(raw)
+    except ValueError:
+        return raw
+
+
+def detect(sys_class=SYS_CLASS, sys_params=SYS_PARAMS, dev_dir=DEV_DIR, system=None, access=os.access):
+    """tb_xdma on this node: {"available", "reason", "devices"[, "params"]}.
+    Read from sysfs only. The device is not opened: the kernel allows one
+    opener, and opening starts the Thunderbolt rings."""
+    if (system or platform.system()) != "Linux":
+        return {"available": False, "reason": "tb_xdma is a Linux kernel module", "devices": []}
+    if not os.path.isdir(sys_params):
+        return {"available": False, "reason": "tb_xdma module not loaded", "devices": []}
+    params = {k: _param(sys_params, k) for k in ("hopid", "e2e", "rx_cached")}
+    try:
+        names = sorted(n for n in os.listdir(sys_class) if n.startswith("tb_xdma"))
+    except OSError:
+        names = []
+    if not names:
+        return {"available": False, "reason": "module loaded, no Thunderbolt peer running it", "devices": [],
+                "params": params}
+    devices = [os.path.join(dev_dir, n) for n in names]
+    usable = [d for d in devices if access(d, os.R_OK | os.W_OK)]
+    if not usable:
+        return {"available": False, "reason": "no read/write access to %s" % ", ".join(devices), "devices": [],
+                "params": params}
+    return {"available": True, "reason": "module loaded, %d link(s)" % len(usable), "devices": usable,
+            "params": params}
+
+
+def pair_eligible(fa, fb):
+    """Whether tb_xdma could carry this pair, from both nodes' facts: both
+    report a usable device and the module parameters that must match do.
+    Two nodes that each have a link are not thereby cabled to each other;
+    ``Link.handshake`` proves that with a nonce sent over the cable."""
+    sides = []
+    for side, f in (("a", fa), ("b", fb)):
+        t = (f or {}).get("transports", {}).get("tb_xdma")
+        if t is None:
+            return {"eligible": False, "reason": "%s: agent does not report tb_xdma" % side}
+        if not t.get("available"):
+            return {"eligible": False, "reason": "%s: %s" % (side, t.get("reason"))}
+        sides.append(t.get("params") or {})
+    for key in ("hopid", "e2e"):
+        if sides[0].get(key) != sides[1].get(key):
+            return {"eligible": False, "reason": "%s differs (a: %s, b: %s); it must match on both peers"
+                    % (key, sides[0].get(key), sides[1].get(key))}
+    out = {"eligible": True, "reason": "both ends have a tb_xdma link"}
+    slow = [side for side, p in zip("ab", sides) if p.get("rx_cached") is False]
+    if slow:
+        out["warning"] = ("rx_cached=0 on %s: on Apple M1-class Thunderbolt controllers the receive pool is "
+                          "then uncached memory and reads are slow" % " and ".join(slow))
+    return out
+
+
+# ---- framing ----------------------------------------------------------------
+MAGIC = b"OCTBX01\n"
+HEAD_LEN = 64
+_HEAD = struct.Struct("<8sBBHQQQI")  # magic, kind, flags, reserved, epoch, seq, length, payload crc32
+_PAD = HEAD_LEN - 4 - _HEAD.size
+MAX_MESSAGE = 1 << 32                # 4 GiB: larger payloads go as several messages (send_file does)
+HELLO, DATA, ACK, NAK, PING, PONG, RESYNC, RESYNC_ACK, TBX_OK, TBX_BAD, BYE, CHUNK_ACK, PROBE = range(1, 14)
+VIA_TBX = 1                          # DATA: the body crosses the cable, not the socket
+HAS_TBX = 2                          # HELLO: this end holds a device
+ECHO = 4                             # PROBE: the answer
+
+Head = collections.namedtuple("Head", "kind flags epoch seq length crc")
+
+
+def pack_head(kind, epoch, seq, length=0, crc=0, flags=0):
+    body = _HEAD.pack(MAGIC, kind, flags, 0, epoch, seq, length, crc) + bytes(_PAD)
+    return body + struct.pack("<I", zlib.crc32(body))
+
+
+def unpack_head(buf):
+    """The head in ``buf``; FramingError when it is cut short, damaged, not
+    ours, of an unknown kind or names an impossible length."""
+    if len(buf) != HEAD_LEN:
+        raise FramingError("a head is %d bytes, got %d" % (HEAD_LEN, len(buf)))
+    body, (crc,) = bytes(buf[:-4]), struct.unpack("<I", bytes(buf[-4:]))
+    if zlib.crc32(body) != crc:
+        raise FramingError("head checksum mismatch")
+    magic, kind, flags, _reserved, epoch, seq, length, pcrc = _HEAD.unpack(body[:_HEAD.size])
+    if magic != MAGIC:
+        raise FramingError("not a tbxdma head (magic %r)" % magic)
+    if not HELLO <= kind <= PROBE:
+        raise FramingError("unknown head kind %d" % kind)
+    if length > MAX_MESSAGE:
+        raise FramingError("head names %d bytes, over the %d limit" % (length, MAX_MESSAGE))
+    return Head(kind, flags, epoch, seq, length, pcrc)
+
+
+def authenticate(sock, key, initiator, timeout=10.0):
+    """Mutual proof that both ends hold ``key`` (the cluster token), before
+    anything else is read from the socket. Each side sends a nonce, then an
+    HMAC-SHA256 over both nonces under a label for its role, so a tag cannot
+    be played back at its sender. It authenticates the connection, not each
+    later frame, and nothing is encrypted: run the link on the cable's own
+    network, not across a shared one."""
+    if not key:
+        raise LinkError("no cluster token: refusing an unauthenticated link")
+    key = key.encode() if isinstance(key, str) else key
+    mine = secrets.token_bytes(32)
+    sock.settimeout(timeout)
+    try:
+        sock.sendall(mine)
+        theirs = _exact(sock, 32)
+        first, second = (mine, theirs) if initiator else (theirs, mine)
+        tags = [hmac.new(key, label + first + second, hashlib.sha256).digest()
+                for label in (b"omarchy-tbxdma-initiator", b"omarchy-tbxdma-responder")]
+        sock.sendall(tags[0 if initiator else 1])
+        if not hmac.compare_digest(_exact(sock, 32), tags[1 if initiator else 0]):
+            raise LinkError("the peer does not hold this cluster's token")
+    except (OSError, EOFError) as e:
+        raise LinkError("authentication did not complete: %s" % (e,))
+    finally:
+        sock.settimeout(None)
+
+
+def _exact(sock, n):
+    out = b""
+    while len(out) < n:
+        part = sock.recv(n - len(out))
+        if not part:
+            raise EOFError("peer closed during authentication")
+        out += part
+    return out
+
+
+class Link:
+    """Ordered, checked messages between two nodes: over the cable when it
+    works, over the socket when it does not. One side sends while the other
+    receives; one thread at a time. See the module docstring for the rules."""
+
+    def __init__(self, sock, device=None, initiator=True, io_timeout_s=2.0, sync_timeout_s=15.0,
+                 cooloff_s=30.0, max_resyncs=3, clock=time.monotonic):
+        self.sock, self.device, self.initiator = sock, device, initiator
+        self.io_timeout_s, self.sync_timeout_s = io_timeout_s, sync_timeout_s
+        self.cooloff_s, self.max_resyncs, self._clock = cooloff_s, max_resyncs, clock
+        self.epoch = 0
+        self.tx_seq = self.rx_seq = 0
+        self.tb_ok = False
+        self.tb_reason = "not negotiated" if device else "no local tb_xdma device"
+        self._peer_has_tb = False
+        self._retry_at = 0.0
+        self._dead = None
+        self.stats = {"tb_messages": 0, "tb_bytes": 0, "tcp_messages": 0, "tcp_bytes": 0, "tb_failures": 0,
+                      "resyncs": 0}
+        _keepalive(sock)
+
+    # -- socket side: any fault here ends the link --
+    def _die(self, exc):
+        self._dead = self._dead or str(exc)
+        raise exc
+
+    def _alive(self):
+        if self._dead:
+            raise LinkError("the link is finished: %s" % self._dead)
+
+    def _send_raw(self, data):
+        try:
+            self.sock.sendall(data)
+        except OSError as e:
+            self._die(LinkError("control channel write failed: %s" % _errname(e)))
+
+    def _send_head(self, kind, seq=0, length=0, crc=0, flags=0):
+        self._send_raw(pack_head(kind, self.epoch, seq, length, crc, flags))
+
+    def _recv_exact(self, n, deadline, idle_ok=False):
+        """n bytes from the socket. A wait that ends before the first byte of
+        a head is a quiet line (LinkTimeout, the link lives on); one that ends
+        inside a frame loses the stream's place and ends the link."""
+        buf = bytearray(n)
+        view, got = memoryview(buf), 0
+        while got < n:
+            wait = None if deadline is None else deadline - self._clock()
+            try:
+                ready = (wait is None or wait > 0) and select.select([self.sock], [], [], wait)[0]
+                k = self.sock.recv_into(view[got:]) if ready else None
+            except (OSError, ValueError) as e:
+                self._die(LinkError("control channel read failed: %s" % _errname(e)))
+            if k is None:
+                exc = LinkTimeout("no answer from the peer in time")
+                if idle_ok and got == 0:
+                    raise exc
+                self._die(exc)
+            if k == 0:
+                self._die(LinkError("the peer closed the link"))
+            got += k
+        return bytes(buf)
+
+    def _read_head(self, timeout, expect=None, seq=None, idle_ok=False):
+        deadline = None if timeout is None else self._clock() + timeout
+        while True:
+            raw = self._recv_exact(HEAD_LEN, deadline, idle_ok)
+            try:
+                h = unpack_head(raw)
+            except FramingError as e:
+                self._die(e)
+            if h.kind != HELLO and h.epoch != self.epoch:
+                self._die(FramingError("a head from a different link epoch"))
+            if h.kind == PING:  # answered wherever it arrives, so a ping never waits behind our own wait
+                self._send_head(PONG, h.seq)
+                continue
+            if h.kind == BYE:
+                self._die(LinkError("the peer closed the link"))
+            if expect is not None and (h.kind not in expect or (seq is not None and h.seq != seq)):
+                self._die(FramingError("expected kind %s seq %s, got kind %d seq %d"
+                                       % (list(expect), seq, h.kind, h.seq)))
+            return h
+
+    # -- cable side: any fault here switches to TCP --
+    def _tb_fail(self, reason):
+        """Stop using the cable. Each failure doubles the wait before the next SYNC attempt."""
+        self.stats["tb_failures"] += 1
+        self._retry_at = self._clock() + min(600.0, self.cooloff_s * 2 ** (self.stats["tb_failures"] - 1))
+        self.tb_ok, self.tb_reason = False, "failed: %s" % reason
+
+    def _recv_body(self, n):
+        """A TCP body: each mebibyte gets its own 30 s, so a long one is not cut off for being long."""
+        parts = []
+        while n:
+            k = min(n, 1 << 20)
+            parts.append(self._recv_exact(k, self._clock() + 30.0))
+            n -= k
+        return b"".join(parts)
+
+    def _io_ms(self):
+        return max(1, int(self.io_timeout_s * 1000))
+
+    def _sync_and_probe(self, lead, nonce):
+        """SYNC, then one head each way over the cable carrying a nonce agreed
+        on the authenticated socket: the cable is this peer's and it is aligned."""
+        probe, echo = pack_head(PROBE, self.epoch, nonce), pack_head(PROBE, self.epoch, nonce, flags=ECHO)
+        try:
+            self.device.sync(int(self.sync_timeout_s * 1000))
+            if lead:
+                self.device.send(probe, self._io_ms())
+                return None if self.device.recv(HEAD_LEN, self._io_ms()) == echo else "the probe came back wrong"
+            if self.device.recv(HEAD_LEN, self._io_ms()) != probe:
+                return "the probe arrived wrong"
+            self.device.send(echo, self._io_ms())
+            return None
+        except OSError as e:
+            return "sync or probe: %s" % _errname(e)
+
+    def _settle(self, mine, theirs):
+        if mine is None and theirs.kind == TBX_OK:
+            self.tb_ok, self.tb_reason = True, "in use"
+        else:
+            self._tb_fail(mine or "the peer could not bring the cable up")
+        return self.tb_ok
+
+    def _bring_up(self):
+        """Lead side of (re)starting the cable. Both ends agree on TCP first."""
+        nonce = secrets.randbits(63) | 1
+        self._send_head(RESYNC, nonce)
+        if self._read_head(self.io_timeout_s + 5, (RESYNC_ACK, NAK)).kind == NAK:
+            self._tb_fail("the peer has no usable device")
+            return False
+        mine = self._sync_and_probe(True, nonce)
+        self._send_head(TBX_BAD if mine else TBX_OK)
+        return self._settle(mine, self._read_head(self.sync_timeout_s + 2 * self.io_timeout_s + 5, (TBX_OK, TBX_BAD)))
+
+    def _answer_resync(self, h):
+        if self.device is None:
+            self._send_head(NAK, h.seq)
+            return False
+        self._send_head(RESYNC_ACK, h.seq)
+        mine = self._sync_and_probe(False, h.seq)
+        theirs = self._read_head(self.sync_timeout_s + 2 * self.io_timeout_s + 5, (TBX_OK, TBX_BAD))
+        self._send_head(TBX_BAD if mine else TBX_OK)
+        return self._settle(mine, theirs)
+
+    def handshake(self, timeout=10.0):
+        """Exchange hellos, then try the cable when both ends hold a device.
+        Returns True when the cable is in use; False means TCP, with the
+        reason in ``tb_reason``. Call it on both ends at once."""
+        self._alive()
+        mine = secrets.randbits(63) | 1
+        self._send_raw(pack_head(HELLO, 0, mine, flags=HAS_TBX if self.device else 0))
+        h = self._read_head(timeout, (HELLO,))
+        self.epoch = (mine ^ h.seq) or 1
+        self._peer_has_tb = bool(h.flags & HAS_TBX)
+        if self.device is None:
+            return False
+        if not self._peer_has_tb:
+            self.tb_reason = "the peer has no tb_xdma device"
+            return False
+        if self.initiator:
+            return self._bring_up()
+        return self._answer_resync(self._read_head(timeout, (RESYNC,)))
+
+    def _maybe_resync(self):
+        if (self.device is not None and self._peer_has_tb and not self.tb_ok
+                and self.tb_reason.startswith("failed") and self.stats["resyncs"] < self.max_resyncs
+                and self._clock() >= self._retry_at):
+            self.stats["resyncs"] += 1
+            self._bring_up()
+
+    def _tb_send_body(self, data, seq):
+        try:
+            for idx, off in enumerate(range(0, len(data), BUF_SIZE)):
+                chunk = data[off:off + BUF_SIZE]
+                self.device.send(chunk, self._io_ms())
+                want = pack_head(CHUNK_ACK, self.epoch, seq, idx, zlib.crc32(chunk))
+                if self.device.recv(HEAD_LEN, self._io_ms()) != want:
+                    return "the peer did not confirm chunk %d" % idx
+        except OSError as e:
+            return "send: %s" % _errname(e)
+        return None
+
+    def _tb_recv_body(self, length, seq):
+        parts = []
+        try:
+            for idx, off in enumerate(range(0, length, BUF_SIZE)):
+                chunk = self.device.recv(min(BUF_SIZE, length - off), self._io_ms())
+                self.device.send(pack_head(CHUNK_ACK, self.epoch, seq, idx, zlib.crc32(chunk)), self._io_ms())
+                parts.append(chunk)
+        except OSError as e:
+            return None, "receive: %s" % _errname(e)
+        return b"".join(parts), None
+
+    def send(self, payload, timeout=30.0):
+        """Deliver one message; returns "tb_xdma" or "tcp", the path its body
+        took. Returns only after the peer confirmed the exact bytes."""
+        self._alive()
+        data = bytes(payload)
+        if len(data) > MAX_MESSAGE:
+            raise ValueError("a message is at most %d bytes" % MAX_MESSAGE)
+        seq, crc = self.tx_seq + 1, zlib.crc32(data)
+        self._maybe_resync()
+        # The receiver may sit out a whole device wait before it can refuse.
+        wait = max(timeout, 3 * self.io_timeout_s + 1)
+        for via_tb in ((True, False) if self.tb_ok and data else (False,)):
+            self._send_head(DATA, seq, len(data), crc, VIA_TBX if via_tb else 0)
+            fault = None
+            if via_tb:
+                fault = self._tb_send_body(data, seq)
+            elif data:
+                self._send_raw(data)
+            verdict = self._read_head(wait, (ACK, NAK), seq)
+            if via_tb and (fault or verdict.kind == NAK):
+                self._tb_fail(fault or "the peer refused the cable transfer")
+            if verdict.kind == ACK:
+                if verdict.crc != crc:
+                    self._die(FramingError("the peer confirmed different bytes for message %d" % seq))
+                self.tx_seq = seq
+                path = "tb_xdma" if via_tb else "tcp"
+                self.stats["tb_messages" if via_tb else "tcp_messages"] += 1
+                self.stats["tb_bytes" if via_tb else "tcp_bytes"] += len(data)
+                return path
+            if not via_tb:
+                self._die(LinkError("the peer refused message %d on TCP" % seq))
+        raise AssertionError("unreachable")
+
+    def recv(self, timeout=None):
+        """The next message's bytes. ``timeout`` bounds the wait for a message
+        to start; a quiet line raises LinkTimeout and the link stays usable."""
+        self._alive()
+        while True:
+            h = self._read_head(timeout, idle_ok=True)
+            if h.kind == RESYNC:
+                self._answer_resync(h)
+                continue
+            if h.kind != DATA:
+                self._die(FramingError("unexpected head kind %d while receiving" % h.kind))
+            if h.seq > self.rx_seq + 1:
+                self._die(FramingError("message %d arrived after %d: one is missing" % (h.seq, self.rx_seq)))
+            if h.flags & VIA_TBX:
+                if not self.tb_ok:
+                    self._send_head(NAK, h.seq)  # our side of the cable is not usable: ask for TCP
+                    continue
+                body, fault = self._tb_recv_body(h.length, h.seq)
+                if fault is None and zlib.crc32(body) != h.crc:
+                    fault = "payload checksum mismatch"
+                if fault:
+                    self._tb_fail(fault)
+                    self._send_head(NAK, h.seq)
+                    continue
+            else:
+                body = self._recv_body(h.length)
+                if zlib.crc32(body) != h.crc:
+                    self._die(FramingError("payload checksum mismatch on TCP for message %d" % h.seq))
+            self._send_head(ACK, h.seq, crc=h.crc)
+            if h.seq == self.rx_seq + 1:
+                self.rx_seq = h.seq
+                return body
+            # seq <= rx_seq: already delivered once; confirmed again, not handed out twice.
+
+    def ping(self, timeout=5.0):
+        """Seconds for a round trip through the peer's recv() or any wait of
+        its own. No answer in time ends the link."""
+        self._alive()
+        nonce, t0 = secrets.randbits(32), self._clock()
+        self._send_head(PING, nonce)
+        self._read_head(timeout, (PONG,), nonce)
+        return self._clock() - t0
+
+    def path(self):
+        return "tb_xdma" if self.tb_ok else "tcp"
+
+    def close(self):
+        if not self._dead:
+            try:
+                self.sock.sendall(pack_head(BYE, self.epoch, 0))
+            except OSError:
+                pass
+        self._dead = self._dead or "closed"
+        if self.device is not None:
+            self.device.close()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _keepalive(sock, idle_s=5, interval_s=2, count=3):
+    """Kernel-side heartbeat on the control channel: a host that vanished is
+    noticed after about idle + interval * count seconds, whatever this
+    process is doing. Sockets that are not TCP (tests) are left alone."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name, value in (("TCP_KEEPIDLE", idle_s), ("TCP_KEEPALIVE", idle_s), ("TCP_KEEPINTVL", interval_s),
+                            ("TCP_KEEPCNT", count)):
+            if hasattr(socket, name):
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def open_device(path=None):
+    """(Device, None) for ``path`` or the first usable link, or (None, why)
+    when the cable path is not available here. Never raises: no device means TCP."""
+    if path is None:
+        found = detect()
+        if not found["available"]:
+            return None, found["reason"]
+        path = found["devices"][0]
+    try:
+        return Device(path), None
+    except TbxdmaUnavailable as e:
+        return None, str(e)
+
+
+# ---- files: the shape joint_engine.transport_kv reports -----------------------
+FILE_PART = 8 << 20
+
+
+def send_file(link, path, timeout=600.0):
+    """Send one file; returns {"bytes", "seconds", "path", "sha256",
+    "sha_verified"}. The receiver's SHA-256 of what it stored must equal ours."""
+    t0, digest, paths = time.monotonic(), hashlib.sha256(), set()
+    size = os.path.getsize(path)
+    link.send(json.dumps({"bytes": size}).encode(), timeout)
+    with open(path, "rb") as f:
+        for part in iter(lambda: f.read(FILE_PART), b""):
+            digest.update(part)
+            paths.add(link.send(part, timeout))
+    stored = json.loads(link.recv(timeout))
+    if stored.get("sha256") != digest.hexdigest() or stored.get("bytes") != size:
+        raise LinkError("the receiver stored %s bytes hashing to %s; %d bytes hashing to %s were sent"
+                        % (stored.get("bytes"), stored.get("sha256"), size, digest.hexdigest()))
+    return {"bytes": size, "seconds": time.monotonic() - t0, "sha256": digest.hexdigest(), "sha_verified": True,
+            "path": "+".join(sorted(paths)) or link.path()}
+
+
+def recv_file(link, path, timeout=600.0):
+    """Receive one file into ``path`` (chosen here, never by the peer). It
+    is written beside the target and renamed when whole: a partial copy is
+    not a file."""
+    t0, digest, got = time.monotonic(), hashlib.sha256(), 0
+    size = int(json.loads(link.recv(timeout))["bytes"])
+    tmp = path + ".part"
+    try:
+        with open(tmp, "wb") as f:
+            while got < size:
+                part = link.recv(timeout)
+                if not part or len(part) > size - got:
+                    raise FramingError("a file part of %d bytes with %d left" % (len(part), size - got))
+                f.write(part)
+                digest.update(part)
+                got += len(part)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    link.send(json.dumps({"bytes": got, "sha256": digest.hexdigest()}).encode(), timeout)
+    return {"bytes": got, "seconds": time.monotonic() - t0, "sha256": digest.hexdigest(), "path": link.path()}
+
+
+# ---- link check: python -m omarchy_cluster.tbxdma_transport --------------------
+
+def _endpoint(text):
+    host, _, port = text.rpartition(":")
+    return host or "0.0.0.0", int(port)
+
+
+def main(argv=None):
+    import argparse
+    from . import token
+    p = argparse.ArgumentParser(prog="python -m omarchy_cluster.tbxdma_transport", description=(
+        "Check a BoltLink (tb_xdma) cable between two nodes. status: what this node has. serve: echo each "
+        "peer's messages, one peer at a time, until interrupted. check: connect, time echoed messages and ping. "
+        "Run check once as is and once with --tcp to compare the cable with TCP on the same wire."))
+    p.add_argument("mode", choices=("status", "serve", "check"))
+    p.add_argument("--addr", help="IP:PORT to listen on (serve) or connect to (check); use the cable's network")
+    p.add_argument("--device", help="/dev/tb_xdmaN; default: the first usable one")
+    p.add_argument("--size", type=int, default=4 << 20, help="bytes per timed message (default 4 MiB)")
+    p.add_argument("--count", type=int, default=16)
+    p.add_argument("--tcp", action="store_true", help="check: leave the cable out, for the TCP comparison")
+    o = p.parse_args(argv)
+    if o.mode == "status":
+        print(json.dumps(detect(), indent=2))
+        return 0
+    if not o.addr:
+        p.error("--addr is required")
+    key = token.read()
+    if o.mode == "serve":
+        with socket.create_server(_endpoint(o.addr)) as srv:
+            while True:
+                sock, peer = srv.accept()
+                link = None
+                try:
+                    authenticate(sock, key, initiator=False)
+                    device, why = open_device(o.device)
+                    link = Link(sock, device, initiator=False)
+                    link.handshake()
+                    print("peer %s: path %s (%s)" % (peer[0], link.path(), why or link.tb_reason), flush=True)
+                    while True:
+                        link.send(link.recv())
+                except LinkError as e:
+                    print("peer %s: link ended: %s" % (peer[0], e), flush=True)
+                finally:
+                    if link is not None:
+                        link.close()
+                    else:
+                        sock.close()
+    sock = socket.create_connection(_endpoint(o.addr), timeout=10)
+    sock.settimeout(None)
+    authenticate(sock, key, initiator=True)
+    device, why = (None, "left out by --tcp") if o.tcp else open_device(o.device)
+    link = Link(sock, device, initiator=True)
+    link.handshake()
+    payload = secrets.token_bytes(o.size)
+    t0 = time.monotonic()
+    for _ in range(o.count):
+        link.send(payload)
+        if link.recv(60) != payload:
+            raise SystemExit("echo differs from what was sent")
+    dt = time.monotonic() - t0
+    out = {"path": link.path(), "tb_reason": why or link.tb_reason, "round_trips": o.count,
+           "bytes_each_way": o.size, "seconds": round(dt, 4),
+           "gbit_s_each_way": round(o.count * o.size * 8 / dt / 1e9, 3),
+           "ping_ms": [round(link.ping() * 1e3, 3) for _ in range(5)], "stats": link.stats}
+    link.close()
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
