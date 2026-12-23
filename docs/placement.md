@@ -162,6 +162,44 @@ against 0.021 ms, 15 times dearer. A pipeline's two stages need one layer each;
 a tensor-parallel pair needs half the model each, so the planner's pair is
 unusable for it in 12 of the 101.
 
+### When a cable is pulled or a machine stops answering
+
+The planner keeps nothing from one call to the next. It is given the machines
+that answer and the links table of the last `probe`, so what a cluster does
+after a fault is what the planner makes of the table written after it: run
+`probe` again, then `place` or `serve`. What follows is pinned by tests on
+pretend clusters (`tests/test_placement_failover.py`,
+`tests/test_pipeline_replug.py`, `tests/test_hetero_placement.py`); none of it
+has been tried by pulling a real cable.
+
+- **A cable pulled.** The pair's route over the cable answers nothing and the
+  pair is pinned to what is left, usually the network. The same machines keep
+  the same stages; the hop moves and its latency and path MTU go from the
+  plan's boundary. A ring of four or more may turn so that no hop needs the
+  pair at all. A cable that no hop rode changes nothing.
+- **Between two probes** the table still pins the pulled cable. The planner
+  does not ride a pinned route that has lost a direction: it ranks the pair's
+  stored routes again, and the plan is the one a fresh table gives.
+- **A machine that stops answering** holds no stage. The model moves to the
+  fewest machines that can still hold it, or there is no plan and the reason
+  says which of memory and links is missing. A machine that held no stage
+  leaves the plan as it was.
+- **Plugged back in, or back up, and probed:** the plan is the plan as built.
+  The order faults came and went in leaves nothing behind.
+- **`--stages N` is exact.** With a machine gone the model may need one more
+  machine than was asked for; the plan is then "none", and the plan with no
+  count asked for finds the larger ring.
+- **A machine that answers but was not there at the last probe** has no
+  measured link, so it gets no stage of a multi-machine plan until `probe` has
+  run. (A model that fits one machine needs no link, and may land on it.)
+- **Memory before links, still.** Losing a machine can leave a faster ring than
+  before, because the planner takes the larger machines first (see the
+  benchmark above).
+- **A hop's transport is settled when the hop comes up.** A pipeline brought up
+  while a RoCE cable was out has that hop on TCP for as long as it runs, also
+  after the cable returns; the next bring-up takes the cable back. A plan made
+  before a cable went still comes up, with the promised RDMA hop on TCP.
+
 ### Ring addressing
 
 The ring needs every rank to reach its neighbours at one address:
