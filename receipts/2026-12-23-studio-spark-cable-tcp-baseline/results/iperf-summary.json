@@ -1,0 +1,90 @@
+[
+ {
+  "run": "a1-1500-mac-to-spark",
+  "started_utc": "Wed, 23 Dec 2026 23:21:54 GMT",
+  "streams": 8,
+  "seconds": 10,
+  "reverse": true,
+  "mss": 1448,
+  "receiver_gbps": 11.79,
+  "sender_gbps": 11.81,
+  "retransmits": 0
+ },
+ {
+  "run": "a1-1500-spark-to-mac",
+  "started_utc": "Wed, 23 Dec 2026 23:21:41 GMT",
+  "streams": 8,
+  "seconds": 10,
+  "reverse": false,
+  "mss": 1448,
+  "receiver_gbps": 20.83,
+  "sender_gbps": 20.85,
+  "retransmits": 2560
+ },
+ {
+  "run": "a2-1500-mac-to-spark",
+  "started_utc": "Wed, 23 Dec 2026 23:23:38 GMT",
+  "streams": 8,
+  "seconds": 10,
+  "reverse": true,
+  "mss": 1448,
+  "receiver_gbps": 11.83,
+  "sender_gbps": 11.85,
+  "retransmits": 4464
+ },
+ {
+  "run": "a2-1500-spark-to-mac",
+  "started_utc": "Wed, 23 Dec 2026 23:23:50 GMT",
+  "streams": 8,
+  "seconds": 10,
+  "reverse": false,
+  "mss": 1448,
+  "receiver_gbps": 20.84,
+  "sender_gbps": 20.86,
+  "retransmits": 276
+ },
+ {
+  "run": "b1-2034-mac-to-spark",
+  "started_utc": "Wed, 23 Dec 2026 23:22:39 GMT",
+  "streams": 8,
+  "seconds": 10,
+  "reverse": true,
+  "mss": 1982,
+  "receiver_gbps": 12.12,
+  "sender_gbps": 12.14,
+  "retransmits": 0
+ },
+ {
+  "run": "b1-2034-spark-to-mac",
+  "started_utc": "Wed, 23 Dec 2026 23:22:26 GMT",
+  "streams": 8,
+  "seconds": 10,
+  "reverse": false,
+  "mss": 1982,
+  "receiver_gbps": 21.69,
+  "sender_gbps": 21.7,
+  "retransmits": 34
+ },
+ {
+  "run": "b2-2034-mac-to-spark",
+  "started_utc": "Wed, 23 Dec 2026 23:22:58 GMT",
+  "streams": 8,
+  "seconds": 10,
+  "reverse": true,
+  "mss": 1982,
+  "receiver_gbps": 12.01,
+  "sender_gbps": 12.03,
+  "retransmits": 0
+ },
+ {
+  "run": "b2-2034-spark-to-mac",
+  "started_utc": "Wed, 23 Dec 2026 23:23:10 GMT",
+  "streams": 8,
+  "seconds": 10,
+  "reverse": false,
+  "mss": 1982,
+  "receiver_gbps": 21.68,
+  "sender_gbps": 21.7,
+  "retransmits": 77
+ }
+]

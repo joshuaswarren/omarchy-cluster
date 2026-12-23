@@ -137,6 +137,17 @@ iperf3 through the Thunderbolt tunnel reached 12.30 Gbit/s toward the peer and
 15.27 Gbit/s toward the Mac with the stock Ethernet driver
 ([method and tables](mac-studio-spark-connectx.md)).
 
+Remeasured on 2026-12-23: 11.8 Gbit/s toward the peer and 20.8 Gbit/s toward
+the Mac, and 4% and 2% more at MTU 2034, the largest Apple's driver accepts
+for this card
+([receipt](../receipts/2026-12-23-studio-spark-cable-tcp-baseline/README.md)).
+
+The dext takes the card from the Ethernet driver, so the cable has no TCP
+interface while RoCE is up, and `roce_bench --mode ab` then runs its TCP arm
+over another route. For a TCP figure from the same cable, run
+`roce_bench --mode tcp` on both ends before the dext takes the card. It needs
+no RDMA device, and its report names the addresses and segment size it used.
+
 ### Persistent transport, omarchy-cluster (#201)
 
 Keeping the QP/MR registered and the link armed instead of re-opening per

@@ -1,0 +1,128 @@
+{
+  "tcp": {
+    "16384": {
+      "bytes": 16384,
+      "iters": 100,
+      "uni_c2s": {
+        "p50_us": 348.96,
+        "p99_us": 657.07,
+        "gbps": 0.35,
+        "ok": true
+      },
+      "uni_s2c": {
+        "p50_us": 390.9,
+        "p99_us": 1167.44,
+        "gbps": 0.33,
+        "ok": true
+      },
+      "bidir": {
+        "p50_us": 155.79,
+        "p99_us": 872.91,
+        "agg_gbps": 0.96,
+        "ok": true
+      },
+      "ring_allreduce_f32": {
+        "p50_us": 237.78,
+        "p99_us": 1095.79,
+        "alg_gbps": 0.41,
+        "ok": true
+      }
+    },
+    "65536": {
+      "bytes": 65536,
+      "iters": 100,
+      "uni_c2s": {
+        "p50_us": 424.05,
+        "p99_us": 744.88,
+        "gbps": 1.22,
+        "ok": true
+      },
+      "uni_s2c": {
+        "p50_us": 377.34,
+        "p99_us": 742.61,
+        "gbps": 1.34,
+        "ok": true
+      },
+      "bidir": {
+        "p50_us": 260.45,
+        "p99_us": 825.47,
+        "agg_gbps": 3.48,
+        "ok": true
+      },
+      "ring_allreduce_f32": {
+        "p50_us": 594.1,
+        "p99_us": 1231.71,
+        "alg_gbps": 0.79,
+        "ok": true
+      }
+    },
+    "1048576": {
+      "bytes": 1048576,
+      "iters": 32,
+      "uni_c2s": {
+        "p50_us": 990.69,
+        "p99_us": 1447.89,
+        "gbps": 8.08,
+        "ok": true
+      },
+      "uni_s2c": {
+        "p50_us": 1308.24,
+        "p99_us": 3434.05,
+        "gbps": 5.73,
+        "ok": true
+      },
+      "bidir": {
+        "p50_us": 1150.72,
+        "p99_us": 2460.27,
+        "agg_gbps": 14.01,
+        "ok": true
+      },
+      "ring_allreduce_f32": {
+        "p50_us": 1309.5,
+        "p99_us": 1769.85,
+        "alg_gbps": 6.33,
+        "ok": true
+      }
+    },
+    "16777216": {
+      "bytes": 16777216,
+      "iters": 12,
+      "uni_c2s": {
+        "p50_us": 6918.3,
+        "p99_us": 7626.27,
+        "gbps": 19.31,
+        "ok": true
+      },
+      "uni_s2c": {
+        "p50_us": 11185.4,
+        "p99_us": 12170.65,
+        "gbps": 11.88,
+        "ok": true
+      },
+      "bidir": {
+        "p50_us": 14689.74,
+        "p99_us": 16083.53,
+        "agg_gbps": 18.12,
+        "ok": true
+      },
+      "ring_allreduce_f32": {
+        "p50_us": 16279.02,
+        "p99_us": 18190.47,
+        "alg_gbps": 8.45,
+        "ok": true
+      }
+    }
+  },
+  "sizes": [
+    16384,
+    65536,
+    1048576,
+    16777216
+  ],
+  "tcp_path": {
+    "local": "169.254.178.149",
+    "peer": "169.254.178.150",
+    "mss": 1982
+  },
+  "reduce_kernel": "c"
+}
