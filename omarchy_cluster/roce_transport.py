@@ -60,6 +60,17 @@ import zlib
 COMMIT_STEP = 1  # the tail flag carries (seq + COMMIT_STEP); 0 means idle
 FRAME_HEAD = struct.Struct("<QIII")  # payload len, crc32, chunk seq, total
 MTU_ENUM = {256: 1, 512: 2, 1024: 3, 2048: 4, 4096: 5}
+
+
+def shared_mtu_enum(local, peer):
+    """The path MTU both ends of a hop put on their queue pair: the smaller of
+    the two they announced, so neither sends a packet the other's port or
+    queue pair cannot take. Each end used to take the peer's figure, which
+    crosses them over whenever the two differ (one end at 1024, the other at
+    4096, each set to the other's). An end that announced none counts as
+    1024; a size that is not a RoCE MTU falls back to 1024, on both ends
+    alike."""
+    return MTU_ENUM.get(min(int(local or 1024), int(peer or 1024)), 3)
 _PORT = 1
 DTYPE_F32 = 0
 DTYPE_BF16 = 1
@@ -908,7 +919,7 @@ class RoceLink:
         if int(peer.get("buf_len") or 0) != self.buf_len:
             raise RoceUnavailable("peer buffer %s mismatches local %d bytes"
                                   % (peer.get("buf_len"), self.buf_len))
-        mtu_enum = MTU_ENUM.get(int(peer.get("path_mtu") or 1024), 3)
+        mtu_enum = shared_mtu_enum(self.info.get("path_mtu"), peer.get("path_mtu"))
         self.shim.connect(peer["gid"], int(peer["qp_num"]),
                           int(peer["psn"]), mtu_enum,
                           int(peer["rkey"]), int(peer["vaddr"]),
@@ -1310,7 +1321,7 @@ class RoceTensorChannel:
         if peer.get("flag_rel") is not None and int(peer["flag_rel"]) != self.flag_rel:
             raise RoceUnavailable("peer flag_rel %s mismatches local %d"
                                   % (peer.get("flag_rel"), self.flag_rel))
-        mtu_enum = MTU_ENUM.get(int(peer.get("path_mtu") or 1024), 3)
+        mtu_enum = shared_mtu_enum(self.info.get("path_mtu"), peer.get("path_mtu"))
         self.shim.connect(peer["gid"], int(peer["qp_num"]),
                           int(peer["psn"]), mtu_enum,
                           int(peer["rkey"]), int(peer["vaddr"]),

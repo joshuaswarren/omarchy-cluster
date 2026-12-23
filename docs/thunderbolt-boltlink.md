@@ -249,7 +249,10 @@ error both ends must run the module's SYNC handshake. So:
   into pinned pages; this backend does not use it.
 - **Any device error, timeout or checksum mismatch switches the link to TCP**, and the same message is
   sent again on the socket. The cable is tried again after a cool-off (30 s, doubling) with a fresh SYNC
-  and a nonce probe both ends confirm. After the first bring-up a link retries at most three times.
+  and a nonce probe both ends confirm, at most three times in a row. Sixteen bodies in a row across the
+  cable without a fault (`healthy_after`) and the cable has proven itself: its next failure starts from
+  the first cool-off and a full count of tries. The count used to run for the life of the link, so a
+  link that saw four faults, however far apart, stayed on TCP until it was closed.
 - The probe carries a nonce agreed on the authenticated socket, so a cable that ends at some other
   machine is not trusted.
 - TCP keepalive probes (after 5 s idle, every 2 s, three tries) notice a host that vanished. Every

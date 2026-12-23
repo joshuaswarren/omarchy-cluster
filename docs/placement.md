@@ -23,6 +23,17 @@ the llama.cpp engine.
    one machine ([receipt](../receipts/2026-11-13-whole-vs-split)). Feasible means: every stage holds at least one layer in
    90 percent of its free memory (`max_layers`), all stages together hold every
    layer, and every boundary has a measured pinned route from `probe`.
+   For each stage count the planner starts with the largest nodes, the largest
+   decode-eligible one as the tail. When that set cannot run (a pair of it has no
+   measured route, a link flapped, or together they lack the memory) it goes on to
+   the other sets of the same size before it adds a stage, in the order that gives
+   up the fewest large nodes (`planner.stage_sets`). A node with no room for one
+   layer is left out of every set. It used to try the largest set only: three
+   nodes any two of which could hold a model got "no feasible plan" when the link
+   between the two largest flapped, and a busy large node blocked every split. The
+   search is bounded per stage count: at most 20000 sets looked at (every set of
+   a cluster of up to 16 nodes) and at most 5040 ring orders weighed (840 sets of
+   four stages, 7 of seven, one of eight or more).
 3. Boundary cost is the bf16 activation (2 bytes x hidden x 2) over the pinned
    route's measured Gb/s plus its TCP RTT, printed as ms/token.
 4. `serve` without an explicit `--nodes`/`--split` launches the planned stages:
@@ -94,6 +105,61 @@ process on its own ring port (52100, 52101, ...), and all the node's layers must
 fit its free memory together. Use this for a laptop with more memory than one
 Vulkan process can map (about 60 GiB). The full-62 run ran two rank processes on
 the 14-inch M2 Max this way.
+
+### Placement benchmark (pretend clusters)
+
+`python3 -m omarchy_cluster.placement_bench` runs the planner over made-up mixed
+clusters and says how far its choice is from the best one. It measures no
+machine and no link: a cluster is node facts and a links table drawn from a
+seed (3 to 7 machines of 16 to 192 GB; a shared 1, 2.5 or 10 GbE network; RoCE
+cables at path MTU 1024 or 4096; Thunderbolt cables; Wi-Fi; pairs with no route),
+and every figure is the planner's own arithmetic on those facts. Without `--time`
+the output is the same on every run and every machine. Five families: `lan`,
+`cabled`, `flapped` (the pinned route between the two largest nodes lost a
+direction after it was pinned), `busy` (a large node nearly full) and `sparse`
+(no shared network).
+
+Pipeline placement, 40 seeds per family, held against a search of every set of
+nodes (`python3 -m omarchy_cluster.placement_bench`):
+
+| Family | Scenarios | Some set can run it | Planner: fewest stages | More stages than needed | No plan found |
+|---|---|---|---|---|---|
+| lan | 40 | 39 | 39 | 0 | 0 |
+| cabled | 40 | 38 | 38 | 0 | 0 |
+| flapped | 40 | 37 | 37 | 0 | 0 |
+| busy | 40 | 32 | 32 | 0 | 0 |
+| sparse | 40 | 29 | 29 | 0 | 0 |
+| all | 200 | 175 | 175 | 0 | 0 |
+
+The planner before `stage_sets` scored 151, 17 and 7 in the last three columns
+of the `all` row on the same clusters (`tests/test_planner_stage_sets.py` keeps
+that planner as a reference and checks the three numbers). The planner puts
+memory first, so its ring is not always the best-linked ring of its size: in 56
+of the 86 multi-stage plans its weakest hop equals the best ring's, and in the
+worst case it is 0.011 of it (a 0.94 Gb/s network hop where another pair of
+nodes had an 88 Gb/s cable).
+
+Tensor-parallel placement: which two nodes. `rank.py` runs tensor parallelism on
+two ranks, and the planner has no placement for it, so this part is a model that
+no run has validated: each rank holds half the weights and half the KV, and a
+token costs two exchanges of its hidden state per layer, each charged what the
+planner charges a pipeline hop over the same route. How fast a node computes is
+not in it. Of the 200 clusters, 101 have a pair that can hold the model:
+
+| How the pair is picked | Usable pick | On an RDMA route | Median cost vs cheapest | Worst |
+|---|---|---|---|---|
+| the planner's two stages | 89 | 9 | 1.0 | 209.21 |
+| the fastest link (Gb/s) | 101 | 21 | 1.0 | 10.0 |
+| cheapest, pinned routes only | 101 | 25 | 1.0 | 5.92 |
+| cheapest, any stored route | 101 | 26 | 1.0 | 1.0 |
+
+What it shows: for traffic this small a hop's latency decides the cost, not its
+Gb/s. A pair's pinned route is its fastest in Gb/s, and on a pair with both a
+10 GbE path and a microsecond RoCE cable held to path MTU 1024 that is the
+network path: for a 4096-wide hidden state at 9.4 Gb/s, 0.314 ms an exchange
+against 0.021 ms, 15 times dearer. A pipeline's two stages need one layer each;
+a tensor-parallel pair needs half the model each, so the planner's pair is
+unusable for it in 12 of the 101.
 
 ### Ring addressing
 
