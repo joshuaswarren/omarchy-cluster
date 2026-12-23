@@ -136,22 +136,28 @@ def _clean(facts):
 
 def _route(r):
     out = dict(r, **{k: _number(r.get(k)) for k in ("gbps_a2b", "gbps_b2a", "rtt_tcp_ms", "latency_us")})
+    out.update({k: r.get(k) if isinstance(r.get(k), str) else None  # what routes are matched and named by
+                for k in ("a_node", "b_node", "a_iface", "b_iface")})
     out["errors"] = r["errors"] if isinstance(r.get("errors"), list) else []
     return out
 
 
 def table(links):
     """A links table with every pair and route in the shape the checks read,
-    or None when it is no table. A pair or a route that is not is left out; a
-    measurement that is no number counts as not measured."""
+    or None when it is no table. A pair or a route that is not is left out,
+    as is a route without its two addresses; a measurement that is no number
+    counts as not measured; a pinned route that is none of the pair's routes
+    is no pin."""
     if not isinstance(links, dict) or not isinstance(links.get("pairs"), list):
         return None
     pairs = []
     for p in links["pairs"]:
         if not (isinstance(p, dict) and isinstance(p.get("a"), str) and isinstance(p.get("b"), str)):
             continue
-        routes = [_route(r) for r in (p["routes"] if isinstance(p.get("routes"), list) else []) if isinstance(r, dict)]
-        pairs.append(dict(p, routes=routes, pinned=_route(p["pinned"]) if isinstance(p.get("pinned"), dict) else None,
+        routes = [_route(r) for r in (p["routes"] if isinstance(p.get("routes"), list) else [])
+                  if isinstance(r, dict) and isinstance(r.get("a_ip"), str) and isinstance(r.get("b_ip"), str)]
+        pin = p["pinned"] if isinstance(p.get("pinned"), dict) else None
+        pairs.append(dict(p, routes=routes, pinned=next((r for r in routes if _same(r, pin)), None),
                           tb_xdma=p["tb_xdma"] if isinstance(p.get("tb_xdma"), dict) else None))
     return dict(links, pairs=pairs)
 

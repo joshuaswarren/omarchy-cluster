@@ -496,8 +496,10 @@ def test_what_another_machine_or_a_mangled_file_says_is_left_out_not_crashed_on(
         assert detail(report, "probed")[0] == "links.json is not a links table: run omarchy-cluster probe"
         assert status(report, "probed") == ["fail"] * 7 and ld.table(bad) is None
     odd = {"pairs": ["x", {"a": "m5"}, {"a": "m2max", "b": "m5", "routes": None, "pinned": "x", "tb_xdma": []},
-                     {"a": "spark", "b": "studio", "routes": ["x", {"a_ip": 1, "b_ip": None, "gbps_a2b": "fast",
-                                                               "gbps_b2a": True, "errors": "none"}]}]}
+                     {"a": "spark", "b": "studio", "routes": ["x", {"a_ip": 1, "b_ip": None, "gbps_a2b": 9.0},
+                                                               {"a_ip": ROCE["spark"], "b_ip": ROCE["studio"],
+                                                                "gbps_a2b": "fast", "gbps_b2a": True,
+                                                                "errors": "none"}]}]}
     assert [(p["a"], p["b"], len(p["routes"]), p["pinned"], p["tb_xdma"]) for p in ld.table(odd)["pairs"]] == [
         ("m2max", "m5", 0, None, None), ("spark", "studio", 1, None, None)]
     report = ld.check(nodes, odd)
@@ -506,6 +508,20 @@ def test_what_another_machine_or_a_mangled_file_says_is_left_out_not_crashed_on(
     # link of the six pairs is gone (the cable pair's route and its tb_xdma, one route for each of the others)
     assert status(ld.check(nodes, links, odd), "baseline") == []
     assert status(ld.check(nodes, odd, links), "baseline") == ["fail"] * 7
+    # a route whose addresses are no strings is no route, on either side of a comparison, and a pin that is none
+    # of the pair's routes is no pin, however fast it says it was
+    fast = {"a_ip": ["10.0.0.1"], "b_ip": {"x": 1}, "a_node": [], "gbps_a2b": 40.0, "gbps_b2a": 40.0,
+            "thunderbolt": True}
+    named = dict(pair_of(links, FAST)["pinned"], a_iface=["en0"], b_node=7)
+    worse = {"pairs": [{"a": "m2max", "b": "m5", "routes": [fast], "pinned": fast},
+                       {"a": "spark", "b": "studio", "routes": [], "pinned": named},
+                       {"a": "m5", "b": "studio", "routes": [named], "pinned": named}]}
+    assert [(len(p["routes"]), p["pinned"] is None) for p in ld.table(worse)["pairs"]] == [
+        (0, True), (0, True), (1, False)]
+    report = ld.check(nodes, worse, worse)
+    assert status(report, "route", BOLT) == status(report, "route", FAST) == ["fail"]
+    assert detail(report, "route", BRIDGE)[0].startswith("pinned wired None 10.77.0.2 -> en24 10.77.0.1, 12.30 Gb/s")
+    assert status(ld.check(nodes, links, worse), "baseline", BOLT) == []  # it held no route to hold the pair to
 
 
 # ---- the command ----
