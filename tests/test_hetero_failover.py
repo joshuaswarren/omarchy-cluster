@@ -76,23 +76,24 @@ def test_a_glitch_on_the_cable_costs_one_fallback_and_the_same_link_takes_the_ca
         relay.close()
 
 
-@pytest.mark.parametrize("how", ["enodev", "silent"])
-def test_a_pulled_cable_moves_the_pair_to_tcp_and_only_a_link_opened_after_the_replug_rides_it_again(cluster, how):
+def test_a_pulled_cable_moves_the_pair_to_tcp_and_the_same_link_takes_the_new_device_when_it_is_back(cluster):
     nodes, built = cluster.probe()
     relay = Relay(cluster, built)
     try:
         assert over(go_round(relay, "bulk")[0], BOLT)["path"] == "tb_xdma"
-        cluster.unplug("tb-m5-m2max", how)
+        cluster.unplug("tb-m5-m2max")
         hops, took = go_round(relay, "bulk")
         hit = over(hops, BOLT)
         assert hit["path"] == "tcp" and took < PROMPT and in_step(relay)
-        assert hit["fell_from"] == "tb_xdma: failed: send: %s" % ("ENODEV" if how == "enodev" else "ETIMEDOUT")
-        sender = relay.pair(*BOLT).links["m2max"]
-        for _ in range(5):  # each time the cool-off passes the link tries the cable again, up to its bound
+        assert hit["fell_from"] == "tb_xdma: failed: send: ENODEV"
+        sender, receiver = (relay.pair(*BOLT).links[n] for n in BOLT)
+        for _ in range(5):  # each time the cool-off passes the link looks for its device, and finds none
             sender._retry_at = 0.0
             hops, took = go_round(relay, "bulk")
             assert over(hops, BOLT)["path"] == "tcp" and took < PROMPT
-        assert sender.stats["resyncs"] == sender.max_resyncs == 3 and not sender.tb_ok and in_step(relay)
+        # looking cost no retry and asked the peer for nothing: a cable that stays out a long time is not given up on
+        assert sender.stats["resyncs"] == 0 and sender.stats["reopens"] == 0 and receiver.stats["tb_failures"] == 1
+        assert not sender.tb_ok and in_step(relay)
 
         # the table still pins the cable's own network: the check says to probe again, and the probe moves the pair
         assert status(ld.check(cluster.discover(), built), "drift", BOLT) == ["fail", "warn"]
@@ -109,17 +110,49 @@ def test_a_pulled_cable_moves_the_pair_to_tcp_and_only_a_link_opened_after_the_r
         finally:
             on_lan.close()
 
-        cluster.replug("tb-m5-m2max")
-        sender._retry_at, sender.stats["resyncs"] = 0.0, 0  # even with its retries back, the old link holds a
-        assert over(go_round(relay, "bulk")[0], BOLT)["path"] == "tcp"  # device the kernel removed
+        # The cable is back, as a new device under another number. The descriptors both ends held are dead for
+        # good; each end opens the new device, the sender before it asks for a SYNC and the receiver on being
+        # asked, and the link that was there all along carries the next body on the cable.
+        cluster.replug("tb-m5-m2max", renumber="/dev/tb_xdma1")
+        assert over(go_round(relay, "bulk")[0], BOLT)["path"] == "tcp"  # still cooling off
+        sender._retry_at = 0.0
+        assert over(go_round(relay, "bulk")[0], BOLT)["path"] == "tb_xdma"
+        assert [(link.stats["reopens"], link.device.path, link.tb_ok) for link in (sender, receiver)] == [
+            (1, "/dev/tb_xdma1", True)] * 2
+        assert sender.stats["resyncs"] == 1 and in_step(relay)
+        assert over(go_round(relay, "bulk", ring=RING[::-1])[0], BOLT)["path"] == "tb_xdma"  # and the other way
         nodes, again = cluster.probe()
         assert pair_of(again, BOLT)["pinned"]["thunderbolt"] and pair_of(again, BOLT)["tb_xdma"]["cabled"] is True
-        assert ld.check(nodes, again, built)["ready"]
-        fresh = Relay(cluster, again)
-        try:
-            assert over(go_round(fresh, "bulk")[0], BOLT)["path"] == "tb_xdma"
-        finally:
-            fresh.close()
+        assert pair_of(again, BOLT)["tb_xdma"]["a_device"] == "/dev/tb_xdma1" and ld.check(nodes, again, built)["ready"]
+    finally:
+        relay.close()
+
+
+def test_a_cable_that_goes_quiet_costs_waits_and_bounded_retries_and_is_taken_back_when_it_answers(cluster):
+    """The device stays and nothing fails at once: frames vanish and SYNC goes unanswered. That is a far end that
+    stopped serving its rings, not a pulled cable, and there is no new device to open."""
+    relay = Relay(cluster, cluster.probe()[1])
+    try:
+        assert over(go_round(relay, "bulk")[0], BOLT)["path"] == "tb_xdma"
+        sender = relay.pair(*BOLT).links["m2max"]
+        cluster.quiet()
+        hops, took = go_round(relay, "bulk")
+        hit = over(hops, BOLT)
+        assert (hit["path"], hit["fell_from"]) == ("tcp", "tb_xdma: failed: send: ETIMEDOUT") and took < PROMPT
+        for _ in range(2):  # the cool-off passes twice: two SYNCs go unanswered
+            sender._retry_at = 0.0
+            assert over(go_round(relay, "bulk")[0], BOLT)["path"] == "tcp"
+        assert sender.stats["resyncs"] == 2 and sender.stats["reopens"] == 0 and in_step(relay)
+        cluster.quiet(False)
+        sender._retry_at = 0.0
+        assert over(go_round(relay, "bulk")[0], BOLT)["path"] == "tb_xdma"  # the third try, on the same device
+        assert sender.stats["resyncs"] == 3 and sender.tb_ok and in_step(relay)
+        # and a cable that stays quiet past the link's bound of retries is left alone from then on
+        cluster.quiet()
+        for _ in range(3):
+            sender._retry_at = 0.0
+            assert over(go_round(relay, "bulk")[0], BOLT)["path"] == "tcp"
+        assert sender.stats["resyncs"] == sender.max_resyncs == 3 and in_step(relay)
     finally:
         relay.close()
 

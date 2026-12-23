@@ -163,6 +163,80 @@ def test_connect_link_picks_the_cable_that_ends_at_the_peer(monkeypatch):
     assert spare.closed and sa.fileno() == -1
 
 
+def test_the_cable_that_came_back_is_found_under_any_number_and_another_pairs_cable_is_never_taken():
+    first, new = "/dev/tb_xdma0", "/dev/tb_xdma3"
+    two, both = found([first, new]), {first: OTHER, new: THERE}
+    # the kernel gave the peer's cable another number: sysfs still says where it ends
+    assert tbx.device_again([THERE], found=two, peers=both) == new
+    # the peer gave no ids, or other ones: the host the link's first device ended at is still the one to look for
+    assert tbx.device_again([], THERE, found=two, peers=both) == new
+    assert tbx.device_again([HERE], THERE, found=two, peers={new: THERE}) == new
+    # the cable is still out and the only device here is another pair's: nothing to open, where the first
+    # choice would have tried it
+    only = found(["/dev/tb_xdma0"])
+    assert tbx.device_again([THERE], found=only, peers={"/dev/tb_xdma0": OTHER}) is None
+    assert tbx.choose_device([THERE], found=only, peers={"/dev/tb_xdma0": OTHER})[0] == "/dev/tb_xdma0"
+    # a device whose end sysfs does not say cannot be ruled out, and the probe decides; one that sysfs places
+    # at the peer is taken before it
+    assert tbx.device_again([THERE], found=two, peers={first: OTHER, new: None}) == new
+    assert tbx.device_again([THERE], found=two, peers={first: None, new: THERE}) == new
+    assert tbx.device_again([THERE], found=two, peers={}) == first
+    # with nothing known of where the peer is, no device can be ruled out either
+    assert tbx.device_again([], found=two, peers=both) == first
+    # a path named by hand is the one tried, whatever is there; and no module, no device
+    assert tbx.device_again([THERE], None, "/dev/tb_xdma9", found=only, peers={}) == "/dev/tb_xdma9"
+    none = {"available": False, "reason": "module loaded, no Thunderbolt peer running it", "devices": []}
+    assert tbx.device_again([THERE], THERE, found=none, peers={}) is None
+
+
+def test_connect_link_takes_its_cable_back_under_another_number_and_leaves_another_pairs_alone(monkeypatch):
+    da, db = tbxdma_sim.sim_cable()
+    theirs, _ = tbxdma_sim.sim_cable()  # this node's cable to a third host
+    devices = {"/dev/tb_xdma0": theirs, "/dev/tb_xdma1": da, "/dev/tb_xdma7": db}
+    ends = {"/dev/tb_xdma0": OTHER, "/dev/tb_xdma1": THERE}
+    opened = []
+    monkeypatch.setattr(tbx, "thunderbolt", lambda *a: {"local_uuids": [HERE, THERE]})
+    monkeypatch.setattr(tbx, "device_peers", lambda *a: dict(ends))
+    monkeypatch.setattr(tbx, "detect", lambda: found(sorted(ends)))
+    monkeypatch.setattr(tbx, "open_device", lambda path: (opened.append(path), (devices.get(path), None))[1])
+    sa, sb = socket.socketpair()
+    out = []
+    kw = dict(io_timeout_s=2.0, sync_timeout_s=5.0, cooloff_s=0)
+    t = threading.Thread(target=lambda: out.append(tbx.connect_link(sb, "k", False, "/dev/tb_xdma7", **kw)),
+                         daemon=True)
+    t.start()
+    a, _note = tbx.connect_link(sa, "k", True, **kw)
+    t.join(60)
+    b = out[0][0]
+    assert a.tb_ok and b.tb_ok and opened.count("/dev/tb_xdma0") == 0
+
+    def carry(body):
+        got = []
+        rx = threading.Thread(target=lambda: got.append(b.recv(60)), daemon=True)
+        rx.start()
+        path = a.send(body)
+        rx.join(120)
+        assert got == [body]
+        return path
+
+    body = os.urandom(70000)
+    assert carry(body) == "tb_xdma"
+    da.unplug()  # the cable to the peer is pulled: its devices are gone, the third host's is still there
+    del devices["/dev/tb_xdma1"], devices["/dev/tb_xdma7"], ends["/dev/tb_xdma1"]
+    assert [carry(body) for _ in range(4)] == ["tcp"] * 4
+    # each send looked for the device (no cool-off here) and none took the third host's cable or asked the peer
+    assert opened.count("/dev/tb_xdma0") == 0 and a.stats["resyncs"] == 0 and not theirs.closed
+    na, nb = tbxdma_sim.sim_cable()  # back in, and the kernel numbers it afresh on this end
+    devices.update({"/dev/tb_xdma2": na, "/dev/tb_xdma7": nb})
+    ends["/dev/tb_xdma2"] = THERE
+    assert carry(body) == "tb_xdma"
+    assert a.device is na and b.device is nb and da.closed and db.closed
+    assert opened[-2:] == ["/dev/tb_xdma2", "/dev/tb_xdma7"] and opened.count("/dev/tb_xdma0") == 0
+    assert (a.stats["reopens"], b.stats["reopens"], a.stats["resyncs"]) == (1, 1, 1)
+    for link in (a, b):
+        link.close()
+
+
 # ---- one node ----
 
 def test_a_node_with_cable_module_device_and_token_is_ready(tmp_path):

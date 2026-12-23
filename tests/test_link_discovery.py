@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from hetero import ID, LAN, ROCE, Cluster, _peer, detail, status
+from hetero import ID, LAN, ROCE, WIFI_M5, Cluster, Relay, _peer, detail, status
 from omarchy_cluster import cli, facts, link_discovery as ld, probe
 from omarchy_cluster import tbxdma_transport as tbx
 from test_tbxdma_preflight import HERE, OTHER, THERE, tb_sysfs, xdma_class
@@ -24,13 +24,16 @@ def pair_of(links, names):
     return next(p for p in links["pairs"] if {p["a"], p["b"]} == set(names))
 
 
-def blank(links, names, keep=None):
-    """The table as it would be had the pair's routes carried nothing (all but those ``keep`` picks)."""
+def blank(links, names, keep=None, answered=True):
+    """The table as it would be had the pair's routes carried nothing (all but those ``keep`` picks), or, with
+    ``answered`` false, had they not answered at all."""
     out = copy.deepcopy(links)
     pair = pair_of(out, names)
     for r in pair["routes"]:
         if not (keep and keep(r)):
             r.update(gbps_a2b=None, gbps_b2a=None)
+            if not answered:
+                r.update(rtt_tcp_ms=None, rtt_udp_ms=None, errors=["unreachable"])
     pair["pinned"] = probe.pin_pair(pair["routes"])
     return out
 
@@ -455,13 +458,18 @@ def test_pairs_without_a_route_split_the_cluster_or_leave_the_ring_open(cluster)
 
 def test_a_pair_whose_only_link_is_the_cable_is_told_its_fallback_rides_the_cable_too(cluster):
     nodes, links = cluster.probe()
-    only = blank(links, BOLT, keep=lambda r: r["thunderbolt"])
+    only = blank(links, BOLT, keep=lambda r: r["thunderbolt"], answered=False)
     assert ld.control_route(pair_of(only, BOLT))["thunderbolt"]
     assert ld.control_route(pair_of(links, BOLT))["a_ip"] == LAN["m2max"]
     assert ld.control_route({"routes": [], "pinned": None}) is None
     report = ld.check(nodes, only)
     assert status(report, "control-channel", BOLT) == ["warn"] and report["ready"]
     assert "pulling the cable would end the link, not move it to TCP" in detail(report, "control-channel", BOLT)[0]
+    # a route off the cable that answered is a place for the channel though nobody measured its speed
+    unmeasured = blank(links, BOLT, keep=lambda r: r["thunderbolt"])
+    route = ld.control_route(pair_of(unmeasured, BOLT))
+    assert (route["a_ip"], route["b_ip"], route["gbps_a2b"]) == (LAN["m2max"], LAN["m5"], None)
+    assert status(ld.check(nodes, unmeasured), "control-channel", BOLT) == ["ok"]
     wifi = blank(links, ("m5", "spark"), keep=lambda r: r["media"] == "wifi")
     for r in pair_of(wifi, ("m5", "spark"))["routes"]:
         if r["media"] == "wifi" and r["rtt_tcp_ms"] is not None:
@@ -522,6 +530,85 @@ def test_what_another_machine_or_a_mangled_file_says_is_left_out_not_crashed_on(
     assert status(report, "route", BOLT) == status(report, "route", FAST) == ["fail"]
     assert detail(report, "route", BRIDGE)[0].startswith("pinned wired None 10.77.0.2 -> en24 10.77.0.1, 12.30 Gb/s")
     assert status(ld.check(nodes, links, worse), "baseline", BOLT) == []  # it held no route to hold the pair to
+
+
+def test_two_laptops_on_wifi_and_a_cable_keep_their_fallback_on_wifi_and_are_told_so(cluster):
+    """m5 without its dock: Wi-Fi and the cable are all it has. The probe measures Wi-Fi only for a pair with
+    nothing better, and this pair has the cable, so no route off the cable has a measured speed."""
+    cluster.edit(lambda base: base["m5"]["interfaces"].pop(0))
+    cluster.segments["lan"].ips.discard(LAN["m5"])
+    nodes, links = cluster.probe()
+    entry = pair_of(links, BOLT)
+    wifi = [r for r in entry["routes"] if r["media"] == "wifi" and r["rtt_tcp_ms"] is not None]
+    assert entry["pinned"]["thunderbolt"] and len(wifi) == 1 and wifi[0]["gbps_a2b"] is None
+    assert not probe.rank_routes([r for r in entry["routes"] if not r["thunderbolt"]])  # nothing off it was measured
+    route = ld.control_route(entry)
+    assert (route["media"], route["a_ip"], route["b_ip"]) == ("wifi", LAN["m2max"], WIFI_M5)
+    report = ld.check(nodes, links)
+    assert status(report, "control-channel", BOLT) == ["warn"] and report["ready"]
+    assert detail(report, "control-channel", BOLT) == [
+        "the only route off the cable is enp3s0u2 192.168.2.40 -> wlan0 192.168.2.31 (wifi): a tb_xdma link's TCP "
+        "channel on it outlives a pulled cable, and every message's head and confirmation ride it"]
+    # and it does outlive the cable: the link opened on that route moves its bodies to TCP and carries on
+    relay = Relay(cluster, links)
+    try:
+        assert relay.pair(*BOLT).control["media"] == "wifi"
+        assert relay.hop("m2max", "m5", b"x" * 100000)[1]["path"] == "tb_xdma"
+        cluster.unplug("tb-m5-m2max")
+        got, rec = relay.hop("m2max", "m5", b"y" * 100000)
+        assert got == b"y" * 100000 and (rec["path"], rec["fell_from"]) == ("tcp", "tb_xdma: failed: send: ENODEV")
+    finally:
+        relay.close()
+
+
+def test_a_cable_put_back_under_other_addresses_is_the_same_link_to_the_baseline(cluster):
+    baseline = cluster.probe()[1]
+    cluster.unplug("tb-m5-m2max")
+    # self-assigned addresses are not promised to come back, nor is the device's number
+    cluster.replug("tb-m5-m2max", readdress={"m5": "169.254.77.1", "m2max": "169.254.77.2"},
+                   renumber="/dev/tb_xdma1")
+    stale = ld.check(cluster.discover(), baseline)
+    assert detail(stale, "drift", BOLT) == [
+        "links.json pins a route whose address is gone (169.254.10.2 on m2max, 169.254.10.1 on m5): probe again"]
+    nodes, links = cluster.probe()
+    pinned = pair_of(links, BOLT)["pinned"]
+    assert (pinned["a_ip"], pinned["b_ip"], pinned["thunderbolt"]) == ("169.254.77.2", "169.254.77.1", True)
+    held = ld.check(nodes, links, baseline)
+    assert held["ready"] and {c["status"] for c in held["checks"]} == {"ok"}
+    assert detail(held, "baseline", BOLT) == [
+        "thunderbolt0 169.254.10.2 -> thunderbolt0 169.254.10.1, now thunderbolt0 169.254.77.2 -> thunderbolt0 "
+        "169.254.77.1, carries 18.00 Gb/s (baseline 18.00)",
+        "tb_xdma can carry the pair, as in the baseline"]
+    # a link of another kind does not stand in for it: with the cable out, the LAN route between the two is no
+    # Thunderbolt route, and the baseline's is still gone
+    cluster.unplug("tb-m5-m2max")
+    held = ld.check(*cluster.probe(), baseline=baseline)
+    assert status(held, "baseline", BOLT) == ["fail", "fail"]
+    # nor does one cable stand in for two: of two baseline routes of a kind, the one that still carries traffic
+    # is itself, not the other under a new address
+    two = copy.deepcopy(baseline)
+    second = dict(pair_of(two, BOLT)["pinned"], a_ip="169.254.20.2", b_ip="169.254.20.1", a_iface="thunderbolt1",
+                  b_iface="thunderbolt1")
+    pair_of(two, BOLT)["routes"].append(second)
+    assert [c["status"] for c in ld.against_baseline(two, baseline) if set(c["pair"]) == set(BOLT)] == [
+        "ok", "fail", "ok"]
+
+
+def test_a_stale_table_does_not_speak_for_what_the_nodes_report_now(cluster):
+    built = cluster.probe()[1]
+    cluster.unplug("tb-m5-m2max")
+    stale = ld.check(cluster.discover(), built)
+    # nothing is said of a cable the nodes no longer report, beyond telling that the table is out of date
+    assert status(stale, "boltlink") == [] and status(stale, "drift", BOLT) == ["fail", "warn"]
+    cluster.replug("tb-m5-m2max")
+    cluster.edit(lambda base: base["m5"]["transports"]["tb_xdma"]["params"].update(hopid=12))
+    stale = ld.check(cluster.discover(), built)  # the table says eligible; the module was reloaded since
+    assert detail(stale, "boltlink", BOLT) == [
+        "a Thunderbolt cable joins them but tb_xdma cannot use it (hopid differs (a: 10, b: 12); it must match on "
+        "both peers): the pair stays on TCP"]
+    assert detail(stale, "drift", BOLT) == [
+        "tb_xdma could carry the pair when links.json was measured and cannot now (hopid differs (a: 10, b: 12); it "
+        "must match on both peers): probe again"]
 
 
 # ---- the command ----

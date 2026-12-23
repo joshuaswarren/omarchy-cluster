@@ -239,11 +239,21 @@ def direct_routes(pair, fa, fb, cable=None):
 def control_route(pair):
     """The route a ``tbxdma_transport.Link`` between the pair should run its
     TCP channel on: the fastest measured route that is not on the Thunderbolt
-    bus, or the pinned route when there is none. The cable's own network
-    interface goes away with the cable, and the link's fallback is that TCP
-    channel: on any other route a pulled cable costs the cable only."""
-    other = probe.rank_routes([r for r in pair.get("routes", []) if not r.get("thunderbolt")])
-    return other[0] if other else pair.get("pinned")
+    bus; failing that, one off the bus that answered (wired before Wi-Fi,
+    then by round trip); failing that, the pinned route. The cable's own
+    network interface goes away with the cable, and the link's fallback is
+    that TCP channel: on any other route a pulled cable costs the cable only.
+    A route that answered counts though it has no measured speed: the probe
+    measures Wi-Fi only for a pair with nothing better, and a pair with a
+    cable has, so two laptops on Wi-Fi and a cable have no other measured
+    route, and still have one that outlives the cable."""
+    off = [r for r in pair.get("routes", []) if not r.get("thunderbolt")]
+    measured = probe.rank_routes(off)
+    if measured:
+        return measured[0]
+    answered = sorted((r for r in off if r.get("rtt_tcp_ms") is not None),
+                      key=lambda r: (not r.get("eligible_for_decode"), r["rtt_tcp_ms"]))
+    return answered[0] if answered else pair.get("pinned")
 
 
 def carriers(pair):
@@ -364,8 +374,10 @@ def _rdma_checks(pair):
     return checks
 
 
-def _boltlink_check(pair, cable):
-    tb, names = pair.get("tb_xdma") or {}, (pair["a"], pair["b"])
+def _boltlink_check(pair, cable, fa, fb):
+    """The cable and the module as the two nodes report them now. What the table recorded of either when it
+    was measured is the drift check's to compare."""
+    tb, names = tbx.pair_eligible(fa, fb), (pair["a"], pair["b"])
     ends = " (%s on %s, %s on %s)" % (cable["a_device"], names[0], cable["b_device"], names[1]) \
         if cable["a_device"] and cable["b_device"] else ""
     one_sided = cable["cabled"] and not (cable["a_sees_b"] and cable["b_sees_a"])
@@ -375,8 +387,7 @@ def _boltlink_check(pair, cable):
                       % (ends, "; " + note if note else ""), pair=names)
     if cable["cabled"]:
         return _check("boltlink", WARN, "a Thunderbolt cable joins them but tb_xdma cannot use it (%s): the pair "
-                      "stays on TCP%s" % (tb.get("reason") or "the pair's tb_xdma state was not recorded",
-                                          "; " + cable["reason"] if one_sided else ""), pair=names)
+                      "stays on TCP%s" % (tb.get("reason"), "; " + cable["reason"] if one_sided else ""), pair=names)
     if not tb.get("eligible"):
         return None  # no cable seen and no device pair: nothing to say
     if cable["cabled"] is False:
@@ -391,10 +402,14 @@ def _control_check(pair):
         return None
     route = control_route(pair)
     if route and not route.get("thunderbolt"):
-        return _check("control-channel", OK, "a tb_xdma link's TCP channel can ride %s, which a pulled cable leaves "
-                      "standing" % _route_name(route), pair=names)
-    return _check("control-channel", WARN, "the Thunderbolt cable is the pair's only measured link: a tb_xdma link's "
-                  "TCP channel would ride it, and pulling the cable would end the link, not move it to TCP",
+        if route.get("eligible_for_decode"):
+            return _check("control-channel", OK, "a tb_xdma link's TCP channel can ride %s, which a pulled cable "
+                          "leaves standing" % _route_name(route), pair=names)
+        return _check("control-channel", WARN, "the only route off the cable is %s (%s): a tb_xdma link's TCP "
+                      "channel on it outlives a pulled cable, and every message's head and confirmation ride it"
+                      % (_route_name(route), route.get("media")), pair=names)
+    return _check("control-channel", WARN, "the Thunderbolt cable is the pair's only link that answered: a tb_xdma "
+                  "link's TCP channel would ride it, and pulling the cable would end the link, not move it to TCP",
                   pair=names)
 
 
@@ -453,10 +468,24 @@ def against_baseline(baseline, links):
                                      pair=names))
             continue
         routes = {_route_key(r): r for r in cur.get("routes", [])}
+        held = {_route_key(r) for r in watched}
         for r in watched:
             c = routes.get(_route_key(r)) or {}
             was, got = probe.measured_gbps(r), probe.measured_gbps(c)
             where = _route_name(r)
+            if got <= 0:
+                # The same link under other addresses: a cable that was pulled and put back, or a node that
+                # booted, can come up with new self-assigned addresses and another interface number. A route of
+                # the same kind between the two (Thunderbolt or not, RDMA or not, the same medium) that carries
+                # traffic now, and is no other route the baseline holds, is that link.
+                kind = ("thunderbolt", "rdma_capable")
+                moved = probe.rank_routes([x for x in cur.get("routes", []) if _route_key(x) not in held
+                                           and x.get("media") == r.get("media")
+                                           and all(bool(x.get(k)) == bool(r.get(k)) for k in kind)])
+                if moved:
+                    c, got = moved[0], probe.measured_gbps(moved[0])
+                    held.add(_route_key(c))
+                    where = "%s, now %s," % (where, _route_name(c))
             if got <= 0:
                 checks.append(_check("baseline", FAIL, "%s carried %.2f Gb/s in the baseline and carries nothing now%s"
                                      % (where, was, " (%s)" % "; ".join(str(e) for e in c["errors"])
@@ -513,7 +542,7 @@ def _pair_checks(facts, links):
                     ": only Wi-Fi or overlay routes carried traffic" if slow else ""), pair=(pair["a"], pair["b"])))
             checks += _direct_checks(pair, fa, fb, cable)
             checks += _rdma_checks(pair)
-            checks += [c for c in (_boltlink_check(pair, cable), _control_check(pair)) if c]
+            checks += [c for c in (_boltlink_check(pair, cable, fa, fb), _control_check(pair)) if c]
             checks += _drift_checks(pair, fa, fb, cable)
             summary.append({"a": pair["a"], "b": pair["b"], "cabled": cable["cabled"],
                             "pinned": None if not pin else {
