@@ -8,6 +8,7 @@ import os
 import struct
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 import http.client
@@ -684,6 +685,104 @@ def test_transport_reuses_the_hop_across_transfers(kv_agent, monkeypatch, tmp_pa
         assert r["path"] == "rocev2" and r["bytes"] == len(b"repeat-payload")
     assert calls["arm"] == 1  # persistent hop: one arm serves all hops
     assert (dst / "slot.bin").read_bytes() == b"repeat-payload"
+
+
+def test_a_first_chunk_that_lands_before_the_receiving_thread_polls_is_not_wiped(monkeypatch, tmp_path):
+    """The KV transport starts the thread that receives and, in its next statement, tells the sender to go.
+    Nothing orders that thread's first step against the sender's first WRITE, and on a stop-and-wait hop the
+    thread's first step used to be to clear the commit flag: a chunk that had landed by then was wiped and its
+    sender waited out the whole deadline (600 s in the job that showed it). Here the thread is held until the
+    first chunk and its flag are in the receive buffer, so the order that loses is the order every time."""
+    src = tmp_path / "slot.bin"
+    tx, rx = _pair_links()
+    landed, real_recv, real_write = threading.Event(), roce_transport.RoceLink.recv_file, tx.post_write_to
+
+    def late(self, *args, **kwargs):
+        assert landed.wait(30), "the sender never wrote its first chunk"
+        return real_recv(self, *args, **kwargs)
+
+    def write_to(dst_off, src_off, n):
+        real_write(dst_off, src_off, n)
+        if dst_off == tx.buf_len() - 4:  # the commit flag: the chunk it commits went before it
+            landed.set()
+
+    armed = {}
+
+    def fake_post(ip, port, payload, timeout=600.0):
+        if payload.get("go"):
+            sender = armed[payload["name"]]
+            if not sender.connected:
+                sender.connect(payload)
+            return {"bytes": sender.send_file(str(src), payload, deadline_s=3.0), **sender.info}
+        tx.open()
+        tx.post_write_to = write_to
+        # a sender that predates the ring: the hop is stop-and-wait, whatever the receiver offered
+        armed[payload["name"]] = roce_transport.RoceLink(tx, "sender", buf_len=int(payload["buf_len"]),
+                                                         path_mtu=payload.get("path_mtu"), gid_index=1)
+        return dict(armed[payload["name"]].info)
+
+    monkeypatch.setattr(roce_transport.RoceLink, "recv_file", late)
+    monkeypatch.setattr(roce_transport, "load_shim", lambda: rx)
+    monkeypatch.setattr(roce_transport, "_post_agent_json", fake_post)
+    monkeypatch.setattr(roce_transport, "_HOP_STATE", {})
+    from omarchy_cluster.joint_engine import AgentKv, LocalKv
+    route = {"a_ip": "169.254.162.115", "b_ip": "169.254.162.106", "path_mtu": 1024,
+             "local_ip": "169.254.162.106", "rdma_capable": True, "latency_us": 7.0}
+    dst = tmp_path / "dst"
+    tr = roce_transport.roce_kv_transport(route, AgentKv("10.0.0.1", 8030), LocalKv(str(dst)))
+    for payload in (b"the first file", b"the second, on the same link"):  # the second finds the first one's flag
+        src.write_bytes(payload)
+        landed.clear()
+        r = tr("slot.bin", AgentKv("10.0.0.1", 8030), LocalKv(str(dst)), timeout=20.0)
+        assert (r["path"], r["bytes"]) == ("rocev2", len(payload))
+        assert (dst / "slot.bin").read_bytes() == payload
+
+
+@pytest.mark.parametrize("ring", [False, True])
+def test_arming_a_receiver_clears_the_flag_the_last_transfer_left_and_holds_for_one_transfer(ring, tmp_path):
+    """A stop-and-wait hop on a link that is one (``ring`` False) and on a ring link whose sender predates the
+    ring. Armed, the flag is clear before any sender can write and a chunk that lands before the receiver
+    first looks is found. Not armed, ``recv_file`` clears the flag itself, as it always has."""
+    src, dst = tmp_path / "src.bin", tmp_path / "dst.bin"
+    tx, rx = _pair_links()
+    receiver = roce_transport.RoceLink(rx, "receiver", gid_index=1, ring=ring)
+    sender = roce_transport.RoceLink(tx, "sender", buf_len=receiver.buf_len, gid_index=1)
+    sender.connect(receiver.info)
+    receiver.connect(sender.info)
+    assert not receiver.windowed
+    flag, idle = receiver.flag_off, bytes(4)
+
+    def flag_is(clear):
+        deadline = time.monotonic() + 30
+        while (rx.read(flag, 4) == idle) != clear and time.monotonic() < deadline:
+            time.sleep(0.001)
+        return (rx.read(flag, 4) == idle) == clear
+
+    for armed in (True, False, True):
+        rx.write_local(0, roce_transport.frame_chunk(b"stale-payload", 0, 1))
+        rx.write_local(flag, struct.pack("<I", 1))  # what a transfer of one chunk leaves: chunk 0 committed
+        payload = os.urandom(1000)
+        src.write_bytes(payload)
+        done = {}
+        if armed:
+            receiver.recv_arm()
+            assert rx.read(flag, 4) == idle  # clear now, before the sender is told anything
+            sending = threading.Thread(target=lambda: done.update(
+                sent=sender.send_file(str(src), receiver.info, deadline_s=30.0)), daemon=True)
+            sending.start()
+            assert flag_is(False)  # the first chunk and its flag have landed, and only now does the receiver look
+            assert receiver.recv_file(str(dst), 30.0) == len(payload)
+            sending.join(30)
+            assert done == {"sent": len(payload)}
+        else:
+            receiving = threading.Thread(target=lambda: done.update(got=receiver.recv_file(str(dst), 30.0)),
+                                         daemon=True)
+            receiving.start()
+            assert flag_is(True)  # the stale flag is gone before it could pass for a chunk
+            assert sender.send_file(str(src), receiver.info, deadline_s=30.0) == len(payload)
+            receiving.join(30)
+            assert done == {"got": len(payload)}
+        assert dst.read_bytes() == payload and not receiver._w_armed  # one arming, one transfer
 
 
 def test_recv_file_clears_a_stale_flag_tail():

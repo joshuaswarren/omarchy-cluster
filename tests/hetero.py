@@ -43,6 +43,11 @@ What is pretend:
   the kernel would: an unplugged cable leaves no host on the bus, no tb_xdma
   device and no thunderbolt-net interface; an unplugged 100GbE port is no
   longer an active RDMA port on Linux.
+- A machine losing power (``power_off``): its agent stops answering and the
+  far end of each of its cables goes, which the node at the other end of a
+  cable sees as that cable unplugged. ``kill`` is the agent alone going: the
+  machine and its cables stay. How long a real node takes to notice either
+  is not modelled: the change is there at the next call.
 - The TCP connection under a ``Link``: a real one, on loopback. It stands
   for the route the link's control channel rides and is shut when that route
   goes down or either node dies.
@@ -79,6 +84,7 @@ WIFI_M5 = "192.168.2.31"
 ROCE = {"studio": "10.77.0.1", "spark": "10.77.0.2"}            # the 100GbE cable, a /30 of its own
 TB_BOLT = {"m5": "169.254.10.1", "m2max": "169.254.10.2"}       # thunderbolt-net on the cable tb_xdma also uses
 TB_BRIDGE = {"studio": "10.78.0.1", "m5": "10.78.0.2"}          # IP over the studio-m5 cable
+CABLES = {"100g": ("spark", "studio"), "tb-m5-m2max": ("m2max", "m5"), "tb-studio-m5": ("m5", "studio")}
 
 
 def _iface(name, ip, prefix, mbps, **flags):
@@ -259,6 +265,7 @@ class Cluster:
         self.tmp, self.cli_host = str(tmp_path), cli_host
         self._base = build_facts()
         self.dead, self.unplugged = set(), {}  # nodes whose agent is gone; the cables that are pulled
+        self.off = set()                       # nodes without power: dead, and no far end for their cables
         self.segments = {s.name: s for s in (
             Segment("lan", list(LAN.values()) + [WIFI_M5], 10.0, 0.35,
                     caps={LAN["m5"]: 2.5, LAN["m2max"]: 2.5, WIFI_M5: 0.4}),
@@ -290,12 +297,14 @@ class Cluster:
         def iface(node, name):
             return next(i for i in facts[node]["interfaces"] if i["name"] == name)
 
+        # A cable carries nothing when it is pulled and when the machine at either end has no power: the node
+        # at the other end sees the same thing either way.
         # No carrier: Linux's port is no longer ACTIVE and reports no speed. The Mac's flag follows rdma_ctl and
         # its rdma_en interface, not the carrier, and stays.
-        if "100g" in self.unplugged:
+        if self._out("100g"):
             iface("spark", "enp1s0f0np0").update(rdma=False, speed_mbps=None)
             iface("studio", "en24").update(speed_mbps=None)
-        if "tb-m5-m2max" in self.unplugged:  # the host leaves the bus and takes the device and the interface along
+        if self._out("tb-m5-m2max"):  # the host leaves the bus and takes the device and the interface along
             for node, other in (("m5", "m2max"), ("m2max", "m5")):
                 drop_iface(node, "thunderbolt0")
                 bus = facts[node]["thunderbolt"]
@@ -303,7 +312,7 @@ class Cluster:
                 bus["device_peers"] = {}
                 facts[node]["transports"]["tb_xdma"] = _tbx("module loaded, no Thunderbolt peer running it", (),
                                                             PARAMS)
-        if "tb-studio-m5" in self.unplugged:
+        if self._out("tb-studio-m5"):
             drop_iface("studio", "en5")
             drop_iface("m5", "thunderbolt1")
             bus = facts["m5"]["thunderbolt"]
@@ -357,31 +366,20 @@ class Cluster:
             fn()
 
     # -- faults --
-    def unplug(self, name):
-        """Pull a cable. For the tb_xdma cable every call on the open devices fails with ENODEV from here on,
-        which is what the module does (see the top of this file)."""
-        self.segments[name].up = False
-        self.unplugged[name] = True
-        if name == "tb-m5-m2max":
-            self.devices["m5"].cable.pull()
-        self._changed()
+    def _out(self, name):
+        """Whether a link carries nothing: it is pulled, or the machine at one end of the cable has no power."""
+        return name in self.unplugged or any(node in self.off for node in CABLES.get(name, ()))
 
-    def quiet(self, on=True):
-        """The tb_xdma cable stops carrying frames while both devices stay (``on``), or carries them again: a
-        far end that no longer answers on its rings. Nothing a node reports changes, and no call fails at
-        once: frames vanish, SYNC goes unanswered, and every wait runs out."""
-        for dev in self.devices.values():
-            dev.fail_sync, dev.mangle = bool(on), ((lambda frames, n: []) if on else None)
-
-    def replug(self, name, readdress=None, renumber=None):
-        """Put a cable back. A tb_xdma device opened before the pull stays dead, as a descriptor on a device node
-        the kernel removed would: the cable comes back as new devices, which a link gets by opening them.
-        For the tb_xdma cable, ``readdress`` ({node: address}) brings its thunderbolt-net interfaces up under
-        other self-assigned addresses, and ``renumber`` (a device path) gives the new devices another number."""
-        seg = self.segments[name]
-        seg.up = True
-        self.unplugged.pop(name, None)
-        if name == "tb-m5-m2max":
+    def _relink(self, readdress=None, renumber=None):
+        """Bring every link to the state the faults in force leave it in. The tb_xdma cable takes its devices
+        with it when it goes and comes back as new ones (see ``replug`` for ``readdress`` and ``renumber``)."""
+        for name, seg in self.segments.items():
+            was, seg.up = seg.up, not self._out(name)
+            if name != "tb-m5-m2max" or was == seg.up:
+                continue
+            if not seg.up:
+                self.devices["m5"].cable.pull()
+                continue
             self.devices = dict(zip(("m5", "m2max"), _cable()))
             for node in ("m5", "m2max"):
                 facts = self._base[node]
@@ -394,11 +392,35 @@ class Cluster:
                     other = ID["m2max" if node == "m5" else "m5"]
                     facts["transports"]["tb_xdma"]["devices"] = [renumber]
                     facts["thunderbolt"]["device_peers"] = {renumber: other}
-                    self.devices[node].path = renumber
+                if facts["transports"]["tb_xdma"]["devices"]:  # the new device has the path the node reports
+                    self.devices[node].path = facts["transports"]["tb_xdma"]["devices"][0]
         self._changed()
 
+    def unplug(self, name):
+        """Pull a cable. For the tb_xdma cable every call on the open devices fails with ENODEV from here on,
+        which is what the module does (see the top of this file)."""
+        self.unplugged[name] = True
+        self._relink()
+
+    def quiet(self, on=True):
+        """The tb_xdma cable stops carrying frames while both devices stay (``on``), or carries them again: a
+        far end that no longer answers on its rings. Nothing a node reports changes, and no call fails at
+        once: frames vanish, SYNC goes unanswered, and every wait runs out."""
+        for dev in self.devices.values():
+            dev.fail_sync, dev.mangle = bool(on), ((lambda frames, n: []) if on else None)
+
+    def replug(self, name, readdress=None, renumber=None):
+        """Put a cable back. A tb_xdma device opened before the pull stays dead, as a descriptor on a device node
+        the kernel removed would: the cable comes back as new devices, which a link gets by opening them.
+        For the tb_xdma cable, ``readdress`` ({node: address}) brings its thunderbolt-net interfaces up under
+        other self-assigned addresses, and ``renumber`` (a device path) gives the new devices another number.
+        Neither does anything while the cable stays out for another reason (a machine at one end is off)."""
+        self.unplugged.pop(name, None)
+        self._relink(readdress, renumber)
+
     def kill(self, node):
-        """The node goes: its agent answers nothing and every connection to it ends."""
+        """The node's agent goes: it answers nothing and every connection to it ends. The machine keeps its
+        power, so its neighbours see its cables as they were (``power_off`` is the machine going)."""
         self.dead.add(node)
         self._changed()
 
@@ -407,10 +429,25 @@ class Cluster:
         self._base[node]["boot_id"] += "+1"
         self._changed()
 
+    def power_off(self, node):
+        """The machine goes: its agent with it, and the far end of each of its cables, which the node at the
+        other end of a cable cannot tell from that cable being pulled."""
+        self.off.add(node)
+        self.dead.add(node)
+        self._relink()
+
+    def power_on(self, node, readdress=None, renumber=None):
+        """The machine boots: a new boot id, and its cables carry again unless they are pulled or the machine
+        at their other end is off. ``readdress`` and ``renumber`` are ``replug``'s, for the tb_xdma cable."""
+        self.off.discard(node)
+        self.dead.discard(node)
+        self._base[node]["boot_id"] += "+1"
+        self._relink(readdress, renumber)
+
     def open_device(self, node, path):
         """The node's end of the tb_xdma cable, as ``open_device`` would hand it out; None when it is not there."""
         dev = self.devices.get(node)
-        return dev if dev is not None and path == dev.path and "tb-m5-m2max" not in self.unplugged else None
+        return dev if dev is not None and path == dev.path and not self._out("tb-m5-m2max") else None
 
     # -- discovery --
     def browse(self, timeout=4.0):

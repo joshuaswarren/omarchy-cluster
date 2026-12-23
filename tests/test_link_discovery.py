@@ -160,6 +160,23 @@ def test_a_host_on_the_bus_that_no_node_accounts_for_is_reported(cluster):
         "node": "m2max", "bus_name": "1-1", "unique_id": OTHER}
 
 
+def test_a_mac_that_reports_no_ids_stands_in_for_one_unknown_host_on_a_bus_and_not_for_two(cluster):
+    """m5 has two cables: to the Studio, which reports no ids, and to m2max. With m2max's agent down, both
+    are hosts on m5's bus that no node's ids account for. The Studio's route explains one. It used to be taken
+    for both, so check-links had nothing to say of a machine that was cabled, powered and not answering."""
+    built = cluster.probe()[1]
+    cluster.kill("m2max")
+    nodes, links = cluster.probe()
+    report = ld.check(nodes, links, built)
+    assert status(report, "thunderbolt-guest", node="m5") == ["warn"]
+    assert detail(report, "thunderbolt-guest", node="m5") == [
+        "2 hosts on its Thunderbolt bus are no nodes that report their ids (0-1: id %s, 1-1: id %s); studio, which "
+        "reports no ids and has a Thunderbolt route here that carried traffic, can be 1 of them: the other 1 has "
+        "not joined or its agent is down" % (ID["m2max"], ID["studio"])]
+    cluster.revive("m2max")
+    assert status(ld.check(*cluster.probe()), "thunderbolt-guest") == ["ok"]
+
+
 # ---- a fast link that is there and is not used ----
 
 def test_an_rdma_path_that_fails_its_verify_transfer_is_named_and_the_pair_stays_on_tcp(cluster):

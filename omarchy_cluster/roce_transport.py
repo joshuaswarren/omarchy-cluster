@@ -1105,36 +1105,44 @@ class RoceLink:
         written = 0
         # the flag tail must start at the idle sentinel: a reused or fresh
         # MR can carry a stale frame flag that would satisfy the first poll
-        # and return the previous file's payload as this one
-        self.shim.write_local(self.flag_off, struct.pack("<I", 0))
-        with whole_file(dst_path) as f:
-            t_wait = time.monotonic()
-            while total is None or expect < total:
-                now = time.monotonic()
-                if now > deadline:
-                    raise RoceUnavailable("chunk %d never arrived within %ss"
-                                          % (expect, deadline_s))
-                consumed = struct.unpack("<I",
-                                         self.shim.read(self.flag_off, 4))[0]
-                if consumed != expect + COMMIT_STEP:
-                    if abort is not None and abort.is_set():
-                        raise RoceUnavailable("hop aborted")
-                    _spin_pause(now - t_wait)
-                    continue
+        # and return the previous file's payload as this one. A link that
+        # was armed (recv_arm) cleared it then, before its sender could
+        # write: clearing it again here would wipe a first chunk that has
+        # landed since, and that chunk's sender then waits out its deadline
+        # for an ack that never comes.
+        if not getattr(self, "_w_armed", False):
+            self.shim.write_local(self.flag_off, struct.pack("<I", 0))
+        try:
+            with whole_file(dst_path) as f:
                 t_wait = time.monotonic()
-                head = self.shim.read(0, FRAME_HEAD.size)
-                payload, _seq, total = unframe_chunk(
-                    head + self.shim.read(FRAME_HEAD.size,
-                                          struct.unpack_from("<Q", head)[0]))
-                f.write(payload)
-                written += len(payload)
-                expect += 1
-                # ack: RDMA-WRITE the consumed count into the sender's tail
-                # slot (its ack word; the sender's flag word lives in ours -
-                # one writer per word, no lost acks).
-                self.shim.write_local(self.ack_off,
-                                      struct.pack("<I", expect))
-                self.shim.post_write_to(self.ack_off, self.ack_off, 4)
+                while total is None or expect < total:
+                    now = time.monotonic()
+                    if now > deadline:
+                        raise RoceUnavailable("chunk %d never arrived within %ss"
+                                              % (expect, deadline_s))
+                    consumed = struct.unpack("<I",
+                                             self.shim.read(self.flag_off, 4))[0]
+                    if consumed != expect + COMMIT_STEP:
+                        if abort is not None and abort.is_set():
+                            raise RoceUnavailable("hop aborted")
+                        _spin_pause(now - t_wait)
+                        continue
+                    t_wait = time.monotonic()
+                    head = self.shim.read(0, FRAME_HEAD.size)
+                    payload, _seq, total = unframe_chunk(
+                        head + self.shim.read(FRAME_HEAD.size,
+                                              struct.unpack_from("<Q", head)[0]))
+                    f.write(payload)
+                    written += len(payload)
+                    expect += 1
+                    # ack: RDMA-WRITE the consumed count into the sender's tail
+                    # slot (its ack word; the sender's flag word lives in ours -
+                    # one writer per word, no lost acks).
+                    self.shim.write_local(self.ack_off,
+                                          struct.pack("<I", expect))
+                    self.shim.post_write_to(self.ack_off, self.ack_off, 4)
+        finally:
+            self._w_armed = False
         return written
 
     def _recv_begin(self):
@@ -1197,16 +1205,25 @@ class RoceLink:
         self._w_consumed = 0
 
     def recv_arm(self):
-        """Clear the ring's slot flags ahead of the transfer. Call BEFORE the
+        """Clear the commit flags ahead of the transfer. Call BEFORE the
         sender starts: a flag that lands before the clear would be wiped and
         its chunk never consumed. The KV transport orders this with the
         arm/go handshake; WireGroup pairs call it on the receiver group
         first. Idempotent for one transfer: recv_file skips the clear while
         the link stays armed, and the armed state clears when the transfer
-        ends."""
-        if self.ring is None:
-            return  # legacy links clear their one flag word in recv_file
-        self._recv_begin()
+        ends.
+
+        Both layouts are cleared, the ring's slot flags and the one flag
+        word of a stop-and-wait link: this is called before the peer's
+        answer says which of the two the hop will use (a ring link whose
+        peer predates the ring falls back to stop-and-wait in connect).
+        The one flag word used to be left for recv_file to clear, which the
+        KV transport runs on a thread it starts just before it tells the
+        sender to go, so the sender's first chunk could land first and be
+        wiped."""
+        self.shim.write_local(self.flag_off, struct.pack("<I", 0))
+        if self.ring is not None:
+            self._recv_begin()
         self._w_armed = True
 
     def _recv_windowed(self, dst_path, deadline_s=600.0, abort=None):
