@@ -17,6 +17,12 @@ The rules it keeps:
 - EXCHANGE keeps what it has sent within 16 frames of what it has received.
 - SYNC needs both ends at once and discards what was queued.
 - A wait that runs out is ETIMEDOUT.
+- A cable that is pulled (``unplug()``) takes both devices with it. Every
+  call on them answers ENODEV from then on, and a call that was waiting gives
+  up at once, not at its timeout: ``xdma_remove`` sets ``going`` so that a
+  running ioctl drops the lock, then ``gone``, and the ioctl entry answers
+  ENODEV for either. A cable that is plugged in again is a new device, so
+  nothing brings these two back: make a new pair with ``sim_cable()``.
 
 What it leaves out: the module's ``e2e=1`` (hardware flow control that holds a
 sender back), the Thunderbolt controller's own buffers, and time. Nothing
@@ -58,9 +64,20 @@ class SimDevice:
         self.crc_errors = self.overrun_errors = 0
         self.sent = self.high_water = 0   # transfers started; most frames ever waiting unread
         self.corrupt = self.drop = 0
-        self.fail_sync = self.closed = False
+        self.fail_sync = self.closed = self.gone = False
         self.mangle = None
         self.kernel_ns = 0                # the real device reports the kernel's own time per call
+
+    def unplug(self):
+        """Pull the cable: both ends are gone, and whatever was waiting on either wakes to find that out."""
+        for end in (self, self.peer):
+            with end._cv:
+                end.gone = True
+                end._cv.notify_all()
+
+    def _there(self):
+        if self.gone:
+            raise OSError(errno.ENODEV, "the Thunderbolt peer is gone")
 
     # -- frames --
     def _arrive(self, frame):
@@ -75,6 +92,7 @@ class SimDevice:
     def _take(self, deadline, block=True):
         with self._cv:
             while not self._q:
+                self._there()
                 left = deadline - time.monotonic()
                 if not block:
                     return _EMPTY
@@ -115,11 +133,13 @@ class SimDevice:
 
     # -- the Device methods --
     def info(self):
+        self._there()
         return {"domain_index": 0, "link_speed_gbps": 0, "link_width": 0, "tx_hopid": 0, "rx_hopid": 0,
                 "frame_size": tbx.FRAME_SIZE, "buf_size": tbx.BUF_SIZE, "crc_errors": self.crc_errors,
                 "overrun_errors": self.overrun_errors, "peer_ready": 1}
 
     def sync(self, timeout_ms):
+        self._there()
         if self.fail_sync:
             raise OSError(errno.ETIMEDOUT, "sync")
         peer = self.peer
@@ -130,7 +150,8 @@ class SimDevice:
             peer._beacons += 1
             peer._cv.notify_all()
         with self._cv:
-            heard = self._cv.wait_for(lambda: self._beacons > 0, timeout_ms / 1000.0)
+            heard = self._cv.wait_for(lambda: self._beacons > 0 or self.gone, timeout_ms / 1000.0)
+            self._there()
             self._beacons = 0
         if not heard:
             with peer._cv:  # a beacon nobody answered must not complete a later handshake
@@ -139,10 +160,12 @@ class SimDevice:
         return drained
 
     def send(self, data, timeout_ms):
+        self._there()
         for frame in self._outgoing(data):
             self.peer._arrive(frame)
 
     def recv(self, nbytes, timeout_ms):
+        self._there()
         if not 0 < nbytes <= tbx.BUF_SIZE:
             raise ValueError("a transfer is 1 to %d bytes, not %d" % (tbx.BUF_SIZE, nbytes))
         deadline, parts = time.monotonic() + timeout_ms / 1000.0, []
@@ -156,6 +179,7 @@ class SimDevice:
         dest[:] = self.recv(len(dest), timeout_ms)
 
     def exchange(self, data, timeout_ms):
+        self._there()
         out, total = self._outgoing(data), len(data)
         deadline, parts, sent = time.monotonic() + timeout_ms / 1000.0, [], 0
         while len(parts) * tbx.FRAME_SIZE < total or sent < len(out):
@@ -173,6 +197,7 @@ class SimDevice:
                 moved = True
             if not moved:
                 with self._cv:
+                    self._there()
                     if not self._q:
                         left = deadline - time.monotonic()
                         if left <= 0:

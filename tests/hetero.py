@@ -35,7 +35,10 @@ What is pretend:
   about a NIC.
 - The Thunderbolt cable: ``tbxdma_sim`` (the module's pool mode as read from
   its source, never compared with a real cable), plus an unplugged state in
-  which every call fails with ENODEV.
+  which every call fails with ENODEV. That state is the module's own: on
+  unplug ``xdma_remove`` (driver/tb_xdma.c at boltlink a8e96d7) destroys the
+  device and every later ioctl on a descriptor opened before answers ENODEV,
+  so a cable that returns is a new device, here as there.
 - A node's sysfs and interfaces: the facts below. A fault changes them as
   the kernel would: an unplugged cable leaves no host on the bus, no tb_xdma
   device and no thunderbolt-net interface; an unplugged 100GbE port is no
@@ -50,7 +53,6 @@ tb_xdma yet, and the joint engine's own RoCE path is exercised separately,
 through ``joint_engine.joint_generate``.
 """
 import copy
-import errno
 import hashlib
 import itertools
 import os
@@ -159,13 +161,14 @@ class Segment:
 
 
 class Device(tbxdma_sim.SimDevice):
-    """One end of the pretend cable that can also be unplugged: every call then fails with ENODEV."""
-    gone = False
+    """One end of the pretend cable, with the path a node would open it by. It tells its cable of every call,
+    so that a test can pull the cable at a call of its choosing."""
     path = "/dev/tb_xdma0"
+    cable = None
 
     def _live(self):
-        if self.gone:
-            raise OSError(errno.ENODEV, "the Thunderbolt peer is gone")
+        if self.cable is not None:
+            self.cable.called()
 
     def info(self):
         self._live()
@@ -188,10 +191,28 @@ class Device(tbxdma_sim.SimDevice):
         return super().exchange(data, timeout_ms)
 
 
+class Cable:
+    """Both ends of one pretend tb_xdma cable, which can be pulled: now, or on a device call still to come."""
+
+    def __init__(self):
+        a, b = Device(), Device()
+        a.peer, b.peer, a.cable, b.cable = b, a, self, self
+        self.ends, self.calls, self.pull_on, self._lock = (a, b), 0, None, threading.Lock()
+
+    def called(self):
+        """One more call on either device. The cable goes at the call numbered ``pull_on``, before it runs."""
+        with self._lock:
+            self.calls += 1
+            now = self.pull_on is not None and self.calls >= self.pull_on
+        if now:
+            self.pull()
+
+    def pull(self):
+        self.ends[0].unplug()
+
+
 def _cable():
-    a, b = Device(), Device()
-    a.peer, b.peer = b, a
-    return a, b
+    return Cable().ends
 
 
 class Shim(roce_transport.FakeShim):
@@ -237,7 +258,7 @@ class Cluster:
     def __init__(self, tmp_path, cli_host="studio"):
         self.tmp, self.cli_host = str(tmp_path), cli_host
         self._base = build_facts()
-        self.dead, self.unplugged = set(), {}  # nodes whose agent is gone; {segment: how it was unplugged}
+        self.dead, self.unplugged = set(), {}  # nodes whose agent is gone; the cables that are pulled
         self.segments = {s.name: s for s in (
             Segment("lan", list(LAN.values()) + [WIFI_M5], 10.0, 0.35,
                     caps={LAN["m5"]: 2.5, LAN["m2max"]: 2.5, WIFI_M5: 0.4}),
@@ -336,26 +357,44 @@ class Cluster:
             fn()
 
     # -- faults --
-    def unplug(self, name, how="enodev"):
-        """Pull a cable. For the tb_xdma cable ``how`` is what the open devices do then: "enodev" (every call
-        fails at once) or "silent" (frames vanish and SYNC is never answered: every wait runs out)."""
+    def unplug(self, name):
+        """Pull a cable. For the tb_xdma cable every call on the open devices fails with ENODEV from here on,
+        which is what the module does (see the top of this file)."""
         self.segments[name].up = False
-        self.unplugged[name] = how
+        self.unplugged[name] = True
         if name == "tb-m5-m2max":
-            for dev in self.devices.values():
-                if how == "enodev":
-                    dev.gone = True
-                else:
-                    dev.fail_sync, dev.mangle = True, lambda frames, n: []
+            self.devices["m5"].cable.pull()
         self._changed()
 
-    def replug(self, name):
+    def quiet(self, on=True):
+        """The tb_xdma cable stops carrying frames while both devices stay (``on``), or carries them again: a
+        far end that no longer answers on its rings. Nothing a node reports changes, and no call fails at
+        once: frames vanish, SYNC goes unanswered, and every wait runs out."""
+        for dev in self.devices.values():
+            dev.fail_sync, dev.mangle = bool(on), ((lambda frames, n: []) if on else None)
+
+    def replug(self, name, readdress=None, renumber=None):
         """Put a cable back. A tb_xdma device opened before the pull stays dead, as a descriptor on a device node
-        the kernel removed would: the cable comes back as new devices, for a link opened after it."""
-        self.segments[name].up = True
+        the kernel removed would: the cable comes back as new devices, which a link gets by opening them.
+        For the tb_xdma cable, ``readdress`` ({node: address}) brings its thunderbolt-net interfaces up under
+        other self-assigned addresses, and ``renumber`` (a device path) gives the new devices another number."""
+        seg = self.segments[name]
+        seg.up = True
         self.unplugged.pop(name, None)
         if name == "tb-m5-m2max":
             self.devices = dict(zip(("m5", "m2max"), _cable()))
+            for node in ("m5", "m2max"):
+                facts = self._base[node]
+                if readdress:
+                    ifc = next(i for i in facts["interfaces"] if i["name"] == "thunderbolt0")
+                    seg.ips.discard(ifc["ips"][0]["ip"])
+                    ifc["ips"][0]["ip"] = readdress[node]
+                    seg.ips.add(readdress[node])
+                if renumber:
+                    other = ID["m2max" if node == "m5" else "m5"]
+                    facts["transports"]["tb_xdma"]["devices"] = [renumber]
+                    facts["thunderbolt"]["device_peers"] = {renumber: other}
+                    self.devices[node].path = renumber
         self._changed()
 
     def kill(self, node):
@@ -684,7 +723,16 @@ class _Pair:
                                               peers=facts["thunderbolt"]["device_peers"])
                 device = c.open_device(node, path) if path else None
                 self.notes[node] = "%s: %s" % (path, why)
-            link = tbx.Link(sock, device, initiator=initiator, **relay.link_kw)
+                was = facts["thunderbolt"]["device_peers"].get(path)
+
+            def reopen():
+                """This node's device again, chosen from what it reports now, as connect_link's reopen does."""
+                now = c.facts[node]
+                again = tbx.device_again(peer.get("uuids"), was, found=now["transports"]["tb_xdma"],
+                                         peers=now["thunderbolt"]["device_peers"])
+                return c.open_device(node, again) if again else None
+
+            link = tbx.Link(sock, device, initiator=initiator, reopen=reopen if cabled else None, **relay.link_kw)
             link.handshake()
             return link
 

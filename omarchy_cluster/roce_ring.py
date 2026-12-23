@@ -23,7 +23,7 @@ import struct
 import time
 
 from .roce_transport import (RING_MAX_WIRES, RING_PAYLOAD, RING_WINDOW,
-                             RoceUnavailable)
+                             RoceUnavailable, whole_file)
 
 
 class WireGroup:
@@ -121,7 +121,6 @@ class WireGroup:
         for link in self.links:
             if not getattr(link, "_w_armed", False):
                 link._recv_begin()
-        os.makedirs(os.path.dirname(dst_path) or ".", exist_ok=True)
         try:
             return self._recv_into(dst_path, deadline, abort)
         finally:
@@ -130,7 +129,7 @@ class WireGroup:
 
     def _recv_into(self, dst_path, deadline, abort):
         written = 0
-        with open(dst_path, "wb") as f:
+        with whole_file(dst_path) as f:  # the wires write at their own offsets: a failed hop would leave holes
             def sink(payload, seq):
                 nonlocal written
                 f.seek(seq * RING_PAYLOAD)

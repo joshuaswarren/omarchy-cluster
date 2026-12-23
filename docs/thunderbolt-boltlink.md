@@ -263,7 +263,16 @@ error both ends must run the module's SYNC handshake. So:
   and a nonce probe both ends confirm, at most three times in a row. Sixteen bodies in a row across the
   cable without a fault (`healthy_after`) and the cable has proven itself: its next failure starts from
   the first cool-off and a full count of tries. The count used to run for the life of the link, so a
-  link that saw four faults, however far apart, stayed on TCP until it was closed.
+  link that saw four faults, however far apart, stayed on TCP until it was closed. A retry happens
+  inside a send of a message that would ride the cable, and waits for the peer as long as that send
+  would.
+- **A pulled cable takes its device with it.** The module removes `/dev/tb_xdmaN` and every call on a
+  descriptor opened before answers `ENODEV` (`xdma_remove` in `driver/tb_xdma.c`, read at upstream
+  `a8e96d7`). A cable that returns is a new device, possibly under another number. A link made by
+  `connect_link` then opens the device again before it tries a SYNC: the one sysfs places at its peer,
+  or one whose end sysfs does not say, never one that ends at another host. While there is none it
+  looks again each cool-off without spending a retry or asking the peer. This is tested against the
+  simulated device only; no cable was pulled on hardware for it.
 - The probe carries a nonce agreed on the authenticated socket, so a cable that ends at some other
   machine is not trusted.
 - TCP keepalive probes (after 5 s idle, every 2 s, three tries) notice a host that vanished. Every

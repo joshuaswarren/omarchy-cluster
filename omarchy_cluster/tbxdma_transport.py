@@ -45,6 +45,15 @@ device:
   cool-off start over once ``healthy_after`` bodies in a row have crossed the
   cable, so a link that lives for days is not held to its first week's flaps). A
   device problem never raises to the caller.
+- A cable that is pulled takes its device with it: the kernel removes
+  ``/dev/tb_xdmaN`` and every call on a descriptor opened before fails with
+  ENODEV from then on (``xdma_remove`` in the module's source). A cable that
+  returns is a new device. So after ENODEV the link asks its opener for the
+  device again before it tries a SYNC, on both ends. While there is none it
+  looks again every cool-off, spending neither a retry nor the peer's time.
+- A retry happens inside ``send()``, and only for a message that would ride
+  the cable. It asks the peer first and the peer answers from ``recv()``, so
+  it waits for that answer as long as the send itself would wait.
 - A fault on the TCP channel itself (peer gone, a wait that ran out half way
   through a frame, a head that fails its checks) ends the link with
   ``LinkError``: the position in the stream is then unknown, so nothing more
@@ -379,7 +388,7 @@ class Link:
 
     def __init__(self, sock, device=None, initiator=True, io_timeout_s=2.0, sync_timeout_s=15.0,
                  cooloff_s=30.0, max_resyncs=3, clock=time.monotonic, chunk_bytes=CHUNK_BYTES,
-                 min_cable_bytes=FRAME_SIZE, healthy_after=16):
+                 min_cable_bytes=FRAME_SIZE, healthy_after=16, reopen=None):
         if chunk_bytes % FRAME_SIZE or not 0 < chunk_bytes <= MAX_CHUNK:
             raise ValueError("chunk_bytes is a multiple of %d up to %d, not %r" % (FRAME_SIZE, MAX_CHUNK, chunk_bytes))
         self.sock, self.device, self.initiator = sock, device, initiator
@@ -399,9 +408,12 @@ class Link:
         # Since the cable last proved itself: failures (they set the cool-off), automatic resyncs
         # (held to max_resyncs), and bodies that crossed it cleanly in a row (they reset both).
         self.healthy_after, self._streak, self._resync_streak, self._good = healthy_after, 0, 0, 0
+        # reopen: a callable that opens this link's device again and returns it, or None while there
+        # is none (connect_link passes one). _gone: the device answered ENODEV, so it went with its cable.
+        self._reopen, self._gone = reopen, False
         self._dead = None
         self.stats = {"tb_messages": 0, "tb_bytes": 0, "tcp_messages": 0, "tcp_bytes": 0, "tb_failures": 0,
-                      "resyncs": 0}
+                      "resyncs": 0, "reopens": 0}
         _tune(sock)
 
     # -- socket side: any fault here ends the link --
@@ -486,9 +498,43 @@ class Link:
     def _io_ms(self):
         return max(1, int(self.io_timeout_s * 1000))
 
+    def _device_error(self, e):
+        """The name of a device error for ``tb_reason``; ENODEV also marks the device as gone with its cable."""
+        if e.errno == errno.ENODEV:
+            self._gone = True
+        return _errname(e)
+
+    def _revive(self):
+        """Whether the link holds a device worth a SYNC. One that answered
+        ENODEV is not: its descriptor is dead for good, and a cable that came
+        back is a new device, which the opener is asked for here."""
+        if not self._gone:
+            return True
+        try:
+            new = self._reopen() if self._reopen is not None else None
+        except (OSError, TbxdmaUnavailable):
+            new = None
+        if new is None:
+            return False
+        old, self.device, self._gone = self.device, new, False
+        self.stats["reopens"] += 1
+        try:
+            old.close()
+        except OSError:
+            pass
+        return True
+
     def _sync_and_probe(self, lead, nonce):
         """SYNC, then one head each way over the cable carrying a nonce agreed
-        on the authenticated socket: the cable is this peer's and it is aligned."""
+        on the authenticated socket: the cable is this peer's and it is aligned.
+        An end that finds only here that its device went with the cable opens
+        the new one and tries once more: the other end's SYNC is still waiting."""
+        fault = self._sync_and_probe_once(lead, nonce)
+        if fault and self._gone and self._revive():
+            fault = self._sync_and_probe_once(lead, nonce)
+        return fault
+
+    def _sync_and_probe_once(self, lead, nonce):
         probe, echo = pack_head(PROBE, self.epoch, nonce), pack_head(PROBE, self.epoch, nonce, flags=ECHO)
         try:
             self.device.sync(int(self.sync_timeout_s * 1000))
@@ -500,7 +546,7 @@ class Link:
             self.device.send(echo, self._io_ms())
             return None
         except OSError as e:
-            return "sync or probe: %s" % _errname(e)
+            return "sync or probe: %s" % self._device_error(e)
 
     def _settle(self, mine, theirs):
         if mine is None and theirs.kind == TBX_OK:
@@ -509,11 +555,13 @@ class Link:
             self._tb_fail(mine or "the peer could not bring the cable up")
         return self.tb_ok
 
-    def _bring_up(self):
-        """Lead side of (re)starting the cable. Both ends agree on TCP first."""
+    def _bring_up(self, wait=None):
+        """Lead side of (re)starting the cable. Both ends agree on TCP first.
+        The peer answers the request from ``recv()``; ``wait`` is how long it
+        may take to get there, for a caller that is itself prepared to wait."""
         nonce = secrets.randbits(63) | 1
         self._send_head(RESYNC, nonce)
-        if self._read_head(self.io_timeout_s + 5, (RESYNC_ACK, NAK)).kind == NAK:
+        if self._read_head(max(wait or 0.0, self.io_timeout_s + 5), (RESYNC_ACK, NAK)).kind == NAK:
             self._tb_fail("the peer has no usable device")
             return False
         mine = self._sync_and_probe(True, nonce)
@@ -521,7 +569,7 @@ class Link:
         return self._settle(mine, self._read_head(self.sync_timeout_s + 2 * self.io_timeout_s + 5, (TBX_OK, TBX_BAD)))
 
     def _answer_resync(self, h):
-        if self.device is None:
+        if self.device is None or not self._revive():
             self._send_head(NAK, h.seq)
             return False
         self._send_head(RESYNC_ACK, h.seq)
@@ -551,16 +599,22 @@ class Link:
             self.tb_reason = "the peer has no tb_xdma device"
             return False
         if self.initiator:
-            return self._bring_up()
+            return self._bring_up(timeout)
         return self._answer_resync(self._read_head(timeout, (RESYNC,)))
 
-    def _maybe_resync(self):
+    def _maybe_resync(self, wait=None):
+        if (self._gone and not self.tb_ok and self._resync_streak < self.max_resyncs
+                and self._clock() >= self._retry_at and not self._revive()):
+            # Still no cable. Look again after a cool-off: that costs a read of sysfs, where a SYNC that
+            # cannot work would cost a retry and the peer's time.
+            self._retry_at = self._clock() + self.cooloff_s
+            return
         if (self.device is not None and self._peer_has_tb and not self.tb_ok
                 and self.tb_reason.startswith("failed") and self._resync_streak < self.max_resyncs
                 and self._clock() >= self._retry_at):
             self.stats["resyncs"] += 1
             self._resync_streak += 1
-            self._bring_up()
+            self._bring_up(wait)
 
     def _cable_ok(self):
         """A body crossed the cable with no fault. ``healthy_after`` of them
@@ -576,15 +630,15 @@ class Link:
         cable alone until a resync. Messages go by the socket meanwhile."""
         self._tb_fail(reason)
 
-    def resync(self):
+    def resync(self, timeout=None):
         """Bring the cable up again now instead of after the cool-off: SYNC,
-        then a probe both ends confirm. The peer must be in ``recv()``.
-        Returns whether the cable is in use."""
+        then a probe both ends confirm. The peer must be in ``recv()``, or get
+        there within ``timeout``. Returns whether the cable is in use."""
         self._alive()
-        if self.device is None or not self._peer_has_tb:
+        if self.device is None or not self._peer_has_tb or not self._revive():
             return False
         self.stats["resyncs"] += 1
-        return self._bring_up()
+        return self._bring_up(timeout)
 
     def _tb_send_body(self, data, seq):
         try:
@@ -595,7 +649,7 @@ class Link:
                 if self.device.recv(HEAD_LEN, self._io_ms()) != want:
                     return "the peer did not confirm chunk %d" % idx
         except OSError as e:
-            return "send: %s" % _errname(e)
+            return "send: %s" % self._device_error(e)
         return None
 
     def _tb_recv_body(self, view, seq):
@@ -606,7 +660,7 @@ class Link:
                 self.device.recv_into(chunk, self._io_ms())
                 self.device.send(pack_head(CHUNK_ACK, self.epoch, seq, idx, zlib.crc32(chunk)), self._io_ms())
         except OSError as e:
-            return "receive: %s" % _errname(e)
+            return "receive: %s" % self._device_error(e)
         return None
 
     def send(self, payload, timeout=30.0, cable=True):
@@ -622,10 +676,14 @@ class Link:
         if len(data) > MAX_MESSAGE:
             raise ValueError("a message is at most %d bytes" % MAX_MESSAGE)
         seq, crc = self.tx_seq + 1, zlib.crc32(data)
-        self._maybe_resync()
         # The receiver may sit out a whole device wait before it can refuse.
         wait = max(timeout, 3 * self.io_timeout_s + 1)
-        for via_tb in ((True, False) if cable and self.tb_ok and len(data) > self.min_cable_bytes else (False,)):
+        # Only a message that would ride the cable is worth trying it again for: a small one, or one kept on
+        # the socket on request, is not held up by a SYNC it has no use for.
+        rides = cable and len(data) > self.min_cable_bytes
+        if rides:
+            self._maybe_resync(wait)
+        for via_tb in ((True, False) if rides and self.tb_ok else (False,)):
             head = pack_head(DATA, self.epoch, seq, len(data), crc, VIA_TBX if via_tb else 0)
             fault = None
             if via_tb:
@@ -895,6 +953,32 @@ def choose_device(peer_uuids, path=None, found=None, peers=None):
     return found["devices"][0], "first usable device (sysfs does not match one to the peer)"
 
 
+def device_again(peer_uuids, was=None, path=None, found=None, peers=None):
+    """The device to open for a link whose cable went and came back, or None
+    while there is none. The kernel may give the new device another number,
+    so it is chosen afresh: a path named by hand, else the device sysfs says
+    ends at the peer (by the ids the peer gave, or by ``was``, the id the
+    link's first device ended at), else one whose end sysfs does not say.
+
+    Never a device that sysfs says ends at another host. At the first choice
+    such a device is tried when nothing matches, and the probe decides. Here
+    it would be the cable of another pair on a node with two: the link whose
+    own cable is out would take it, keep that pair off it (the kernel allows
+    one opener) and spend its retries on a peer that has no device."""
+    if path:
+        return path
+    found = detect() if found is None else found
+    if not found["available"]:
+        return None
+    peers = device_peers() if peers is None else peers
+    wanted = set(peer_uuids or ()) | ({was} if was else set())
+    if not wanted:  # nothing says where the peer is: no device can be ruled out
+        return found["devices"][0]
+    ends = [(dev, peers.get(dev)) for dev in found["devices"]]
+    at_peer, unsaid = [d for d, end in ends if end in wanted], [d for d, end in ends if not end]
+    return (at_peer or unsaid or [None])[0]
+
+
 def introduce(sock, timeout=10.0, uuids=None):
     """Right after authentication each end tells the other its own router
     ids, so each can pick the cable that ends at the other. Returns what the
@@ -925,13 +1009,20 @@ def connect_link(sock, key, initiator, device_path=None, use_cable=True, **link_
     try:
         authenticate(sock, key, initiator=initiator)
         peer = introduce(sock)
+        reopen = None
         if use_cable:
             path, note = choose_device(peer.get("uuids"), device_path)
             device, why = open_device(path) if path else (None, note)
             note = why or "%s: %s" % (path, note)
+            was = device_peers().get(path) if device is not None else None
+
+            def reopen():
+                """The device again, after its cable came back."""
+                again = device_again(peer.get("uuids"), was, device_path)
+                return open_device(again)[0] if again else None
         else:
             note = "the cable was left out on request"
-        link = Link(sock, device, initiator=initiator, **link_kw)
+        link = Link(sock, device, initiator=initiator, reopen=reopen, **link_kw)
         link.handshake()
         return link, note
     except BaseException:  # whatever went wrong, the socket and the device do not outlive it

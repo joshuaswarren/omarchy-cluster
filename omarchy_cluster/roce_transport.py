@@ -50,6 +50,7 @@ import json
 import os
 import ssl
 import struct
+import tempfile
 import threading
 import time
 import urllib.error
@@ -1090,8 +1091,7 @@ class RoceLink:
         # MR can carry a stale frame flag that would satisfy the first poll
         # and return the previous file's payload as this one
         self.shim.write_local(self.flag_off, struct.pack("<I", 0))
-        os.makedirs(os.path.dirname(dst_path) or ".", exist_ok=True)
-        with open(dst_path, "wb") as f:
+        with whole_file(dst_path) as f:
             t_wait = time.monotonic()
             while total is None or expect < total:
                 now = time.monotonic()
@@ -1202,10 +1202,9 @@ class RoceLink:
             # transport calls recv_arm() before the arm POST to avoid that
             self._recv_begin()
         deadline = time.monotonic() + deadline_s
-        os.makedirs(os.path.dirname(dst_path) or ".", exist_ok=True)
         written = 0
         try:
-            with open(dst_path, "wb") as f:
+            with whole_file(dst_path) as f:
                 def sink(payload, _seq):
                     nonlocal written
                     f.write(payload)
@@ -1216,6 +1215,39 @@ class RoceLink:
         finally:
             self._w_armed = False
         return written
+
+
+class whole_file:
+    """The file a hop is received into, as a context: written beside its name
+    (a dotfile, ``.<name>.<random>.part``) and given the name only once the
+    hop delivered all of it. A hop that dies part way then leaves nothing
+    under the name that was not there before: not a truncated file, not one
+    with holes where the wires that failed would have written, and not an
+    empty file where the last good one was. Before this the receive paths
+    opened the name itself for writing, which emptied the file there at the
+    first poll. The agent's HTTP path (``kv_put``) writes the same way, and
+    its listing of slot files leaves dotfiles out."""
+
+    def __init__(self, dst_path):
+        self.path, self.part, self._f = dst_path, None, None
+
+    def __enter__(self):
+        folder, name = os.path.split(self.path)
+        os.makedirs(folder or ".", exist_ok=True)
+        fd, self.part = tempfile.mkstemp(dir=folder or ".", prefix=".%s." % name[:128], suffix=".part")
+        self._f = os.fdopen(fd, "wb")
+        return self._f
+
+    def __exit__(self, kind, _exc, _tb):
+        self._f.close()
+        if kind is None:
+            os.replace(self.part, self.path)
+        else:
+            try:
+                os.unlink(self.part)
+            except OSError:
+                pass
+        return False
 
 
 def _spin_pause(elapsed_s):
