@@ -521,6 +521,11 @@ def order_ring_by_links(names, links, anchor=None, keep_last=None, anchor_at_end
     other. Enumerate the orders of the free stages and keep the one whose closed cycle has the
     highest weakest hop (ties: highest hop total, then list order), which `order_by_links`
     cannot do - it chains each stage to its best neighbour and never weighs the hop home.
+    The hop total is an exact sum (`math.fsum`): two orders that ride the same hops have the
+    same total. A plain `sum` adds them in ring order and rounds as it goes, so 22.5 + 2.3 +
+    22.5 + 2.3 came out one bit under 2.3 + 22.5 + 2.3 + 22.5 and that bit picked the ring;
+    since Python 3.12 `sum` rounds differently, so the same table gave one ring order on
+    Python 3.11 and another on 3.13.
     The pinned ends never move, as in `order_by_links`: `anchor` first (the streamed plan's
     decode tail, rank 0) or last under `anchor_at_end` (the pipeline's decode tail), and
     `keep_last` (the embedding rank) last. An order that needs an unmeasured hop ranks below
@@ -536,7 +541,7 @@ def order_ring_by_links(names, links, anchor=None, keep_last=None, anchor_at_end
     for perm in itertools.permutations(middle):  # list order: the first of equal orders wins
         order = ([fixed_first] if fixed_first else []) + list(perm) + ([fixed_last] if fixed_last else [])
         hops = ring_hops(links, order)
-        key = (min(hops), sum(hops))
+        key = (min(hops), math.fsum(hops))
         if best is None or key > best_key:
             best, best_key = order, key
     return best if best is not None else list(names)
