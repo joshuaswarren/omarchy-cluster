@@ -1,6 +1,8 @@
 """tbxdma_bench: the figures it derives, whole runs against the pretend cable
 (tbxdma_sim), what it does when a leg or the cable fails, and the command line
 over loopback TCP. Nothing here times a real cable."""
+import copy
+import inspect
 import json
 import platform
 import socket
@@ -260,6 +262,69 @@ def test_arguments_that_cannot_be_honoured_are_refused_before_anything_is_sent()
     assert s.link.tx_seq == 0
     bench._say(s.link, op="bye")
     assert s.done() is None
+
+
+# ---- the verdict fixed before any hardware run ----
+
+def clean_report():
+    s = Served(*tbxdma_sim.sim_cable())
+    report = run(s, sizes=(64, 4096, 65536), iters=6, rounds=2, warmup=0, simulated=False)
+    assert s.done() is None
+    return report
+
+
+def met(verdict):
+    return [c["met"] for c in verdict["criteria"]]
+
+
+def test_the_preregistered_run_is_one_run_bench_call_and_a_clean_report_meets_all_seven_criteria():
+    config = bench.PREREGISTERED["config"]
+    assert set(config) <= set(inspect.signature(bench.run_bench).parameters)
+    assert config["sizes"] == list(bench.DEFAULT_SIZES) and config["legs"] == list(bench.LEGS)
+    assert (config["gaps_us"], config["iters"], config["rounds"]) == ([0, 2000], 200, 3)
+    verdict = bench.judge(clean_report())
+    assert verdict["passed"] and met(verdict) == [True] * 7
+    assert verdict["criteria"][3] == {"criterion": "every leg has a row at every size up to 65536 bytes",
+                                      "met": True, "seen": "3 sizes x 5 legs"}
+
+
+def test_each_way_a_run_can_fall_short_fails_its_own_criterion():
+    base = clean_report()
+
+    def judged(**changes):
+        report = copy.deepcopy(base)
+        report.update(changes)
+        verdict = bench.judge(report)
+        assert not verdict["passed"]
+        return verdict
+
+    def cells(change):
+        out = copy.deepcopy(base["cells"])
+        for c in out:
+            change(c)
+        return out
+
+    assert met(judged(simulated=True)) == [False] + [True] * 6  # the pretend cable can never pass
+    assert met(judged(aborted="LinkError: the peer closed the link"))[1] is False
+    v = judged(link=dict(base["link"], path_at_end="tcp", tb_reason_at_end="failed: send: ETIMEDOUT"))
+    assert met(v)[2] is False and v["criteria"][2]["seen"].endswith("end: tcp (failed: send: ETIMEDOUT)")
+    v = judged(cells=[c for c in base["cells"] if (c["leg"], c["bytes"]) != ("cable-exchange", 4096)])
+    assert met(v)[3] is False and v["criteria"][3]["seen"] == "missing: cable-exchange at 4096"
+    # a row that was cut short is not a row
+    v = judged(cells=cells(lambda c: c.update(failed_in_round=1) if (c["leg"], c["bytes"]) == ("tcp-raw", 64) else 0))
+    assert v["criteria"][3]["seen"] == "missing: tcp-raw at 64"
+    v = judged(failures=[{"leg": "cable-pingpong", "bytes": 64, "gap_us": 0, "round": 0, "error": "EIO"}])
+    assert met(v)[4] is False and v["criteria"][4]["seen"] == "cable-pingpong at 64: EIO"
+    v = judged(cells=cells(lambda c: c.update(fell_back=3) if (c["leg"], c["bytes"]) == ("link-cable", 64) else 0))
+    assert met(v)[5] is False and v["criteria"][5]["seen"] == "64 bytes: 3 bodies"
+    quiet = {"crc_errors": 0, "overrun_errors": 0}
+    assert met(judged(device_errors={"client": dict(quiet, overrun_errors=1), "server": quiet}))[6] is False
+    assert met(judged(device_errors={"client": quiet, "server": None}))[6] is False  # unread is not zero
+    # sizes above the floor are measured but not required; asking for nothing shows nothing
+    bigger = copy.deepcopy(base)
+    bigger["config"]["sizes"] = [64, 4096, 65536, 1 << 20]
+    assert bench.judge(bigger)["passed"]
+    assert met(judged(config=dict(base["config"], sizes=[])))[3] is False
 
 
 # ---- command line ----

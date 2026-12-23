@@ -68,6 +68,18 @@ STATUS_WAIT = 30.0
 RAW_TCP_WAIT = 60.0
 
 
+# What a hardware run is held to, fixed here before any hardware run exists.
+# The run that counts uses exactly this configuration, and ``judge`` is its
+# whole verdict. There is no speed threshold: the first run gives the first
+# figures, and a figure cannot fail a criterion written without one.
+PREREGISTERED = {
+    "question": "Q4: does tbxdma_bench complete on the pair with the cable in use?",
+    "config": {"sizes": list(DEFAULT_SIZES), "legs": list(LEGS), "iters": 200, "rounds": 3, "warmup": 5,
+               "gaps_us": [0, 2000], "budget_bytes": 256 << 20},
+    "floor_bytes": 1 << 16,  # every leg must have a row at every size up to this one
+}
+
+
 class LegFailed(Exception):
     """One leg at one size went wrong; the run goes on."""
 
@@ -120,6 +132,37 @@ def crossover(cells):
     return out
 
 
+def judge(report, floor_bytes=PREREGISTERED["floor_bytes"]):
+    """The pre-registered verdict on one report: {"passed", "criteria"}, each
+    criterion with whether it was met and what was seen. A simulated report
+    cannot pass: it measured no cable."""
+    cells, link = report.get("cells", []), report.get("link", {})
+    have = {(c["leg"], c["bytes"]) for c in cells if not c["gap_us"] and c.get("failed_in_round") is None}
+    sizes = [s for s in report.get("config", {}).get("sizes", []) if s <= floor_bytes]
+    missing = ["%s at %d" % (leg, s) for s in sizes for leg in LEGS if (leg, s) not in have]
+    mixed = ["%d bytes: %d bodies" % (c["bytes"], c["fell_back"]) for c in cells if c.get("fell_back")]
+    errors = report.get("device_errors") or {}
+    quiet = all(errors.get(side) is not None and not any(errors[side].values()) for side in ("client", "server"))
+    criteria = [
+        ("a real cable was measured, not the pretend one", not report.get("simulated"), "simulated" if
+         report.get("simulated") else "not simulated"),
+        ("the run finished", "aborted" not in report, report.get("aborted", "it finished")),
+        ("the cable was in use at the start and at the end",
+         link.get("path") == "tb_xdma" and link.get("path_at_end") == "tb_xdma",
+         "start: %s (%s); end: %s (%s)" % (link.get("path"), link.get("tb_reason"), link.get("path_at_end"),
+                                          link.get("tb_reason_at_end"))),
+        ("every leg has a row at every size up to %d bytes" % floor_bytes, bool(sizes) and not missing,
+         "missing: " + ", ".join(missing) if missing else "%d sizes x %d legs" % (len(sizes), len(LEGS))),
+        ("no leg failed", not report.get("failures"),
+         "; ".join("%s at %d: %s" % (f["leg"], f["bytes"], f["error"]) for f in report.get("failures", []))
+         or "none failed"),
+        ("no link-cable row fell back to TCP", not mixed, "; ".join(mixed) or "none fell back"),
+        ("both devices counted 0 CRC errors and 0 overruns over the run", quiet, json.dumps(errors, sort_keys=True)),
+    ]
+    return {"passed": all(met for _, met, _ in criteria),
+            "criteria": [{"criterion": c, "met": bool(met), "seen": seen} for c, met, seen in criteria]}
+
+
 # ---- both ends ---------------------------------------------------------------
 
 def environment(device=None, cpu=None):
@@ -163,8 +206,8 @@ def _read_into(sock, buf):
         got += k
 
 
-def _say(link, **message):
-    link.send(json.dumps(message).encode(), cable=False)
+def _say(to, **message):
+    to.send(json.dumps(message).encode(), cable=False)
 
 
 def _hear(link, wait):
@@ -189,7 +232,7 @@ def _delta(before, after):
 
 # ---- the server ----------------------------------------------------------------
 
-def serve_link(link, io_timeout_s=2.0, cpu=None):
+def serve_link(link, io_timeout_s=2.0, cpu=None, busy_files=(), locks=None):
     """Answer one client's commands until it says bye. Raises LinkError when
     the link ends. A command that makes no sense gets an answer saying so; it
     does not end the server. The peer holds the cluster token, and can ask
@@ -230,6 +273,13 @@ def serve_link(link, io_timeout_s=2.0, cpu=None):
             _say(link, ok=True)
         elif op in DEVICE_LEGS:
             _say(link, **_serve_device_leg(link, op, size, n, cmd.get("seed"), io_ms))
+        elif op == "preflight":  # this end's own checks and its view of the link, for tbxdma_preflight
+            from . import tbxdma_preflight
+            _say(link, ok=True, local=tbxdma_preflight.local_checks(busy_files, locks),
+                 link=tbxdma_preflight.link_facts(link))
+        elif op == "capture":
+            from . import tbxdma_preflight
+            _say(link, ok=True, capture=tbxdma_preflight.capture())
         else:
             _say(link, ok=False, error="unknown op %r" % (op,))
 
@@ -362,10 +412,12 @@ def _visit(link, leg, size, n, warmup, gap_s, seed, io_ms):
 
 
 def run_bench(link, sizes=DEFAULT_SIZES, legs=LEGS, iters=200, rounds=3, warmup=5, gaps_us=(0,),
-              budget_bytes=256 << 20, io_timeout_s=2.0, label=None, simulated=False, cpu=None, progress=None):
+              budget_bytes=256 << 20, io_timeout_s=2.0, label=None, simulated=False, cpu=None, progress=None,
+              bye=True):
     """Drive a serving peer through the legs and return the report (a dict
     that json.dumps takes). ``link`` is a handshaken Link, made with
-    ``min_cable_bytes=0`` so that link-cable measures the cable at every size."""
+    ``min_cable_bytes=0`` so that link-cable measures the cable at every size.
+    ``bye=False`` leaves the peer serving, for a caller with more to ask."""
     legs, sizes, gaps_us = tuple(legs), tuple(sizes), tuple(gaps_us)
     for leg in legs:
         if leg not in LEGS:
@@ -431,7 +483,8 @@ def run_bench(link, sizes=DEFAULT_SIZES, legs=LEGS, iters=200, rounds=3, warmup=
         _say(link, op="info")
         last = _hear(link, STATUS_WAIT)
         peer_after, report["link"]["peer_stats"] = last.get("errors"), last.get("stats")
-        _say(link, op="bye")
+        if bye:
+            _say(link, op="bye")
     except tbx.LinkError as e:
         report["aborted"] = "%s: %s" % (type(e).__name__, e)
     report.setdefault("link", {})["stats"] = dict(link.stats)
@@ -566,6 +619,13 @@ def main(argv=None):
                    help="cable burst in KiB, a multiple of 4 up to %d; the smaller of the two ends is used "
                         "(default %d, the size upstream's soak uses)" % (tbx.MAX_CHUNK >> 10, tbx.CHUNK_BYTES >> 10))
     p.add_argument("--once", action="store_true", help="serve: stop after one client")
+    p.add_argument("--busy-file", action="append", default=[],
+                   help="serve: a path whose existence means another job owns this machine; a preflight from "
+                        "the peer then reports this end as not ready. Repeatable.")
+    p.add_argument("--lock-file", action="append", default=[],
+                   help="serve: a flock-style lock of this machine (its GPU or run lock). It is taken without "
+                        "waiting and held while serving; when another job holds it a preflight from the peer "
+                        "reports this end as not ready. Repeatable.")
     p.add_argument("--sizes", type=_numbers, default=DEFAULT_SIZES, help="message sizes in bytes, comma separated")
     p.add_argument("--legs", default=",".join(LEGS), help="comma separated, from: %s" % ", ".join(LEGS))
     p.add_argument("--iters", type=int, default=200, help="timed round trips per leg and size, at most")
@@ -602,33 +662,27 @@ def main(argv=None):
     kw = dict(chunk_bytes=chunk, min_cable_bytes=0, io_timeout_s=o.io_timeout)
 
     def open_link(sock, initiator):
-        tbx.authenticate(sock, key, initiator=initiator)
-        device, why = (None, "left out by --tcp") if o.tcp else tbx.open_device(o.device)
-        link = tbx.Link(sock, device, initiator=initiator, **kw)
-        try:
-            link.handshake()
-        except tbx.LinkError:
-            link.close()
-            raise
-        return link, why
+        return tbx.connect_link(sock, key, initiator, o.device, use_cable=not o.tcp, **kw)
 
     if o.mode == "serve":
+        from . import tbxdma_preflight
+        locks = tbxdma_preflight.take_locks(o.lock_file)
+        for path, state in sorted(locks.items()):
+            progress("lock %s: %s" % (path, state))
         with socket.create_server(tbx._endpoint(o.addr)) as srv:
             while True:
                 sock, peer = srv.accept()
                 link = None
                 try:
                     link, why = open_link(sock, False)
-                    progress("peer %s: path %s (%s)" % (peer[0], link.path(), why or link.tb_reason))
-                    serve_link(link, o.io_timeout, cpu)
+                    progress("peer %s: path %s (%s; %s)" % (peer[0], link.path(), link.tb_reason, why))
+                    serve_link(link, o.io_timeout, cpu, o.busy_file, locks)
                     progress("peer %s: done" % peer[0])
                 except tbx.LinkError as e:
                     progress("peer %s: link ended: %s" % (peer[0], e))
                 finally:
                     if link is not None:
                         link.close()
-                    else:
-                        sock.close()
                 if o.once:
                     return 0
     try:
@@ -639,9 +693,8 @@ def main(argv=None):
     try:
         link, why = open_link(sock, True)
     except tbx.LinkError as e:
-        sock.close()
         raise SystemExit("no link to %s: %s" % (o.addr, e))
-    progress("path %s (%s)" % (link.path(), why or link.tb_reason))
+    progress("path %s (%s; %s)" % (link.path(), link.tb_reason, why))
     try:
         report = run_bench(link, sizes=o.sizes, legs=tuple(x.strip() for x in o.legs.split(",") if x.strip()),
                            iters=o.iters, rounds=o.rounds, warmup=o.warmup, gaps_us=o.gaps_us,

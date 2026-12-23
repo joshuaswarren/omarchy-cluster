@@ -114,6 +114,7 @@ MAX_CHUNK = (POOL_FRAMES - 2) * FRAME_SIZE
 
 SYS_CLASS = "/sys/class/tb_xdma"
 SYS_PARAMS = "/sys/module/tb_xdma/parameters"
+SYS_TB = "/sys/bus/thunderbolt/devices"
 DEV_DIR = "/dev"
 
 
@@ -145,13 +146,14 @@ class Device:
 
     def __init__(self, path, opener=os.open, ioctl=fcntl.ioctl, mapper=mmap.mmap, closer=os.close):
         self.path, self._ioctl, self._closer = path, ioctl, closer
-        self.fd = self.tx = self.rx = None
+        self.fd = self.tx = self.rx = self._rxv = None
         self.kernel_ns = 0  # the module's own clock for the last transfer, without our copies or the syscall
         try:
             self.fd = opener(path, os.O_RDWR)
             self.tx = mapper(self.fd, BUF_SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0)
             self.rx = mapper(self.fd, BUF_SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE,
                              offset=BUF_SIZE)
+            self._rxv = memoryview(self.rx)  # a window on the receive pool: reading through it copies once
         except (OSError, ValueError) as e:
             self.close()
             why = {errno.EBUSY: "another process holds it", errno.EACCES: "no permission (root-only by default)",
@@ -187,6 +189,13 @@ class Device:
         self._xfer(IOCTL_RECV, nbytes, 0, timeout_ms)
         return bytes(self.rx[:nbytes])
 
+    def recv_into(self, dest, timeout_ms):
+        """Receive ``len(dest)`` bytes straight into ``dest`` (a writable
+        buffer): one copy, out of the pool, and no object in between."""
+        n = len(dest)
+        self._xfer(IOCTL_RECV, n, 0, timeout_ms)
+        dest[:] = self._rxv[:n]
+
     def exchange(self, data, timeout_ms):
         """Send ``data`` and receive as many bytes in one call. Both ends make
         the same call with the same length at the same point. The module keeps
@@ -199,12 +208,14 @@ class Device:
         return bytes(self.rx[:n])
 
     def close(self):
+        if self._rxv is not None:
+            self._rxv.release()  # a mapping with a window still on it refuses to close
         for m in (self.tx, self.rx):
             if m is not None:
                 m.close()
         if self.fd is not None:
             self._closer(self.fd)
-        self.fd = self.tx = self.rx = None
+        self.fd = self.tx = self.rx = self._rxv = None
 
 
 # ---- detection, for facts and probe -----------------------------------------
@@ -403,7 +414,12 @@ class Link:
         a head is a quiet line (LinkTimeout, the link lives on); one that ends
         inside a frame loses the stream's place and ends the link."""
         buf = bytearray(n)
-        view, got = memoryview(buf), 0
+        self._fill(memoryview(buf), deadline, idle_ok)
+        return bytes(buf)
+
+    def _fill(self, view, deadline, idle_ok=False):
+        """Fill ``view`` from the socket, under the rules of ``_recv_exact``."""
+        n, got = len(view), 0
         while got < n:
             wait = None if deadline is None else deadline - self._clock()
             try:
@@ -419,7 +435,6 @@ class Link:
             if k == 0:
                 self._die(LinkError("the peer closed the link"))
             got += k
-        return bytes(buf)
 
     def _read_head(self, timeout, expect=None, seq=None, idle_ok=False):
         deadline = None if timeout is None else self._clock() + timeout
@@ -448,14 +463,11 @@ class Link:
         self._retry_at = self._clock() + min(600.0, self.cooloff_s * 2 ** (self.stats["tb_failures"] - 1))
         self.tb_ok, self.tb_reason = False, "failed: %s" % reason
 
-    def _recv_body(self, n):
-        """A TCP body: each mebibyte gets its own 30 s, so a long one is not cut off for being long."""
-        parts = []
-        while n:
-            k = min(n, 1 << 20)
-            parts.append(self._recv_exact(k, self._clock() + 30.0))
-            n -= k
-        return b"".join(parts)
+    def _recv_body(self, view):
+        """A TCP body, read into place: each mebibyte gets its own 30 s, so a
+        long one is not cut off for being long."""
+        for off in range(0, len(view), 1 << 20):
+            self._fill(view[off:off + (1 << 20)], self._clock() + 30.0)
 
     def _io_ms(self):
         return max(1, int(self.io_timeout_s * 1000))
@@ -562,23 +574,27 @@ class Link:
             return "send: %s" % _errname(e)
         return None
 
-    def _tb_recv_body(self, length, seq):
-        parts = []
+    def _tb_recv_body(self, view, seq):
+        """A cable body, received into place chunk by chunk. Returns the fault, or None."""
         try:
-            for idx, off in enumerate(range(0, length, self.chunk)):
-                chunk = self.device.recv(min(self.chunk, length - off), self._io_ms())
+            for idx, off in enumerate(range(0, len(view), self.chunk)):
+                chunk = view[off:off + self.chunk]
+                self.device.recv_into(chunk, self._io_ms())
                 self.device.send(pack_head(CHUNK_ACK, self.epoch, seq, idx, zlib.crc32(chunk)), self._io_ms())
-                parts.append(chunk)
         except OSError as e:
-            return None, "receive: %s" % _errname(e)
-        return b"".join(parts), None
+            return "receive: %s" % _errname(e)
+        return None
 
     def send(self, payload, timeout=30.0, cable=True):
         """Deliver one message; returns "tb_xdma" or "tcp", the path its body
         took. Returns only after the peer confirmed the exact bytes.
-        ``cable=False`` keeps this message on the socket."""
+        ``cable=False`` keeps this message on the socket. ``payload`` is any
+        bytes-like object and is not copied here: the cable path copies it
+        once, chunk by chunk, into the device's pool."""
         self._alive()
-        data = bytes(payload)
+        data = memoryview(payload)
+        if data.format != "B" or data.ndim != 1:
+            data = data.cast("B")
         if len(data) > MAX_MESSAGE:
             raise ValueError("a message is at most %d bytes" % MAX_MESSAGE)
         seq, crc = self.tx_seq + 1, zlib.crc32(data)
@@ -592,7 +608,7 @@ class Link:
                 self._send_raw(head)
                 fault = self._tb_send_body(data, seq)
             elif len(data) <= INLINE_BYTES:
-                self._send_raw(head + data)  # one write: the head never waits in the kernel for its body
+                self._send_raw(b"".join((head, data)))  # one write: the head never waits in the kernel for its body
             else:
                 self._send_raw(head)
                 self._send_raw(data)
@@ -612,8 +628,10 @@ class Link:
         raise AssertionError("unreachable")
 
     def recv(self, timeout=None):
-        """The next message's bytes. ``timeout`` bounds the wait for a message
-        to start; a quiet line raises LinkTimeout and the link stays usable."""
+        """The next message, as a bytearray the caller owns. ``timeout``
+        bounds the wait for a message to start; a quiet line raises
+        LinkTimeout and the link stays usable. The body is read into place:
+        one copy out of the device's pool, or none beyond the socket's."""
         self._alive()
         while True:
             h = self._read_head(timeout, idle_ok=True)
@@ -628,7 +646,8 @@ class Link:
                 if not self.tb_ok:
                     self._send_head(NAK, h.seq)  # our side of the cable is not usable: ask for TCP
                     continue
-                body, fault = self._tb_recv_body(h.length, h.seq)
+                body = bytearray(h.length)
+                fault = self._tb_recv_body(memoryview(body), h.seq)
                 if fault is None and zlib.crc32(body) != h.crc:
                     fault = "payload checksum mismatch"
                 if fault:
@@ -636,7 +655,8 @@ class Link:
                     self._send_head(NAK, h.seq)
                     continue
             else:
-                body = self._recv_body(h.length)
+                body = bytearray(h.length)
+                self._recv_body(memoryview(body))
                 if zlib.crc32(body) != h.crc:
                     self._die(FramingError("payload checksum mismatch on TCP for message %d" % h.seq))
             self._send_head(ACK, h.seq, crc=h.crc)
@@ -709,6 +729,127 @@ def open_device(path=None):
         return Device(path), None
     except TbxdmaUnavailable as e:
         return None, str(e)
+
+
+# ---- which cable goes where -----------------------------------------------------
+
+def _attr(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def thunderbolt(sys_tb=SYS_TB):
+    """The kernel's Thunderbolt bus as sysfs shows it: {"domains", "local_uuids"
+    (this host's own router ids, what a peer sees as our unique_id), "peers"
+    (hosts cabled to this one: XDomain devices, with link speed and lanes),
+    "devices" (anything else on the bus, such as a dock or an eGPU)}. Reads
+    only. The attribute names were checked on an M2 Max under linux-aurora;
+    an XDomain peer has not been seen there yet."""
+    out = {"domains": [], "local_uuids": [], "peers": [], "devices": []}
+    try:
+        names = sorted(os.listdir(sys_tb))
+    except OSError:
+        return out
+    for name in names:
+        d = os.path.join(sys_tb, name)
+        kind = next((line[8:] for line in (_attr(os.path.join(d, "uevent")) or "").splitlines()
+                     if line.startswith("DEVTYPE=")), None)
+        info = {"name": name}
+        info.update((k, _attr(os.path.join(d, k))) for k in ("unique_id", "vendor_name", "device_name", "rx_speed",
+                                                               "tx_speed", "rx_lanes", "tx_lanes"))
+        if kind == "thunderbolt_domain":
+            out["domains"].append(name)
+        elif kind == "thunderbolt_xdomain":
+            out["peers"].append(info)
+        elif kind == "thunderbolt_device" and name.endswith("-0"):  # route 0: this host's own router
+            if info["unique_id"]:
+                out["local_uuids"].append(info["unique_id"])
+        elif kind == "thunderbolt_device":
+            out["devices"].append(info)
+    return out
+
+
+def device_peers(sys_class=SYS_CLASS, dev_dir=DEV_DIR):
+    """{"/dev/tb_xdmaN": unique_id of the host its cable ends at, or None}.
+    The device hangs off a Thunderbolt service whose parent is that host."""
+    out = {}
+    try:
+        names = sorted(n for n in os.listdir(sys_class) if n.startswith("tb_xdma"))
+    except OSError:
+        return out
+    for n in names:
+        service = os.path.realpath(os.path.join(sys_class, n, "device"))
+        out[os.path.join(dev_dir, n)] = _attr(os.path.join(os.path.dirname(service), "unique_id"))
+    return out
+
+
+def choose_device(peer_uuids, path=None, found=None, peers=None):
+    """(path or None, why): the device to open for a peer whose own router
+    ids are ``peer_uuids``. A path named by hand wins. Otherwise the device
+    whose cable, by sysfs, ends at that peer. The ids are a hint for a node
+    with more than one cable, never a verdict: with no match the first usable
+    device is tried, and the handshake's nonce probe decides."""
+    if path:
+        return path, "named by hand"
+    found = detect() if found is None else found
+    if not found["available"]:
+        return None, found["reason"]
+    peers = device_peers() if peers is None else peers
+    wanted = set(peer_uuids or ())
+    for dev in found["devices"]:
+        if peers.get(dev) and peers[dev] in wanted:
+            return dev, "sysfs says this cable ends at the peer"
+    return found["devices"][0], "first usable device (sysfs does not match one to the peer)"
+
+
+def introduce(sock, timeout=10.0, uuids=None):
+    """Right after authentication each end tells the other its own router
+    ids, so each can pick the cable that ends at the other. Returns what the
+    peer said. A hint only: nothing here is trusted for more than a choice."""
+    mine = json.dumps({"uuids": thunderbolt()["local_uuids"] if uuids is None else uuids}).encode()
+    sock.settimeout(timeout)
+    try:
+        sock.sendall(struct.pack("<I", len(mine)) + mine)
+        (n,) = struct.unpack("<I", _exact(sock, 4))
+        if n > 4096:
+            raise LinkError("the peer's introduction is %d bytes" % n)
+        said = json.loads(_exact(sock, n))
+        if not isinstance(said, dict) or not isinstance(said.get("uuids", []), list):
+            raise LinkError("the peer's introduction is not what one looks like")
+        return said
+    except (OSError, EOFError, ValueError) as e:
+        raise LinkError("introduction did not complete: %s" % (e,))
+    finally:
+        sock.settimeout(None)
+
+
+def connect_link(sock, key, initiator, device_path=None, use_cable=True, **link_kw):
+    """Everything between a connected socket and a usable Link: authenticate,
+    introduce, pick and open the device, handshake. Returns (link, note); the
+    note says which device was chosen and why, or why none. The socket is
+    closed when this raises LinkError."""
+    link = None
+    try:
+        authenticate(sock, key, initiator=initiator)
+        peer = introduce(sock)
+        if use_cable:
+            path, note = choose_device(peer.get("uuids"), device_path)
+            device, why = open_device(path) if path else (None, note)
+            note = why or "%s: %s" % (path, note)
+        else:
+            device, note = None, "the cable was left out on request"
+        link = Link(sock, device, initiator=initiator, **link_kw)
+        link.handshake()
+        return link, note
+    except LinkError:
+        if link is not None:
+            link.close()
+        else:
+            sock.close()
+        raise
 
 
 # ---- files: the shape joint_engine.transport_kv reports -----------------------
@@ -791,11 +932,8 @@ def main(argv=None):
                 sock, peer = srv.accept()
                 link = None
                 try:
-                    authenticate(sock, key, initiator=False)
-                    device, why = open_device(o.device)
-                    link = Link(sock, device, initiator=False)
-                    link.handshake()
-                    print("peer %s: path %s (%s)" % (peer[0], link.path(), why or link.tb_reason), flush=True)
+                    link, why = connect_link(sock, key, False, o.device)
+                    print("peer %s: path %s (%s; %s)" % (peer[0], link.path(), link.tb_reason, why), flush=True)
                     while True:
                         link.send(link.recv())
                 except LinkError as e:
@@ -803,14 +941,9 @@ def main(argv=None):
                 finally:
                     if link is not None:
                         link.close()
-                    else:
-                        sock.close()
     sock = socket.create_connection(_endpoint(o.addr), timeout=10)
     sock.settimeout(None)
-    authenticate(sock, key, initiator=True)
-    device, why = (None, "left out by --tcp") if o.tcp else open_device(o.device)
-    link = Link(sock, device, initiator=True)
-    link.handshake()
+    link, why = connect_link(sock, key, True, o.device, use_cable=not o.tcp)
     payload = secrets.token_bytes(o.size)
     t0 = time.monotonic()
     for _ in range(o.count):
@@ -818,7 +951,7 @@ def main(argv=None):
         if link.recv(60) != payload:
             raise SystemExit("echo differs from what was sent")
     dt = time.monotonic() - t0
-    out = {"path": link.path(), "tb_reason": why or link.tb_reason, "round_trips": o.count,
+    out = {"path": link.path(), "tb_reason": link.tb_reason, "device": why, "round_trips": o.count,
            "bytes_each_way": o.size, "seconds": round(dt, 4),
            "gbit_s_each_way": round(o.count * o.size * 8 / dt / 1e9, 3),
            "ping_ms": [round(link.ping() * 1e3, 3) for _ in range(5)], "stats": link.stats}
