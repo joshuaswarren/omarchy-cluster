@@ -266,14 +266,16 @@ def on_cables(ring, transports):
     return {tuple(sorted(hop)) for hop, kind in zip(zip(order, order[1:]), transports) if kind == "rocev2"}
 
 
-def test_the_plan_as_built_puts_one_cable_under_a_hop_of_the_pipeline_and_the_other_under_the_hop_home():
+def test_the_plan_as_built_puts_both_cables_of_its_four_machines_under_hops_of_the_pipeline():
+    """Several rings through the four machines ride the same hops in another order, and so are equal. The
+    planner takes the first of them in its list order, on every Python (it once fell to how a float sum
+    rounds: see test_placement_failover.py). That ring has the network under the hop home."""
     net = five()
     ring, transports = placed(net)
-    assert ring == ["n0", "n2", "n3", "n1"] and transports == ["tcp", "rocev2", "tcp"]  # a large machine decodes
+    assert ring == ["n2", "n3", "n0", "n1"] and transports == ["rocev2", "tcp", "rocev2"]  # a large machine decodes
     home = planner.pinned_route(table(net), ring[-1], ring[0])  # the last stage's tokens back to the first
-    assert rt.prefer_roce(home) and home["a_iface"] == "roce0"
-    # n4 holds no stage, and the pipeline of this harness brings up no hop home: neither cable carried a WRITE
-    assert writes(net)[(0, 1)] == writes(net)[(3, 4)] == (0, 0)
+    assert home["a_iface"] == "lan0" and not rt.prefer_roce(home)
+    assert min(writes(net)[(0, 1)] + writes(net)[(2, 3)]) > 0 and writes(net)[(3, 4)] == (0, 0)  # n4 holds no stage
 
 
 def test_a_cable_pulled_moves_its_hop_to_the_network_in_the_plan_and_in_the_pipeline_and_back_again():
@@ -319,9 +321,9 @@ def test_a_machine_that_leaves_mid_run_is_replaced_by_the_one_spare_and_taken_ba
         assert ring is None and transports == "no feasible plan: the candidate stages cannot hold the model in free memory"
     else:
         assert sorted(ring) == sorted(set(NAMES) - {NAMES[gone]}) and "n4" in ring
-        # n2 gone: the spare sits beside n3 on their cable. n3 gone: the spare has no cable left, and the
-        # two large machines' cable comes under a hop of the pipeline instead of the hop home.
-        assert on_cables(ring, transports) == {2: {(3, 4)}, 3: {(0, 1)}}[gone]
+        # n2 gone: the spare sits beside n3 on their cable. n3 gone: the spare has no cable left.
+        # Either way the two large machines keep theirs.
+        assert on_cables(ring, transports) == {2: {(0, 1), (3, 4)}, 3: {(0, 1)}}[gone]
     assert placed(net, seed=7) == built
 
 
@@ -338,8 +340,7 @@ def test_a_machine_off_and_a_cable_out_together_and_back_in_either_order():
         else:
             set_cables(net, ())
             ring, transports = placed(net, off=(2,), seed=2)  # the cable is back, n2 is still off
-            assert sorted(ring) == ["n0", "n1", "n3", "n4"] and on_cables(ring, transports) == {(3, 4)}
-            assert rt.prefer_roce(planner.pinned_route(table(net, (2,)), ring[-1], ring[0]))  # and the hop home
+            assert sorted(ring) == ["n0", "n1", "n3", "n4"] and on_cables(ring, transports) == {(0, 1), (3, 4)}
         set_cables(net, ())
         assert placed(net, seed=3) == built
 

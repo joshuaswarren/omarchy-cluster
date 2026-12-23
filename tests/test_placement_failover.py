@@ -298,6 +298,30 @@ def test_with_a_machine_off_and_a_cable_pulled_together_the_plan_is_still_the_be
             assert gone not in ring_of(plan) and no_better(plan, built, now, links), (gone, pair)
 
 
+def test_rings_that_ride_the_same_hops_in_another_order_are_equal_and_the_first_in_list_order_wins():
+    """Two pairs on a cable and the network between the rest. The rings x-y-p-q and p-x-y-q ride the same four
+    hops: cable, network, cable, network, and network, cable, network, cable. Their totals were added up in
+    ring order with a plain ``sum``, which rounds as it goes: 22.5 + 2.3 + 22.5 + 2.3 is one bit under
+    2.3 + 22.5 + 2.3 + 22.5 on Python 3.11, and not on 3.13 where ``sum`` rounds differently. So the same table
+    gave p-x-y-q on one and x-y-p-q on the other. (These tests found it: they passed on 3.9 and failed on
+    3.13.) The total is exact now, the two are equal everywhere, and the first in list order wins."""
+    names = ["x", "y", "p", "q"]
+    pairs = []
+    for i, (a, b) in enumerate(itertools.combinations(sorted(names), 2)):
+        routes = [_route(a, b, "lan0", "lan0", "192.168.2.%d" % (10 + i), "192.168.2.%d" % (50 + i), 2.35, 0.3,
+                         gbps_b2a=2.3)]
+        if (a, b) in (("p", "q"), ("x", "y")):
+            routes.append(_route(a, b, "roce%d" % i, "roce%d" % i, "10.77.%d.1" % i, "10.77.%d.2" % i, 23.0, 0.12,
+                                 gbps_b2a=22.5, rdma_capable=True, latency_us=7.0, path_mtu=1024))
+        pairs.append({"a": a, "b": b, "routes": routes, "pinned": probe.pin_pair(routes)})
+    links = {"pairs": pairs}
+    first, other = ["x", "y", "p", "q"], ["p", "x", "y", "q"]
+    assert sorted(planner.ring_hops(links, first)) == sorted(planner.ring_hops(links, other)) == [2.3, 2.3, 22.5, 22.5]
+    assert planner.order_ring_by_links(names, links, anchor="q", anchor_at_end=True) == first
+    # and whichever of the equal rings is handed in first is the one kept
+    assert planner.order_ring_by_links(["p", "x", "y", "q"], links, anchor="q", anchor_at_end=True) == other
+
+
 def test_the_planner_takes_the_larger_machines_before_the_faster_ring_so_losing_one_can_leave_a_faster_ring():
     """Not a fault of failover: how the planner chooses among sets of the same size (docs/placement.md). It is
     here because it is why "no better after a fault" is only promised for the same machines."""

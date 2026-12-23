@@ -188,6 +188,11 @@ has been tried by pulling a real cable.
   stage leaves the plan as it was.
 - **Plugged back in, or back up, and probed:** the plan is the plan as built.
   The order faults came and went in leaves nothing behind.
+- **The same table gives the same ring on every machine.** Rings that ride the
+  same hops in another order are equal, and the first in the planner's list
+  order is taken. Before this was pinned the choice between them fell to how
+  a float sum rounds, which differs between Python 3.11 and 3.13, so `place`
+  run on two machines could name two ring orders for one table.
 - **`--stages N` is exact.** With a machine gone the model may need one more
   machine than was asked for; the plan is then "none", and the plan with no
   count asked for finds the larger ring.
