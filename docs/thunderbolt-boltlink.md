@@ -74,8 +74,8 @@ Eligible is each node's own state. With more than two Linux Macs, two that each 
 be cabled to each other, so each agent also reports its Thunderbolt bus (its own router ids, the hosts
 on the bus, which device ends at which host) and `probe` adds `cabled to each other` or `not cabled to
 each other` to the pair's line, with the device on each end. It says neither when an end reports no bus.
-`omarchy-cluster check-links` ([command reference](cli.md)) then says, for every pair, whether a cable
-that is there can be used and why not, and whether the cluster still has the links it was built with.
+`omarchy-cluster check-links` ([command reference](cli.md)) then says, for each pair a cable joins,
+whether `tb_xdma` can use it and why not, and whether the cluster still has the links it was built with.
 
 ## 3. Preflight: is this node ready, is this pair ready
 

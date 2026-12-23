@@ -452,6 +452,42 @@ def test_a_pair_whose_only_link_is_the_cable_is_told_its_fallback_rides_the_cabl
     assert detail(report, "route", ("m5", "spark"))[0].endswith(": only Wi-Fi or overlay routes carried traffic")
 
 
+def test_what_another_machine_or_a_mangled_file_says_is_left_out_not_crashed_on(cluster):
+    nodes, links = cluster.probe()
+
+    def with_facts(name, **changed):
+        return dict(nodes, **{name: dict(nodes[name], facts=dict(nodes[name]["facts"], **changed))})
+    # every shape below is checked to the end; the report loses what could not be read, and nothing else
+    for changed in ({"interfaces": {"x": 1}}, {"interfaces": [{"name": "en0", "ips": [{}]}, "x", {"ips": []}]},
+                    {"interfaces": [{"name": "en0", "ips": "10.0.0.1"}]}, {"interfaces": None},
+                    {"transports": "none"}, {"transports": {"tb_xdma": "yes", "mcdma": None}},
+                    {"transports": {"tb_xdma": {"available": True, "params": "hopid=10"}}},
+                    {"thunderbolt": {"local_uuids": "x", "peers": [{"unique_id": ["a"]}], "device_peers": {"d": 7}}}):
+        report = ld.check(with_facts("m5", **changed), links)
+        assert report["nodes"] == ["m2max", "m5", "spark", "studio"] and status(report, "ring") == ["ok"], changed
+    gone = ld.check(with_facts("m5", interfaces=None), links)  # with no interfaces, the addresses the table pins
+    assert status(gone, "drift", BOLT)[0] == "fail"            # are not on the node
+    garbled = dict(nodes, m5=dict(nodes["m5"], facts="not facts"))
+    assert detail(ld.check(garbled, links), "facts", node="m5") == [
+        "the agent did not answer (what it sent as its facts is no object): its links cannot be checked"]
+    # a table that is no table is said to be none; one with pairs or routes that are not is read without them
+    for bad in ({"pairs": None}, [], "links", {"generated": "x"}):
+        report = ld.check(nodes, bad)
+        assert detail(report, "probed")[0] == "links.json is not a links table: run omarchy-cluster probe"
+        assert status(report, "probed") == ["fail"] * 7 and ld.table(bad) is None
+    odd = {"pairs": ["x", {"a": "m5"}, {"a": "m2max", "b": "m5", "routes": None, "pinned": "x", "tb_xdma": []},
+                     {"a": "spark", "b": "studio", "routes": ["x", {"a_ip": 1, "b_ip": None, "gbps_a2b": "fast",
+                                                               "gbps_b2a": True, "errors": "none"}]}]}
+    assert [(p["a"], p["b"], len(p["routes"]), p["pinned"], p["tb_xdma"]) for p in ld.table(odd)["pairs"]] == [
+        ("m2max", "m5", 0, None, None), ("spark", "studio", 1, None, None)]
+    report = ld.check(nodes, odd)
+    assert status(report, "route", BOLT) == status(report, "route", FAST) == ["fail"] and not report["ready"]
+    # as a baseline nothing in it carried traffic, so it holds the cluster to nothing; held to a good one, every
+    # link of the six pairs is gone (the cable pair's route and its tb_xdma, one route for each of the others)
+    assert status(ld.check(nodes, links, odd), "baseline") == []
+    assert status(ld.check(nodes, odd, links), "baseline") == ["fail"] * 7
+
+
 # ---- the command ----
 
 def test_check_links_prints_the_report_and_exits_2_when_a_link_is_gone(cluster, tmp_path, capsys):
@@ -475,15 +511,19 @@ def test_check_links_prints_the_report_and_exits_2_when_a_link_is_gone(cluster, 
     report = json.loads(capsys.readouterr().out)
     assert e.value.code == 2 and report["ready"] is False and report["schema"] == ld.SCHEMA
     assert [c["pair"] for c in report["checks"] if c["status"] == "fail"] == [["m2max", "m5"]] * 2
-    with pytest.raises(SystemExit) as e:
-        cli.main(["check-links", "--links", now, "--baseline", str(tmp_path / "absent.json")])
-    assert "cannot read it as a links file" in str(e.value)
+    (tmp_path / "list.json").write_text("[]")
+    for name in ("absent.json", "list.json"):  # a baseline that cannot be read, or is no table, is refused by name
+        with pytest.raises(SystemExit) as e:
+            cli.main(["check-links", "--links", now, "--baseline", str(tmp_path / name)])
+        assert str(e.value) == "--baseline %s: cannot read it as a links file" % (tmp_path / name)
     with pytest.raises(SystemExit) as e:  # no table yet: every pair is unmeasured
         cli.main(["check-links", "--links", str(tmp_path / "none.json")])
     assert e.value.code == 2 and "links.json missing" in capsys.readouterr().out
     cluster.segments["100g"].rdma_status = 12
     cli.main(["probe", "--seconds", "0.01", "--out", now])
     cli.main(["check-links", "--links", now])
+    capsys.readouterr()
     with pytest.raises(SystemExit) as e:  # a warning fails only when asked to
         cli.main(["check-links", "--links", now, "--strict"])
     assert e.value.code == 2
+    assert capsys.readouterr().out.splitlines()[-1] == "NOT AS DISCOVERED: rdma (spark <-> studio)"

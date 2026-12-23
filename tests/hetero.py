@@ -252,7 +252,7 @@ class Cluster:
         # receiver's ack. A test whose fault swallows acks lowers the second.
         self.recv_wait_s, self.send_wait_s = 30.0, 10.0
         self.calls, self._watchers = [], []
-        self._sinks = {n: queue.Queue() for n in self._base}
+        self._sinks = {}  # node -> the queue of the sink it is serving now
         self._listening, self._by_qp, self._armed = {}, {}, {}
         self._qp = itertools.count(100)
         self._lock = threading.Lock()
@@ -269,7 +269,9 @@ class Cluster:
         def iface(node, name):
             return next(i for i in facts[node]["interfaces"] if i["name"] == name)
 
-        if "100g" in self.unplugged:  # no carrier: Linux's port is no longer ACTIVE and reports no speed
+        # No carrier: Linux's port is no longer ACTIVE and reports no speed. The Mac's flag follows rdma_ctl and
+        # its rdma_en interface, not the carrier, and stays.
+        if "100g" in self.unplugged:
             iface("spark", "enp1s0f0np0").update(rdma=False, speed_mbps=None)
             iface("studio", "en24").update(speed_mbps=None)
         if "tb-m5-m2max" in self.unplugged:  # the host leaves the bus and takes the device and the interface along
@@ -323,6 +325,10 @@ class Cluster:
 
     def watch(self, fn):
         self._watchers.append(fn)
+
+    def unwatch(self, fn):
+        if fn in self._watchers:
+            self._watchers.remove(fn)
 
     def _changed(self):
         self._refresh()
@@ -443,21 +449,43 @@ class Cluster:
         ms = None if seg is None else seg.rtt_ms + sum(self.slow_ms.get(ip, 0.0) for ip in (p["bind_ip"], p["ip"]))
         return {"tcp_ms": ms, "udp_ms": ms}
 
+    def _sink_of(self, node, wait=30.0):
+        """The queue of the sink this node is serving, once it is: the probe starts the sink first and the blast
+        may still get here before the sink's thread does. None when no sink shows up."""
+        if node is None or node in self.dead or not any(self.reachable(ip) for ip in self.ips(node)):
+            return None  # the probe could not have started one there
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            with self._lock:
+                box = self._sinks.get(node)
+            if box is not None:
+                return box
+            time.sleep(0.002)
+        return None
+
     def _blast(self, node, p):
         seg = self._between(node, p)
-        sent = 0 if seg is None else int(seg.gbps(p["bind_ip"], p["ip"]) * 1e9 / 8 * p.get("seconds", 10.0))
-        there = self.owner(p["ip"])
-        if there is not None and there not in self.dead:
-            self._sinks[there].put(sent)  # its sink is told either way: it does not wait out a blast that never came
-        if seg is None:
-            raise _http(500, "connection timed out")
+        box = self._sink_of(self.owner(p["ip"]))
+        if seg is None or box is None:
+            if box is not None:
+                box.put(0)  # the sink is told: it does not wait out a blast that never came
+            raise _http(500, "connection timed out" if seg is None else "connection refused")
+        sent = int(seg.gbps(p["bind_ip"], p["ip"]) * 1e9 / 8 * p.get("seconds", 10.0))
+        box.put(sent)
         return {"sent_bytes": sent}
 
     def _sink(self, node, p):
+        box = queue.Queue()  # one sink, one blast: a count can never be left over for the next measurement
+        with self._lock:
+            self._sinks[node] = box
         try:
-            got = self._sinks[node].get(timeout=30.0)
+            got = box.get(timeout=30.0)
         except queue.Empty:
             got = 0
+        finally:
+            with self._lock:
+                if self._sinks.get(node) is box:
+                    del self._sinks[node]
         return {"received_bytes": got, "elapsed_s": p.get("seconds", 10.0)}
 
     def _iperf(self, node, p):
@@ -601,7 +629,9 @@ class Cluster:
         if armed is None:
             raise _http(404, "no armed link for %r" % p.get("name"))
         info = {k: p[k] for k in ("qp_num", "psn", "gid", "rkey", "vaddr", "buf_len", "path_mtu")}
-        armed["rx"]["ready"].wait(30.0)
+        if not armed["rx"]["ready"].wait(30.0):  # a WRITE before the receiver polls would be wiped by its own reset
+            armed["shim"].close()
+            raise _http(503, "the receiver never started polling")
         try:
             armed["link"].connect(info)
             n = armed["link"].send_file(os.path.join(self.kv_dir(node), p["name"]), info,
@@ -636,8 +666,10 @@ class _Pair:
             raise HopFailed("%s <-> %s: nothing answers on %s -> %s" % (
                 self.a, self.b, self.control["a_ip"], self.control["b_ip"]))
         with socket.create_server(("127.0.0.1", 0)) as srv:
-            sa = socket.create_connection(srv.getsockname(), timeout=5)
+            srv.settimeout(30)
+            sa = socket.create_connection(srv.getsockname(), timeout=30)
             sb, _ = srv.accept()
+            sb.settimeout(None)
         sa.settimeout(None)
         self.socks, self.notes = (sa, sb), {}
 
@@ -658,7 +690,7 @@ class _Pair:
 
         other = Bg(end, self.b, sb, False)
         self.links = {self.a: end(self.a, sa, True)}
-        self.links[self.b] = other.result()
+        self.links[self.b] = other.result(60)
 
     def up(self):
         return self.cluster.segment(self.control["a_ip"], self.control["b_ip"]) is not None
@@ -722,7 +754,9 @@ class Relay:
             ready, abort = threading.Event(), threading.Event()
             rx.watch = (receiver.flag_off, ready)
             got = Bg(receiver.recv_file, dst_path, c.recv_wait_s, abort)
-            ready.wait(30.0)
+            if not ready.wait(30.0):  # the harness's own failure, not a fault of the link: do not fall back on it
+                abort.set()
+                raise AssertionError("the pretend receiver never started polling: %r" % (got.err,))
             try:
                 sender.send_file(src_path, receiver.info, deadline_s=c.send_wait_s)
             except roce_transport.RoceUnavailable:
@@ -759,6 +793,7 @@ class Relay:
             except tbx.LinkError as e:
                 pair.sever()
                 waiting.t.join(30)
+                assert not waiting.t.is_alive(), "the receiving end outlived its severed link"
                 self.pairs.pop(frozenset((src, dst)), None)
                 raise HopFailed("%s -> %s: %s" % (src, dst, e))
             if (kind == "bulk" and pair.carriers["bulk"] == "tb_xdma" and rec["path"] == "tcp"
@@ -779,6 +814,7 @@ class Relay:
         return data, recs
 
     def close(self):
+        self.cluster.unwatch(self._fault)
         for pair in self.pairs.values():
             pair.close()
         self.pairs = {}

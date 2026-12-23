@@ -227,9 +227,10 @@ def test_the_joint_engine_takes_http_while_the_rdma_hop_fails_and_rdma_again_onc
         return out["telemetry"]["transport"]
 
     assert request(700000) == "rocev2" and by_http == []
+    assert list(roce_transport._HOP_STATE) == [(ROCE["spark"], ROCE["studio"])]  # the engine keeps the armed hop
     cluster.segments["100g"].rdma_status = 12
     assert request(700000) == "http" and len(by_http) == 1
-    assert roce_transport._HOP_STATE == {}  # the dead hop was dropped, not kept for the next request to time out on
+    assert roce_transport._HOP_STATE == {}  # and drops a dead one, not leaving it for the next request to time out on
     assert request(50000) == "http" and len(by_http) == 2
     cluster.segments["100g"].rdma_status = 0
     assert request(700000) == "rocev2" and len(by_http) == 2

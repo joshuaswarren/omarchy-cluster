@@ -811,10 +811,13 @@ def bus_of(facts):
     bus = (facts or {}).get("thunderbolt")
     if not isinstance(bus, dict):
         return None
-    peers = bus.get("device_peers")
-    return {"local_uuids": [u for u in bus.get("local_uuids") or [] if isinstance(u, str) and u],
-            "peers": [p for p in bus.get("peers") or [] if isinstance(p, dict)],
-            "device_peers": peers if isinstance(peers, dict) else {}}
+    def listed(key):
+        return bus[key] if isinstance(bus.get(key), list) else []
+    ends = bus.get("device_peers")
+    return {"local_uuids": [u for u in listed("local_uuids") if isinstance(u, str) and u],
+            "peers": [p for p in listed("peers") if isinstance(p, dict) and isinstance(p.get("unique_id"), str)],
+            "device_peers": {dev: uid for dev, uid in (ends.items() if isinstance(ends, dict) else ())
+                             if isinstance(dev, str) and isinstance(uid, str)}}
 
 
 def pair_cable(fa, fb):

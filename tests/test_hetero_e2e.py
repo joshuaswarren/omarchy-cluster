@@ -158,7 +158,7 @@ def test_a_file_crosses_the_cable_with_its_digest_confirmed(cluster, tmp_path, m
         pair = relay.pair(*BOLT)
         receiving = Bg(tbx.recv_file, pair.links["m5"], str(dst))
         sent = tbx.send_file(pair.links["m2max"], str(src))
-        got = receiving.result()
+        got = receiving.result(120)
         assert dst.read_bytes() == src.read_bytes() and os.listdir(dst.parent) == ["slot.bin"]
         assert sent["sha256"] == got["sha256"] == hashlib.sha256(src.read_bytes()).hexdigest()
         assert (sent["bytes"], sent["sha_verified"], sent["path"], got["path"]) == (1000003, True, "tb_xdma", "tb_xdma")

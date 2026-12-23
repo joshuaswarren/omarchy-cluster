@@ -109,13 +109,66 @@ def ready(checks, strict=False):
     return not any(c["status"] in bad for c in checks)
 
 
+def _number(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _clean(facts):
+    """A node's facts with the parts read here in the shape they should have,
+    or None when they are no object at all. They come from another machine: a
+    value is taken for what it is only where it has the expected shape, and
+    one that has not is left out, not crashed on."""
+    if not isinstance(facts, dict):
+        return None
+    out = dict(facts)
+    raw = facts.get("interfaces")
+    out["interfaces"] = [
+        dict(ifc, ips=[a for a in (ifc["ips"] if isinstance(ifc.get("ips"), list) else [])
+                       if isinstance(a, dict) and isinstance(a.get("ip"), str)])
+        for ifc in (raw if isinstance(raw, list) else []) if isinstance(ifc, dict) and isinstance(ifc.get("name"), str)]
+    raw = facts.get("transports")
+    out["transports"] = {}
+    for key, t in (raw.items() if isinstance(raw, dict) else ()):
+        if isinstance(t, dict):
+            out["transports"][key] = {k: v for k, v in t.items() if k != "params" or isinstance(v, dict)}
+    return out
+
+
+def _route(r):
+    out = dict(r, **{k: _number(r.get(k)) for k in ("gbps_a2b", "gbps_b2a", "rtt_tcp_ms", "latency_us")})
+    out["errors"] = r["errors"] if isinstance(r.get("errors"), list) else []
+    return out
+
+
+def table(links):
+    """A links table with every pair and route in the shape the checks read,
+    or None when it is no table. A pair or a route that is not is left out; a
+    measurement that is no number counts as not measured."""
+    if not isinstance(links, dict) or not isinstance(links.get("pairs"), list):
+        return None
+    pairs = []
+    for p in links["pairs"]:
+        if not (isinstance(p, dict) and isinstance(p.get("a"), str) and isinstance(p.get("b"), str)):
+            continue
+        routes = [_route(r) for r in (p["routes"] if isinstance(p.get("routes"), list) else []) if isinstance(r, dict)]
+        pairs.append(dict(p, routes=routes, pinned=_route(p["pinned"]) if isinstance(p.get("pinned"), dict) else None,
+                          tb_xdma=p["tb_xdma"] if isinstance(p.get("tb_xdma"), dict) else None))
+    return dict(links, pairs=pairs)
+
+
 def _facts(nodes):
-    """{name: facts} of the nodes whose agent answered."""
-    return {n: d["facts"] for n, d in sorted((nodes or {}).items()) if isinstance(d, dict) and d.get("facts")}
+    """{name: facts} of the nodes whose agent answered with facts."""
+    out = {}
+    for name, d in sorted((nodes or {}).items()):
+        facts = _clean(d.get("facts")) if isinstance(d, dict) else None
+        if facts:
+            out[name] = facts
+    return out
 
 
 def _network(facts, ip):
-    """The subnet ``ip`` sits in on this node, or None when no interface there holds it with a prefix."""
+    """The subnet ``ip`` sits in on this node, or None when no interface there holds it with a prefix. A prefix
+    of 0 is how an agent says it does not know one."""
     for ifc, addr in probe.iface_ips(facts):
         if addr == ip:
             prefix = next((a.get("prefix") for a in ifc.get("ips", []) if a.get("ip") == ip), None)
@@ -209,7 +262,9 @@ def _node_checks(nodes, facts, links):
     checks = []
     for name, d in sorted((nodes or {}).items()):
         if name not in facts:
-            why = (d or {}).get("error") if isinstance(d, dict) else None
+            why = d.get("error") if isinstance(d, dict) else None
+            if isinstance(d, dict) and d.get("facts"):
+                why = "what it sent as its facts is no object"
             checks.append(_check("facts", FAIL, "the agent did not answer%s: its links cannot be checked"
                                  % (" (%s)" % why if why else ""), node=name))
     for name, f in facts.items():
@@ -491,7 +546,10 @@ def check(nodes, links, baseline=None):
     "error", ...}}); ``links`` is probe's table, or None when there is none yet; ``baseline`` is a table saved
     when the cluster was as built, or None."""
     facts = _facts(nodes)
+    given, links, baseline = links, table(links), table(baseline)
     checks = _node_checks(nodes, facts, links)
+    if given is not None and links is None:
+        checks.append(_check("probed", FAIL, "links.json is not a links table: run omarchy-cluster probe"))
     pair, summary = _pair_checks(facts, links)
     checks += pair + (against_baseline(baseline, links) if baseline else []) + _cluster_checks(facts, links)
     return {"schema": SCHEMA, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

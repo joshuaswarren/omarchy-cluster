@@ -415,7 +415,7 @@ def cmd_check_links(args):
     from . import link_discovery
     baseline = None
     if args.baseline:
-        baseline = probe_mod.load_links(args.baseline)
+        baseline = link_discovery.table(probe_mod.load_links(args.baseline))
         if baseline is None:  # a baseline the user named must be read; without it nothing is held to it
             sys.exit("--baseline %s: cannot read it as a links file" % args.baseline)
     nodes = discover.discover_nodes(mdns_timeout=args.mdns_timeout)
