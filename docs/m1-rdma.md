@@ -195,6 +195,41 @@ pipeline parallelism, and allreduce-style collectives for tensor parallelism.
   `all_gather` / `all_sum` walk the chain, which covers the load-time
   barrier and capability sums; tensor parallelism stays two-rank.
 
+### When a hop's two ends differ, or one goes away
+
+- **Path MTU.** Both ends of a hop put the smaller of their two announced path
+  MTUs on their queue pair (`roce_transport.shared_mtu_enum`). Each end used to
+  take the other's figure, which crossed them over whenever they differed: a Mac
+  held at 1024 (above) and a Linux rank started with `--roce-mtu 4096` came up
+  with 4096 on the Mac and 1024 on the Linux end.
+- **Buffer size.** A RoCE hop needs both ends to register the same layout. Ranks
+  given `max_bytes` further apart than one 64-byte slot cannot have it: under
+  `auto` that hop comes up on TCP and carries the smaller size, under `roce` it
+  is an error on both ends. Give every rank the same `max_bytes`.
+- **A peer that is gone, RoCE hop.** Nothing tells the far end. Its next wait
+  runs out after the hop's timeout (30 s by default) and raises.
+- **A peer that is gone, TCP hop.** A peer whose process ended is an error at
+  once. The hop's socket has no timeout, because a rank may rightly wait long
+  for its neighbour's compute, so a peer whose machine vanished (power, cable)
+  used to hold a `recv` for ever. TCP keepalive is now on for these sockets
+  (probes after 15 quiet seconds, every 5 s, given up after 6): on Linux the
+  wait ends with an error about 45 s after the machine goes. A system that
+  lacks one of the three settings keeps its own default for it. Not covered: a machine that
+  answers while its rank process has stopped, and a send already in flight when
+  the machine went, which ends when the kernel's retransmissions give up.
+- A rank that hits any of these raises; nothing reconnects a hop in place. The
+  ranks are started again and each hop negotiates again, on TCP where RoCE no
+  longer comes up.
+
+These are tested on a pretend cluster of three to five ranks
+(`tests/faultnet.py`, `tests/test_multinode_faults.py`,
+`tests/test_link_recovery.py`): `FakeShim` for the RoCE hops and loopback TCP
+for the rest, with a rank's exit, a cable cut at a chosen WRITE or a socket
+pulled at a chosen byte. No cable and no ConnectX card is involved, and
+`FakeShim` does not packetise, so the MTU tests check the number each end sets
+and not what a wire carries. The keepalive test checks the socket options; a
+machine actually vanishing has not been tested.
+
 Environment switches: `--transport mlx-ring|auto|roce|tcp`,
 `OMARCHY_ROCE_NATIVE=0` to opt out of the native primitive,
 `OMARCHY_TCP_PIPELINED=0` for rollback or matched A/B runs,

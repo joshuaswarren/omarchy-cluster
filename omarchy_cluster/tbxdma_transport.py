@@ -41,7 +41,9 @@ device:
 - Any device error, timeout or checksum mismatch switches the link to TCP:
   the same message is sent again on the socket, and the cable is used again
   only after a cool-off and a fresh SYNC plus a nonce probe that both ends
-  confirm (at most ``max_resyncs`` such retries after the first bring-up). A
+  confirm (at most ``max_resyncs`` such retries in a row; the count and the
+  cool-off start over once ``healthy_after`` bodies in a row have crossed the
+  cable, so a link that lives for days is not held to its first week's flaps). A
   device problem never raises to the caller.
 - A fault on the TCP channel itself (peer gone, a wait that ran out half way
   through a frame, a head that fails its checks) ends the link with
@@ -386,7 +388,7 @@ class Link:
 
     def __init__(self, sock, device=None, initiator=True, io_timeout_s=2.0, sync_timeout_s=15.0,
                  cooloff_s=30.0, max_resyncs=3, clock=time.monotonic, chunk_bytes=CHUNK_BYTES,
-                 min_cable_bytes=FRAME_SIZE):
+                 min_cable_bytes=FRAME_SIZE, healthy_after=16):
         if chunk_bytes % FRAME_SIZE or not 0 < chunk_bytes <= MAX_CHUNK:
             raise ValueError("chunk_bytes is a multiple of %d up to %d, not %r" % (FRAME_SIZE, MAX_CHUNK, chunk_bytes))
         self.sock, self.device, self.initiator = sock, device, initiator
@@ -403,6 +405,9 @@ class Link:
         self.tb_reason = "not negotiated" if device else "no local tb_xdma device"
         self._peer_has_tb = False
         self._retry_at = 0.0
+        # Since the cable last proved itself: failures (they set the cool-off), automatic resyncs
+        # (held to max_resyncs), and bodies that crossed it cleanly in a row (they reset both).
+        self.healthy_after, self._streak, self._resync_streak, self._good = healthy_after, 0, 0, 0
         self._dead = None
         self.stats = {"tb_messages": 0, "tb_bytes": 0, "tcp_messages": 0, "tcp_bytes": 0, "tb_failures": 0,
                       "resyncs": 0}
@@ -477,7 +482,8 @@ class Link:
     def _tb_fail(self, reason):
         """Stop using the cable. Each failure doubles the wait before the next SYNC attempt."""
         self.stats["tb_failures"] += 1
-        self._retry_at = self._clock() + min(600.0, self.cooloff_s * 2 ** (self.stats["tb_failures"] - 1))
+        self._streak, self._good = self._streak + 1, 0
+        self._retry_at = self._clock() + min(600.0, self.cooloff_s * 2 ** (self._streak - 1))
         self.tb_ok, self.tb_reason = False, "failed: %s" % reason
 
     def _recv_body(self, view):
@@ -559,10 +565,20 @@ class Link:
 
     def _maybe_resync(self):
         if (self.device is not None and self._peer_has_tb and not self.tb_ok
-                and self.tb_reason.startswith("failed") and self.stats["resyncs"] < self.max_resyncs
+                and self.tb_reason.startswith("failed") and self._resync_streak < self.max_resyncs
                 and self._clock() >= self._retry_at):
             self.stats["resyncs"] += 1
+            self._resync_streak += 1
             self._bring_up()
+
+    def _cable_ok(self):
+        """A body crossed the cable with no fault. ``healthy_after`` of them
+        in a row and the cable has proven itself: its next failure starts
+        from the first cool-off and a full count of retries, not from where
+        an old one left off."""
+        self._good += 1
+        if self._good >= self.healthy_after:
+            self._streak = self._resync_streak = 0
 
     def cable_failed(self, reason):
         """For a caller that used ``device`` itself and saw it fail: leave the
@@ -649,6 +665,8 @@ class Link:
                 if verdict.crc != crc:
                     self._die(FramingError("the peer confirmed different bytes for message %d" % seq))
                 self.tx_seq = seq
+                if via_tb and not fault:
+                    self._cable_ok()
                 path = "tb_xdma" if via_tb else "tcp"
                 self.stats["tb_messages" if via_tb else "tcp_messages"] += 1
                 self.stats["tb_bytes" if via_tb else "tcp_bytes"] += len(data)
@@ -684,6 +702,7 @@ class Link:
                     self._tb_fail(fault)
                     self._send_head(NAK, h.seq)
                     continue
+                self._cable_ok()
             else:
                 body = bytearray(h.length)
                 self._recv_body(memoryview(body))
