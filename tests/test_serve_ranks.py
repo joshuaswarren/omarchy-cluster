@@ -1,4 +1,5 @@
-"""serve with --nodes and --split: any number of ranks in the order given, no links file, ring addresses from --ring-ip."""
+"""serve with --nodes and --split: any number of ranks in the order given, here with no route table, so ring addresses are
+each node's first address or its --ring-ip. Addresses from the table: test_serve_ring_links.py."""
 import argparse
 import json
 
@@ -47,6 +48,7 @@ def cluster(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_start_gateway", lambda state, port, engine, max_concurrent: state.update(engine=engine))
     monkeypatch.setattr(llamacpp_engine, "wait_http", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_answers", lambda ip, port: True)  # plumbing only: the fake nodes' addresses are not real hosts
+    monkeypatch.setattr(cli.probe_mod, "load_links", lambda path=None: None)  # no table, whatever this machine holds
     return launches
 
 

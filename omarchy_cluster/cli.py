@@ -632,8 +632,51 @@ def _ring_ip(pick, *pick_args):
         sys.exit("%s; nothing was started" % e.code)
 
 
+def _ring_diallers(world, rank, transport):
+    """The ranks whose route to rank ``rank`` decides its ring address: the one that dials that address first,
+    then its other ring neighbour (for a dialler on the same node, which every address reaches).
+
+    One hostfile, two backends, opposite directions. In the upstream MLX ring (``mlx-ring``, the default) a rank
+    listens at its own address and connects to rank + 1, wrapping round: its address is dialled by rank - 1
+    (mlx/distributed/ring/ring.cpp). In ``PipelineGroup`` (any other ``OMARCHY_RANK_TRANSPORT`` with three ranks
+    or more) a rank connects to rank - 1 and nothing wraps: its address is dialled by rank + 1, the last rank's
+    by nobody (roce_distributed.connect_pipeline_group). With two ranks each is the other's only neighbour."""
+    if transport == "mlx-ring":
+        order = [(rank - 1) % world, (rank + 1) % world]
+    else:
+        order = [rank + 1, rank - 1]
+    return [r for r in order if 0 <= r < world and r != rank]
+
+
+def _ring_towards(args, stages, rank):
+    """The nodes, most telling first, whose pinned route to this rank's node gives its ring address."""
+    transport = _rank_env(args, rank).get("OMARCHY_RANK_TRANSPORT", "mlx-ring")
+    return [stages[r]["node"] for r in _ring_diallers(len(stages), rank, transport)]
+
+
+def _engine_ip(rank0_node, from_node, links_path, ring_ip0, first_ip0):
+    """Where ``from_node`` reaches rank 0's engine. Every later rank polls that engine and the gateway calls it,
+    and rank 0's ring address is its end of one route: a machine further along a row of cabled machines cannot
+    reach it. So each gets rank 0's end of its own pinned route to rank 0's node. A rank on rank 0's node uses
+    the ring address. So does everyone when the table does not hold rank 0's node at all: the ring address is
+    then its first address that answers from this machine, as it always was. When the table holds rank 0's node
+    but no route between the two (a node added since the probe), it is ``first_ip0()``, that same first address,
+    and not the end of a route the asker is not on."""
+    from . import planner
+    if from_node == rank0_node:
+        return ring_ip0
+    links = probe_mod.load_links(links_path) or {}
+    route = planner.pinned_route(links, rank0_node, from_node)
+    for side in ("a", "b"):
+        if route and route.get("%s_node" % side) == rank0_node:
+            return route["%s_ip" % side]
+    if not any(rank0_node in (p.get("a"), p.get("b")) for p in links.get("pairs", [])):
+        return ring_ip0
+    return first_ip0()
+
+
 def _explicit_plan(args):
-    """--nodes in rank order plus --split: no links file and no placement search. Rank r is nodes[r] and runs split[r] layers; rank 0
+    """--nodes in rank order plus --split: no placement search. Rank r is nodes[r] and runs split[r] layers; rank 0
     runs the last layers. A node may appear more than once (one rank per process: a Vulkan process maps about 60 GiB, so a large laptop
     needs two ranks); the layers of all its ranks must fit its free memory together."""
     from . import planner
@@ -747,7 +790,7 @@ def cmd_serve(args):
     if unknown:
         sys.exit("--ring-ip names no node in this serve: %s" % ", ".join(unknown))
     multi_node = len({s["node"] for s in stages}) > 1
-    for s in stages:
+    for rank, s in enumerate(stages):
         node = nodes[s["node"]]
         if multi_node and node.get("ip", "").startswith("127."):
             node = dict(node, ip=None)  # discovery's control address for this machine; other nodes cannot dial it
@@ -755,12 +798,8 @@ def cmd_serve(args):
             cand = ring_ip[s["node"]]
         elif len(stages) == 1:
             cand = "127.0.0.1"
-        elif explicit and len(stages) > 2:
-            if args.links is not None:
-                sys.exit("--links picks ring addresses for 2 ranks only; give --ring-ip NODE=IP for each of %d ranks" % len(stages))
-            cand = _ring_ip(_first_ip, node)
-        else:
-            cand = _ring_ip(_pick_route_ip, node, stages, s["node"], args.links)
+        else:  # this node's end of the pinned route to the rank that dials it; with no probe, its first address
+            cand = _ring_ip(_pick_route_ip, node, stages, s["node"], args.links, _ring_towards(args, stages, rank))
         rank_ips.append(cand)
     seen = {}
     entries = []
@@ -773,11 +812,30 @@ def cmd_serve(args):
     with open(hostfile) as f:
         hostfile_content = f.read()
 
-    args.engine_url = "http://%s:%d" % (rank_ips[0], args.engine_port)
+    # Where each rank and the gateway reach rank 0's engine, settled before any rank is started.
+    rank0, found0 = stages[0]["node"], []
+
+    def first_ip0():
+        if not found0:
+            node0 = nodes[rank0]
+            if multi_node and node0.get("ip", "").startswith("127."):
+                node0 = dict(node0, ip=None)
+            found0.append(_ring_ip(_first_ip, dict(node0, name=rank0)))
+        return found0[0]
+
+    def engine_ip(from_node):
+        if rank0 in ring_ip or len(stages) == 1:  # an address given by hand is the user's for every use
+            return rank_ips[0]
+        return _engine_ip(rank0, from_node, args.links, rank_ips[0], first_ip0)
+
+    local_name = platform.node().split(".")[0]
+    engine_ips = [engine_ip(s["node"]) for s in stages]
+    gateway_ip = engine_ip(local_name)
     state = {"stages": [], "gateway_port": args.port, "engine_port": args.engine_port,
              "nodes": {s["node"]: nodes[s["node"]]["ip"] for s in stages}}
     for rank, s in enumerate(stages):
         node = nodes[s["node"]]
+        args.engine_url = "http://%s:%d" % (engine_ips[rank], args.engine_port)
         res = _launch_rank_via_agent(node, rank, args.model, args.split or "",
                                      hostfile_content, args, node["facts"].get("os"))
         state["stages"].append({"node": node["ip"], "pid": str(res["pid"]),
@@ -787,13 +845,12 @@ def cmd_serve(args):
         with open(os.path.expanduser("~/.local/state/omarchy-cluster/serve.json"), "w") as f:
             json.dump(state, f, indent=2)
 
-    local_name = platform.node().split(".")[0]
     if stages[0]["node"] == local_name:
         engine_host = "127.0.0.1"
     elif len(stages) == 1:
         engine_host = nodes[stages[0]["node"]]["ip"]  # a one-rank ring is loopback on its own node, not here
     else:
-        engine_host = rank_ips[0]
+        engine_host = gateway_ip
     engine = "http://%s:%d" % (engine_host, args.engine_port)
     print("gateway engine: %s" % engine)
     _start_gateway(state, args.port, engine, args.max_concurrent)
@@ -1409,10 +1466,11 @@ def cmd_drill(args):
         sys.exit(rc)
 
 
-def _pick_route_ip(node_facts_dict, stages, node_name, links_path=None):
-    """IP of `node` on the pinned route to the other stage's node."""
+def _pick_route_ip(node_facts_dict, stages, node_name, links_path=None, towards=None):
+    """IP of `node` on the pinned route to another stage's node: the first of ``towards`` that is another node,
+    or with none given the first other node in stage order."""
     from . import planner
-    others = [s["node"] for s in stages if s["node"] != node_name]
+    others = [n for n in (towards if towards is not None else [s["node"] for s in stages]) if n != node_name]
     if others:
         links = probe_mod.load_links(links_path)
         if links_path is not None:  # a file the user named must choose the address; no silent first-interface fallback

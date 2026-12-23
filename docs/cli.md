@@ -263,8 +263,9 @@ MLX pipeline flags:
 | Flag | Meaning |
 |---|---|
 | `--split N0,N1[,...]` | layers per rank, rank order; rank 0 samples and runs the last layers |
-| `--nodes N1,N2[,...]` | with `--split`: the nodes in rank order, any number of ranks, no links file or placement search |
-| `--ring-ip NAME=IP` | address neighbours use to reach a node (repeat) |
+| `--nodes N1,N2[,...]` | with `--split`: the nodes in rank order, any number of ranks, no placement search |
+| `--ring-ip NAME=IP` | address neighbours use to reach a node (repeat); for that node it replaces the address taken from the route table |
+| `--links PATH` | the route table the ring addresses come from (default `links.json`): see [ring addressing](placement.md#ring-addressing) |
 | `--rank-env NAME=VALUE` | environment variable for every rank (repeat) |
 | `--python-mac` / `--python-linux` | rank interpreter per OS |
 | `--rank-pythonpath PATH` | extra `PYTHONPATH` for ranks |

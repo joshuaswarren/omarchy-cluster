@@ -209,11 +209,47 @@ has been tried by pulling a real cable.
 
 ### Ring addressing
 
-The ring needs every rank to reach its neighbours at one address:
-`--ring-ip NAME=IP` sets a node's address when its first interface is not the one
-the others reach (a Wi-Fi address for a laptop with no Ethernet, for example).
+Each rank has one ring address in the hostfile. It listens there, and one neighbour
+dials it. For any number of ranks `serve` takes that address from the route table
+`probe` wrote: the node's end of the pinned route between it and the node of the
+rank that dials it. Which rank that is depends on the transport:
+
+| Transport | Rank r dials | So rank r's address is its end of the route to |
+|---|---|---|
+| `mlx-ring` (the default, upstream MLX ring) | rank r+1, and the last rank dials rank 0 | rank r-1 (rank 0: the last rank) |
+| `auto`, `tcp`, `roce` with three ranks or more (`PipelineGroup`, `OMARCHY_RANK_TRANSPORT`) | rank r-1 | rank r+1 (the last rank: rank r-1; nothing dials it) |
+
+With two ranks each is the other's only neighbour. When the dialling rank runs on the
+same node, the route to the other neighbour's node is used.
+
+So three machines cabled in a row, in rank order along the cables, get the cables'
+addresses with no flag. The MLX ring also has a hop from the last rank to rank 0, and
+the two ends of a row share no cable: that hop is on the pinned route between them,
+which is the network. `PipelineGroup` has no such hop.
+
+Every rank after rank 0 polls rank 0's engine, and the gateway calls it. Rank 0's ring
+address is its end of one route, which a machine further along cannot always reach, so
+each of them is given rank 0's end of its own pinned route to rank 0's node. One with
+no measured route to it (a node added since the probe) is given rank 0's first address
+that answers from the machine running `serve`.
+
+A pair the table does not hold (no `probe` yet, a node added since) falls back to the
+node's first address that answers, as before. A pair it holds with no route that
+carried traffic both ways stops `serve` before any rank starts: run `probe` again, or
+give the address. With `--links PATH` the file must hold the pair.
+
+`--ring-ip NAME=IP` sets a node's address by hand and wins over the table (a Wi-Fi
+address for a laptop with no Ethernet, for example). An address given by hand for rank
+0's node is also where the other ranks and the gateway reach its engine.
 The ring carries one 16 KB activation per token per hop, so a slow link costs
 milliseconds, not seconds.
+
+Which rank dials which was read from the two backends' sources: upstream MLX
+`mlx/distributed/ring/ring.cpp` at the pinned commit (`connect_to = (rank + 1) % size`)
+and `roce_distributed.connect_pipeline_group` here (`hosts[rank - 1]`).
+`tests/test_serve_ring_links.py` holds the addresses `serve` picks against those two
+rules and a route table, for every order of three machines in a row. No machine has run
+a ring with addresses picked this way.
 
 ### Wire format
 
