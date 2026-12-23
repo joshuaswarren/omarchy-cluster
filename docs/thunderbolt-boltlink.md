@@ -70,11 +70,22 @@ omarchy-cluster probe                               # from either: prints a tb_x
 peer running it`, or `no read/write access to /dev/tb_xdma0`. `probe` marks a pair eligible only when
 both ends report a usable device and the same `hopid` and `e2e`, and warns when either has `rx_cached=0`.
 
+Eligible is each node's own state. With more than two Linux Macs, two that each hold a device need not
+be cabled to each other, so each agent also reports its Thunderbolt bus (its own router ids, the hosts
+on the bus, which device ends at which host) and `probe` adds `cabled to each other` or `not cabled to
+each other` to the pair's line, with the device on each end. It says neither when an end reports no bus.
+`omarchy-cluster check-links` ([command reference](cli.md)) then says, for every pair, whether a cable
+that is there can be used and why not, and whether the cluster still has the links it was built with.
+
 ## 3. Preflight: is this node ready, is this pair ready
 
 The link needs an IP path between the two Macs for its control channel, and both need the same cluster
 token (`~/.config/omarchy-cluster/token`). Any path works: the LAN, or the cable's own network interface
-if it is up alongside the module (not verified here).
+if it is up alongside the module (not verified here). Prefer the LAN. The control channel is also the
+link's fallback, and the cable's own interface goes when the cable does: on that path a pulled cable
+ends the link, where on the LAN it costs the cable and the messages carry on over TCP.
+`link_discovery.control_route` picks the fastest measured route of a pair that is not on the Thunderbolt
+bus, and `check-links` warns when a pair has none.
 
 ```sh
 python -m omarchy_cluster.tbxdma_preflight local                              # on each Mac: reads sysfs, opens nothing

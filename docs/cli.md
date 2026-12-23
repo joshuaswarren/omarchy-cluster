@@ -104,6 +104,56 @@ behind an ACTIVE non-`rxe`/`siw` port in `/sys/class/infiniband` on Linux, an
 `rdma_en*` interface with `rdma_ctl` enabled on macOS). These two flags only label the
 route. The pinned route is still the fastest measured decode-eligible one.
 
+Each pair's `tb_xdma` entry also records `cabled`: whether the two nodes are cabled to
+each other, by the Thunderbolt ids both report from sysfs (`true`, `false`, or `null`
+when an end reports no bus: macOS, no Thunderbolt domain, or an older agent), and the
+`tb_xdma` device on each end that sysfs places at the other. Eligibility is each node's
+own state; with three Macs that each hold a device, `cabled` says which two a cable joins.
+
+### `check-links [--links PATH] [--baseline PATH] [--json] [--strict]`
+Holds the links the nodes report against `links.json`. `probe` pins the fastest route
+that carried traffic; when a 100GbE link or a Thunderbolt cable is down the pair is
+pinned to the LAN and keeps working, and `probe` does not say that a link is missing.
+This does. It reads the nodes' facts and the stored table, sends no traffic and changes
+nothing. One line per check (`ok`, `warn`, `fail`, `skip`), then one line per pair saying
+what its hops and its bulk transfers can ride, then `LINKS AS DISCOVERED` or
+`NOT AS DISCOVERED` with the checks that failed. Exit code 0, or 2 when a check failed;
+`--strict` counts a warning as a failure.
+
+| Check | What it says |
+|---|---|
+| `facts` | Fails when a node's agent did not answer. |
+| `thunderbolt-lanes` | Warns when a Thunderbolt cable to another host runs on one lane or unevenly. |
+| `thunderbolt-guest` | A host on a node's Thunderbolt bus is no node that reports that id. Ok when a node that reports no ids (macOS) has a Thunderbolt route there that carried traffic; otherwise a warning. |
+| `probed` | Fails when a pair is not in `links.json` or its probe failed. |
+| `route` | Fails when no route of the pair carried traffic both ways. Warns when the pinned route is Wi-Fi or an overlay. |
+| `direct-link` | A link the two nodes hold between them carried traffic: both ends on the Thunderbolt bus, or both on an active RDMA port, with addresses in one subnet, or both in a `/30` or `/31`. Fails when it did not. Warns when it is not the pinned route or its ends report different speeds. |
+| `rdma` | An RDMA route was verified by a transfer each way, its hop is inside the 50 us bound and it is the pinned route. A warning otherwise, with the reason: the pair's hops stay on TCP. |
+| `boltlink` | A Thunderbolt cable joins the pair and `tb_xdma` can use it. Warns when the cable is there and the module, its parameters or the device are not, or when only one end sees the other. |
+| `control-channel` | A pair `tb_xdma` can carry has a measured route off the Thunderbolt bus for the link's TCP channel. Warns when the cable is the pair's only link. |
+| `drift` | `links.json` still describes the nodes. Fails when a pinned route's address is gone from its node; warns when the cable or the RDMA port it was measured over is no longer reported. Run `probe` again. |
+| `baseline` | With `--baseline`: every Thunderbolt or RDMA route that carried traffic in that table, and every pinned route, carries traffic now, and `tb_xdma` can carry the pairs it could. Fails when a link carries nothing; warns under half the speed or when a verified RoCE path is no longer one. |
+| `stale` | Warns when `links.json` names a node that was not found now. |
+| `connected` | Fails when the pinned routes leave the nodes in more than one group. |
+| `ring` | Names an order of all nodes that closes a ring and its weakest hop. Warns when none closes. |
+
+A link that dies can take with it the facts that showed it: an unplugged port is no
+longer an active RDMA port, an unplugged cable leaves no host on the bus. After the next
+`probe`, nothing in the facts or the table says the link was there. Save a table when
+the cluster is as built and hold later ones to it:
+
+```sh
+omarchy-cluster probe --out ~/.config/omarchy-cluster/links.as-built.json
+omarchy-cluster probe && omarchy-cluster check-links --baseline ~/.config/omarchy-cluster/links.as-built.json
+```
+
+Limits: a direct link is told from addresses, so cabled ports with no address, or with
+addresses in different subnets, are not seen. In `169.254.0.0/16` a Thunderbolt route
+counts only when sysfs names a cable between the two nodes, and any other route only
+when it answered. Thunderbolt ids come from Linux sysfs and are a hint, as in
+[BoltLink over Thunderbolt](thunderbolt-boltlink.md): the handshake's nonce probe is
+what proves a cable.
+
 ### `status [--links PATH] [--hub URL]`
 Node table: OS, chip, memory, backend, up-state, IP, pinned routes, with hub
 liveness when `--hub` is given. Routes that carry the flags print `TB` and `RDMA` tags,

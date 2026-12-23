@@ -480,6 +480,13 @@ def transports():
     return {"mcdma": mcdma(), "tb_xdma": tbxdma_transport.detect()}
 
 
+def thunderbolt_bus():
+    """This node's Thunderbolt bus as link discovery needs it (tbxdma_transport.bus_facts): its own router ids,
+    the hosts cabled to it, and which tb_xdma device ends at which of them. Read from sysfs; empty off Linux."""
+    from . import tbxdma_transport
+    return tbxdma_transport.bus_facts()
+
+
 def collect_facts():
     facts = {
         "agent_version": AGENT_VERSION,
@@ -497,6 +504,7 @@ def collect_facts():
         "boot_id": boot_id(),
         "tools": {"iperf3": bool(shutil.which("iperf3"))},
         "transports": transports(),
+        "thunderbolt": thunderbolt_bus(),
     }
     if platform.system() == "Darwin":
         facts.update(macos_memory())
