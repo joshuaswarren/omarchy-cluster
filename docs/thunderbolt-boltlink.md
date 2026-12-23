@@ -254,6 +254,14 @@ error both ends must run the module's SYNC handshake. So:
   holds back for the peer's delayed ACK, which cost about 90 ms a round trip on loopback before it was
   set.
 - The receiver confirms the whole message on TCP. A message is delivered once, in order, or not at all.
+- A cable body is not started until the receiver is reading. A message is taken from inside `recv()`,
+  and a slower node, or one still computing, gets there late. The sender puts a ping ahead of the head
+  and waits for its answer on the socket, for as long as the send itself may wait, before it touches
+  the device. Without that it sat in a device wait (2 s, busy-polling a CPU) meanwhile, and a wait that
+  ran out was taken for a dead cable: the cable was dropped for a cool-off and the body went by TCP
+  with no frame lost. The cost is one more 64-byte head each way for a message that rides the cable, so
+  `link-cable` in the benchmark carries it too. A receiver later than the send's own timeout ends the
+  link, as a confirmation that never came always did.
 - The link copies a cable body once each way and never on its own: each chunk goes from the caller's
   bytes into the device's send pool, and from the receive pool into the buffer the caller gets back.
   This is not the module's zero-copy mode. That is its registered mode, which sends from and receives

@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import shutil
@@ -704,6 +705,16 @@ def build_sender_link(shim, buf_len, recv_info, sender_ip):
         local_ip=sender_ip)
 
 
+def wait_seconds(value, default, low, high):
+    """How long a request says to wait, held to [low, high]; `default` when it names none. A value that is not
+    a number is ValueError (the caller's 400), and so is NaN: every comparison with it is false, so it passes
+    min() and max() untouched and a deadline made from it never arrives."""
+    seconds = float(default if value is None else value)
+    if math.isnan(seconds):
+        raise ValueError("seconds is not a number")
+    return min(max(seconds, low), high)
+
+
 class Handler(BaseHTTPRequestHandler):
     agent = None  # AgentState
     roce_armed = {}  # name -> (sender shims, sender links, kv path, armed at)
@@ -896,8 +907,8 @@ class Handler(BaseHTTPRequestHandler):
             shim, link, _at = armed
             try:
                 link.connect(req["peer"])
-                n = link.recv_file(path, deadline_s=min(
-                    float(req.get("seconds", 60)), 120.0))
+                n = link.recv_file(path, deadline_s=wait_seconds(
+                    req.get("seconds"), 60.0, 0.0, 120.0))
                 import hashlib as _hl
                 digest = _hl.sha256()
                 with open(path, "rb") as f:
@@ -995,6 +1006,10 @@ class Handler(BaseHTTPRequestHandler):
             if not req.get("name"):
                 return self._json(400, {"error": "missing name"})
             try:
+                # `seconds`: how long a caller that knows will wait for the receiver's ack. The send below runs
+                # under roce_lock, and without a bound a receiver that never acks (it gave up, its agent died)
+                # held this agent's listen, arm, go and reap for the transfer deadline of 600 s.
+                wait_s = wait_seconds(req.get("seconds"), 600.0, 1.0, 600.0)
                 # one critical section from lookup to send: the TTL reaper or a superseding arm closes the shim it
                 # pops, so a lookup released before the send would write through a closed shim
                 with self.roce_lock:
@@ -1029,7 +1044,7 @@ class Handler(BaseHTTPRequestHandler):
                         link = links[0]
                         if not getattr(link, "connected", False):
                             link.connect(recv_infos[0])
-                        n = link.send_file(path, recv_infos[0])
+                        n = link.send_file(path, recv_infos[0], deadline_s=wait_s)
                     else:
                         # every wire connects first: WireGroup refuses a
                         # non-windowed link, and a mixed ring pair fails the
@@ -1038,12 +1053,17 @@ class Handler(BaseHTTPRequestHandler):
                         for link, info in zip(links, recv_infos):
                             if not getattr(link, "connected", False):
                                 link.connect(info)
-                        n = roce_ring.WireGroup(links).send_file(path)
+                        n = roce_ring.WireGroup(links).send_file(path, deadline_s=wait_s)
                 out = {"bytes": n, **links[0].info}
                 if len(links) == 1:
                     if links[0].last_ack_wait_s is not None:
                         out["hop_us"] = round(
                             links[0].last_ack_wait_s * 1e6, 1)
+                    # write_us is the link (one WRITE, post to completion);
+                    # hop_us is the wait for the receiving process's ack
+                    write_s = getattr(links[0], "last_write_s", None)
+                    if write_s is not None:
+                        out["write_us"] = max(round(write_s * 1e6, 1), 0.1)
                 else:
                     out["wires"] = len(links)
                 return self._json(200, out)
