@@ -222,7 +222,16 @@ def _roce_exchange(s_ip, s_port, r_ip, r_port, name, sender_ip, local_ip):
     """One verified RDMA transfer sender -> receiver through the agents:
     receiver arms a link (/v1/roce-listen), sender arms + sends the probe
     file (/v1/roce-arm + /v1/roce-go), receiver hashes what arrived. Any
-    step that fails raises; the caller decides what that means for the route."""
+    step that fails raises; the caller decides what that means for the route.
+
+    Two times come back from the sender. ``write_us`` is one RDMA WRITE from
+    its post to its completion: the link, with no software of the receiving
+    host in it. ``hop_us`` is the sender's wait for the receiving agent to
+    consume the chunk and ack it. That agent is started 0.3 s ahead and its
+    receive loop sleeps 1 ms between polls by then, so ``hop_us`` is mostly
+    that sleep and the agent's scheduling. ``latency_us`` here is the first
+    when the sending agent reports it, and the second from an agent that
+    predates it."""
     listen = post(r_ip, r_port, "/v1/roce-listen",
                   {"local_ip": local_ip, "path_mtu": 1024}, timeout=30)
     arm = post(s_ip, s_port, "/v1/roce-arm",
@@ -245,7 +254,7 @@ def _roce_exchange(s_ip, s_port, r_ip, r_port, name, sender_ip, local_ip):
     th.start()
     time.sleep(0.3)  # the receiver's QP must reach RTS before the write lands
     go = post(s_ip, s_port, "/v1/roce-go",
-              {"name": name,
+              {"name": name, "seconds": 30,
                **{k: listen[k] for k in ("qp_num", "psn", "gid", "rkey",
                                          "vaddr", "buf_len", "path_mtu")}},
               timeout=45)
@@ -253,7 +262,9 @@ def _roce_exchange(s_ip, s_port, r_ip, r_port, name, sender_ip, local_ip):
     if "sha256" not in recv_result:
         raise RuntimeError("receiver did not finish the verify transfer: %s"
                            % (recv_result.get("error") or "no response"))
-    return {"bytes": go["bytes"], "hop_us": go.get("hop_us"),
+    write_us = go.get("write_us")
+    return {"bytes": go["bytes"], "ack_us": go.get("hop_us"),
+            "hop_us": go.get("hop_us") if write_us is None else write_us,
             "sha256": recv_result["sha256"],
             "path_mtu": listen.get("path_mtu")}
 
@@ -290,9 +301,13 @@ def verify_roce(route, nodes):
         route["latency_us"] = max(ab["hop_us"], ba["hop_us"])
         route["path_mtu"] = ab["path_mtu"] or ba["path_mtu"]
         route["roce_verify"] = "verified"
+        # how long the receiving agents took to answer, for whoever reads the table: not a property of the link
+        acks = [d["ack_us"] for d in (ab, ba) if d["ack_us"] is not None]
+        route["roce_ack_us"] = max(acks) if acks else None
     except Exception as e:  # noqa: BLE001 - an unverified path stays TCP
         route["latency_us"] = None
         route["path_mtu"] = None
+        route["roce_ack_us"] = None
         route["roce_verify"] = "failed: %s" % e
     finally:
         for ip, port in ((a_ip, a_port), (b_ip, b_port)):

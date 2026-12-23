@@ -898,6 +898,7 @@ class RoceLink:
         self.chunk = chunk_len(self.buf_len)
         self.gid_index = resolve_gid_index(shim, local_ip, gid_index)
         self.last_ack_wait_s = None
+        self.last_write_s = None
         self.info = {"qp_num": shim.qp_num(), "psn": shim.psn(),
                      "gid": shim.gid(_PORT, self.gid_index), "rkey": shim.rkey(),
                      "vaddr": shim.vaddr(), "buf_len": shim.buf_len(),
@@ -1016,6 +1017,7 @@ class RoceLink:
         seq = 0
         deadline = time.monotonic() + deadline_s
         ack_wait_s = 0.0
+        write_s = None
         with open(path, "rb") as f:
             while True:
                 chunk = f.read(self.chunk)
@@ -1029,7 +1031,10 @@ class RoceLink:
                 self.shim.post_write(0, len(frame))
                 self.shim.write_local(self.flag_off,
                                       struct.pack("<I", seq + COMMIT_STEP))
+                t_post = time.monotonic()
                 self.shim.post_write_to(self.flag_off, self.flag_off, 4)
+                took = time.monotonic() - t_post
+                write_s = took if write_s is None else min(write_s, took)
                 sent += len(chunk)
                 seq += 1
                 # flow control: the ack word lives in OUR tail and only
@@ -1045,11 +1050,19 @@ class RoceLink:
                         raise RoceUnavailable("receiver ack timeout")
                     _spin_pause(now - t_wait)
                 ack_wait_s += time.monotonic() - t_wait
-        # per-chunk time between posting the commit flag and the peer's RDMA
-        # ack landing: for a one-chunk payload this is a real measured write
-        # round trip on the live path, which is what probe-time verification
-        # reports as the hop latency.
+        # Two timings, and they are different things.
+        # last_write_s: the shortest 4-byte flag WRITE of this transfer, from
+        # the post to its completion. The shim returns from a WRITE once the
+        # peer's adapter has acknowledged it, so this is a round trip on the
+        # live path that no software on the other host takes part in (the
+        # chunk's data WRITE goes first and takes any first-packet cost).
+        # last_ack_wait_s: the wait, summed over chunks, for the peer's
+        # receive loop to consume a chunk and write its ack back. That loop
+        # sleeps between polls, 1 ms at a time once it has waited 5 ms, so
+        # this one is mostly the peer's pause and its scheduling: it says how
+        # late the receiving process was, not how fast the link is.
         self.last_ack_wait_s = ack_wait_s
+        self.last_write_s = write_s
         return sent
 
     def recv_file(self, dst_path, deadline_s=600.0, abort=None):

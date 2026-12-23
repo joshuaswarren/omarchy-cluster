@@ -104,6 +104,19 @@ behind an ACTIVE non-`rxe`/`siw` port in `/sys/class/infiniband` on Linux, an
 `rdma_en*` interface with `rdma_ctl` enabled on macOS). These two flags only label the
 route. The pinned route is still the fastest measured decode-eligible one.
 
+An `rdma_capable` route is then proved by one small transfer each way through the two
+agents (`roce_verify`), and only a verified route gets a `latency_us`; hops use the route
+when that is 50 us or less. The sending agent reports two times. `write_us` is one RDMA
+WRITE from its post to its completion, which the adapter gives once the far adapter has
+acknowledged it: the link, with no software of the other host in it. `hop_us` is the wait
+for the receiving agent's process to consume the chunk and write its ack back; that
+process is started 0.3 s ahead and sleeps 1 ms between polls by then, so this is mostly
+its sleep and how busy its host is. `latency_us` is the larger `write_us` of the two
+directions, and `roce_ack_us` keeps the larger `hop_us` beside it. From an agent that
+does not report `write_us` the old figure is used, and a pair with one such agent reads
+as before: `latency_us` in the hundreds, hops on TCP, a warning from `check-links`. The
+write time has been checked against a scripted adapter only, not on the 100GbE pair.
+
 Each pair's `tb_xdma` entry also records `cabled`: whether the two nodes are cabled to
 each other, by the Thunderbolt ids both report from sysfs (`true`, `false`, or `null`
 when an end reports no bus: macOS, no Thunderbolt domain, or an older agent), and the

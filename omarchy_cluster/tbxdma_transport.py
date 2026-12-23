@@ -53,6 +53,15 @@ dead host is noticed even while this process computes; ``ping()`` measures a
 round trip through the peer's ``recv()``; every device wait is bounded by
 ``io_timeout_s``.
 
+A late receiver: a message is taken from inside ``recv()``, and the receiver
+may get there late (a slower machine, a rank still computing). A device wait
+is short and busy-polls a CPU, so a cable body is not started until the
+receiver is reading: the sender puts a ping ahead of the head and waits for
+its answer on the socket, for as long as the send itself may wait. The read
+that answers the ping is the one that takes the head. A device wait that ran
+out on a late receiver used to be taken for a dead cable. No new kind of
+head: a peer without this answers the ping the same way.
+
 What this does not do: it does not make a small message faster than TCP,
 because every message pays one TCP round trip for its head and its ACK. The
 cable carries the bulk. Nothing in the engines routes through it yet:
@@ -570,6 +579,16 @@ class Link:
         self.stats["resyncs"] += 1
         return self._bring_up()
 
+    def _ask_before(self, head, wait):
+        """Send ``head`` with a ping ahead of it, in one write, and return once
+        the peer answered the ping: it is in the read that takes the head
+        next, so the device waits that follow start against a receiver that
+        is there. Waits on the socket, up to ``wait``; no answer ends the
+        link, as no confirmation in that time would have."""
+        nonce = secrets.randbits(32)
+        self._send_raw(pack_head(PING, self.epoch, nonce) + head)
+        self._read_head(wait, (PONG,), nonce)
+
     def _tb_send_body(self, data, seq):
         try:
             for idx, off in enumerate(range(0, len(data), self.chunk)):
@@ -613,7 +632,7 @@ class Link:
             head = pack_head(DATA, self.epoch, seq, len(data), crc, VIA_TBX if via_tb else 0)
             fault = None
             if via_tb:
-                self._send_raw(head)
+                self._ask_before(head, wait)
                 fault = self._tb_send_body(data, seq)
             elif len(data) <= INLINE_BYTES:
                 self._send_raw(b"".join((head, data)))  # one write: the head never waits in the kernel for its body
