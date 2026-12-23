@@ -12,6 +12,14 @@ Usage:
   Client (e.g. DGX Spark):
     python3 -m omarchy_cluster.roce_bench --role client --host <peer-ip> \
         --port 19485 --local-ip 169.254.162.106 --tcp-host <peer-ip>
+
+TCP arm alone (``--mode tcp`` on both ends, no RDMA device needed):
+  On a Mac the RDMA driver takes the card away from the Ethernet driver, so
+  the cable carries either TCP or RoCE, never both. ``--mode ab`` then runs
+  its TCP arm over some other route. To compare the two on one cable, run
+  ``--mode tcp`` on the cable while the Ethernet driver still has the card,
+  then ``--mode ab`` after the RDMA driver has it. The report names the
+  addresses and segment size the TCP run used.
 """
 from __future__ import annotations
 
@@ -513,6 +521,88 @@ def run_ab(role, host="127.0.0.1", port=19485, local_ip=None, gid_index=None,
         roce_ch.close()
 
 
+def _tcp_path(sock):
+    """Where a TCP data socket ran: both addresses and the segment size the
+    kernel settled on, so a receipt shows which route and framing it measured.
+    A field the system does not report is None."""
+    path = {"local": None, "peer": None, "mss": None}
+    try:
+        path["local"] = sock.getsockname()[0]
+        path["peer"] = sock.getpeername()[0]
+    except OSError:
+        pass
+    try:
+        path["mss"] = int(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG))
+    except (OSError, AttributeError):
+        pass
+    return path
+
+
+def run_tcp(role, host="127.0.0.1", port=19485, sizes=DEFAULT_SIZES,
+            tcp_host=None):
+    """The TCP arm of the A/B alone: the same four measurements over a
+    persistent TCP_NODELAY socket, with no RDMA device on either end.
+
+    For a cable that carries TCP or RoCE but not both at once (see the module
+    docstring). Both ends must run this mode. The control socket goes to
+    `host`, the data socket to `tcp_host` (default `host`), as in run_ab.
+
+    The reduce step uses the C kernel of libroce_shim when the library is
+    present and plain Python otherwise; "reduce_kernel" records which, and the
+    client refuses a pair that differs, since the allreduce rows would not be
+    comparable."""
+    lib = roce_transport.load_shim_lib()
+    kernel = "c" if lib is not None and hasattr(lib, _C_ADD_SYMS[roce_transport.DTYPE_F32][0]) else "python"
+    hello = {"mode": "tcp", "reduce_kernel": kernel}
+    srv_ctrl = srv_data = ctrl = data = None
+    try:
+        if role == "server":
+            srv_ctrl = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_ctrl.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv_ctrl.bind((host, port))
+            srv_ctrl.listen(1)
+
+            srv_data = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_data.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv_data.bind((host, port + 1))
+            srv_data.listen(1)
+
+            ctrl, _ = srv_ctrl.accept()
+            data, _ = srv_data.accept()
+            ctrl.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            peer = _recv_json_line(ctrl)
+            _send_json_line(ctrl, hello)
+        else:
+            ctrl = connect_retry(host, port, 15.0)
+            ctrl.settimeout(15.0)
+            ctrl.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            data = connect_retry(tcp_host or host, port + 1, 15.0)
+            data.settimeout(15.0)
+            _send_json_line(ctrl, hello)
+            peer = _recv_json_line(ctrl)
+        if peer.get("mode") != "tcp":
+            raise RuntimeError(
+                "peer is not in --mode tcp (it sent %r): run the same mode on both ends"
+                % (sorted(peer),))
+        if peer.get("reduce_kernel") != kernel:
+            raise RuntimeError(
+                "reduce kernels differ (here %s, peer %s): build libroce_shim on both ends or neither"
+                % (kernel, peer.get("reduce_kernel")))
+
+        tcp_ch = TcpTensorChannel(data, shim_for_reduce=lib)
+        path = _tcp_path(data)
+        tcp_res = _measure_transport("tcp", role, ctrl, tcp_ch, sizes, False)
+        return {"tcp": tcp_res, "sizes": list(sizes), "tcp_path": path,
+                "reduce_kernel": kernel}
+    finally:
+        for s in (ctrl, data, srv_ctrl, srv_data):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+
 def _pattern_bytes(n, seed=20261219):
     """Deterministic payload both peers regenerate independently: the server
     announces its sha256 and the client refuses to send on a mismatch."""
@@ -704,11 +794,39 @@ def format_ab_table(report):
     return "\n".join(lines)
 
 
+def format_tcp_table(report):
+    """The TCP-only report as a table, one row per size and measurement."""
+    path = report.get("tcp_path") or {}
+    lines = [
+        "TCP only: %s -> %s, MSS %s, reduce kernel %s"
+        % (path.get("local"), path.get("peer"), path.get("mss"),
+           report.get("reduce_kernel")),
+        "",
+        "| Size | Metric | TCP p50 (us) | TCP p99 (us) | TCP Gbps | OK |",
+        "|---|---|---:|---:|---:|---|",
+    ]
+    for sz in report["sizes"]:
+        label = ("%d KiB" % (sz // 1024)) if sz < (1 << 20) else ("%d MiB" % (sz >> 20))
+        row = report["tcp"][str(sz)]
+        for metric, bw_key in (
+            ("uni_c2s", "gbps"),
+            ("uni_s2c", "gbps"),
+            ("bidir", "agg_gbps"),
+            ("ring_allreduce_f32", "alg_gbps"),
+        ):
+            t = row[metric]
+            lines.append("| %s | %s | %.1f | %.1f | %.2f | %s |"
+                         % (label, metric, t["p50_us"], t["p99_us"], t[bw_key],
+                            "PASS" if t["ok"] else "FAIL"))
+    return "\n".join(lines)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Matched RoCEv2 vs TCP tensor A/B bench")
     p.add_argument("--role", choices=("server", "client"), required=True)
-    p.add_argument("--mode", choices=("ab", "file-ring"), default="ab",
-                   help="ab: tensor vs TCP; file-ring: RoceLink swait/ring/mwire A/B/C")
+    p.add_argument("--mode", choices=("ab", "tcp", "file-ring"), default="ab",
+                   help="ab: tensor vs TCP; tcp: the TCP arm alone, no RDMA device needed; "
+                        "file-ring: RoceLink swait/ring/mwire A/B/C")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--tcp-host", default=None,
                    help="Optional separate IP for TCP data socket (defaults to --host)")
@@ -736,6 +854,10 @@ def main(argv=None):
                             if x.strip()],
             local_ip=args.local_ip, gid_index=args.gid_index,
             path_mtu=args.path_mtu)
+    elif args.mode == "tcp":
+        sizes = tuple(int(x) for x in args.sizes.split(",") if x.strip())
+        rep = run_tcp(args.role, host=args.host, port=args.port, sizes=sizes,
+                      tcp_host=args.tcp_host)
     else:
         sizes = tuple(int(x) for x in args.sizes.split(",") if x.strip())
         rep = run_ab(args.role, host=args.host, port=args.port,
@@ -745,9 +867,12 @@ def main(argv=None):
     if args.role == "client":
         if args.json:
             print(json.dumps(rep, indent=2))
+        elif args.mode == "ab":
+            print(format_ab_table(rep))
+        elif args.mode == "tcp":
+            print(format_tcp_table(rep))
         else:
-            print(format_ab_table(rep) if args.mode == "ab"
-                  else json.dumps(rep, indent=2))
+            print(json.dumps(rep, indent=2))
 
 
 if __name__ == "__main__":

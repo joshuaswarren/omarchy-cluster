@@ -1222,28 +1222,31 @@ def test_tensor_channel_guards():
     ch.close()
 
 
-def test_roce_bench_ab_loopback_fakeshim_and_tcp():
+def _two_adjacent_loopback_ports():
+    """Two adjacent free loopback ports, as the bench listens on port and port + 1. Both are bound here before
+    either is used: the one above a free port is often some other connection's own port (CI, ubuntu 3.9,
+    2026-12-23: "Address already in use" on port + 1)."""
     import socket as _socket
-    import time as _time
-    from omarchy_cluster import roce_bench
 
-    # Pick two adjacent free loopback ports. Both are bound here before either is used: run_ab listens on
-    # port and port + 1, and the one above a free port is often some other connection's own port (CI,
-    # ubuntu 3.9, 2026-12-23: "Address already in use" on port + 1).
-    base_port = None
     for _ in range(50):
         probes = [_socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) for _ in range(2)]
         try:
             probes[0].bind(("127.0.0.1", 0))
             probes[1].bind(("127.0.0.1", probes[0].getsockname()[1] + 1))
-            base_port = probes[0].getsockname()[1]
-            break
+            return probes[0].getsockname()[1]
         except (OSError, OverflowError):
             continue
         finally:
             for s_probe in probes:
                 s_probe.close()
-    assert base_port is not None, "no two adjacent free loopback ports in 50 tries"
+    raise AssertionError("no two adjacent free loopback ports in 50 tries")
+
+
+def test_roce_bench_ab_loopback_fakeshim_and_tcp():
+    import time as _time
+    from omarchy_cluster import roce_bench
+
+    base_port = _two_adjacent_loopback_ports()
 
     s_srv = roce_transport.FakeShim(qp=21, local_ip="169.254.162.115")
     s_cli = roce_transport.FakeShim(qp=22, local_ip="169.254.162.106")
@@ -1279,6 +1282,99 @@ def test_roce_bench_ab_loopback_fakeshim_and_tcp():
                 assert rep[tr][sz][m]["ok"] is True
     table = roce_bench.format_ab_table(rep)
     assert "ring_allreduce_f32" in table and "PASS" in table
+
+
+def test_roce_bench_tcp_only_runs_without_a_shim(monkeypatch):
+    """--mode tcp: the TCP arm alone. No shim is loaded on either end, so it runs on a host whose RDMA driver does
+    not have the card, and the report says which addresses and segment size it measured."""
+    from omarchy_cluster import roce_bench
+
+    def no_device(*a, **k):
+        raise AssertionError("--mode tcp must not open an RDMA device")
+
+    monkeypatch.setattr(roce_transport, "load_shim", no_device)
+    base_port = _two_adjacent_loopback_ports()
+    out, cli_err = {}, []
+
+    def run_cli():
+        try:
+            out["rep"] = roce_bench.run_tcp("client", host="127.0.0.1", port=base_port, sizes=(256, 1024))
+        except BaseException as e:
+            cli_err.append(e)
+
+    t = threading.Thread(target=run_cli, daemon=True)
+    t.start()
+    srv = roce_bench.run_tcp("server", host="127.0.0.1", port=base_port, sizes=(256, 1024))
+    t.join(timeout=10.0)
+    assert not cli_err, cli_err
+    rep = out["rep"]
+    assert "roce" not in rep and rep["sizes"] == [256, 1024]
+    for sz in ("256", "1024"):
+        for m in ("uni_c2s", "uni_s2c", "bidir", "ring_allreduce_f32"):
+            assert rep["tcp"][sz][m]["ok"] is True
+            assert rep["tcp"][sz][m]["p50_us"] > 0
+    assert rep["tcp_path"]["local"] == "127.0.0.1" and rep["tcp_path"]["peer"] == "127.0.0.1"
+    assert rep["tcp_path"]["mss"] is None or rep["tcp_path"]["mss"] > 0
+    assert rep["reduce_kernel"] in ("c", "python") and srv["reduce_kernel"] == rep["reduce_kernel"]
+    table = roce_bench.format_tcp_table(rep)
+    assert table.startswith("TCP only: 127.0.0.1 -> 127.0.0.1")
+    assert table.count("PASS") == 8 and "FAIL" not in table and "RoCE" not in table
+
+
+@pytest.mark.parametrize("hello, needle", [
+    ({"qpn": 21, "gid": "fe80::1"}, "--mode tcp"),  # what an --mode ab peer sends first
+    ({"mode": "tcp", "reduce_kernel": "other"}, "reduce kernels differ"),
+])
+def test_roce_bench_tcp_only_refuses_a_peer_it_cannot_be_compared_with(hello, needle):
+    import socket as _socket
+    from omarchy_cluster import roce_bench
+
+    base_port = _two_adjacent_loopback_ports()
+    srv_err = []
+
+    def run_srv():
+        try:
+            roce_bench.run_tcp("server", host="127.0.0.1", port=base_port, sizes=(256,))
+        except BaseException as e:
+            srv_err.append(e)
+
+    t = threading.Thread(target=run_srv, daemon=True)
+    t.start()
+    ctrl = roce_bench.connect_retry("127.0.0.1", base_port, 10.0)
+    data = roce_bench.connect_retry("127.0.0.1", base_port + 1, 10.0)
+    try:
+        roce_bench._send_json_line(ctrl, hello)
+        assert roce_bench._recv_json_line(ctrl)["mode"] == "tcp"
+        t.join(timeout=10.0)
+    finally:
+        ctrl.close()
+        data.close()
+    assert not t.is_alive()
+    assert len(srv_err) == 1 and isinstance(srv_err[0], RuntimeError), srv_err
+    assert needle in str(srv_err[0])
+
+
+def test_roce_bench_cli_tcp_mode_prints_the_tcp_table(monkeypatch, capsys):
+    from omarchy_cluster import roce_bench
+
+    seen = {}
+    row = {"p50_us": 10.0, "p99_us": 20.0, "gbps": 1.5, "agg_gbps": 3.0, "alg_gbps": 1.0, "ok": True}
+
+    def fake_run_tcp(role, **kw):
+        seen.update(kw, role=role)
+        return {"tcp": {"16384": {m: dict(row) for m in ("uni_c2s", "uni_s2c", "bidir", "ring_allreduce_f32")}},
+                "sizes": [16384], "tcp_path": {"local": "169.254.1.2", "peer": "169.254.1.1", "mss": 1448},
+                "reduce_kernel": "c"}
+
+    monkeypatch.setattr(roce_bench, "run_tcp", fake_run_tcp)
+    monkeypatch.setattr(roce_bench, "run_ab", lambda *a, **k: pytest.fail("--mode tcp ran the A/B"))
+    roce_bench.main(["--role", "client", "--mode", "tcp", "--host", "10.0.0.1", "--tcp-host", "169.254.1.1",
+                     "--port", "20001", "--sizes", "16384"])
+    assert seen == {"role": "client", "host": "10.0.0.1", "port": 20001, "sizes": (16384,),
+                    "tcp_host": "169.254.1.1"}
+    text = capsys.readouterr().out
+    assert "TCP only: 169.254.1.2 -> 169.254.1.1, MSS 1448, reduce kernel c" in text
+    assert "| 16 KiB | bidir | 10.0 | 20.0 | 3.00 | PASS |" in text
 
 
 def test_buf_ptr_keepalive_and_shim_buffer_view_format():
