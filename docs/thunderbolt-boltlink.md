@@ -13,9 +13,14 @@ Omarchy M+ (kernel `linux-aurora`), 160 GB of memory between them.
 - **Nothing here has run on real hardware.** The backend's tests use a pretend cable that follows the
   module's rules. No number on this page was measured on the M1 Max and M2 Max pair; the figures quoted
   from upstream are upstream's, on other machines.
+- **Both ends must run Linux.** The module is a Linux kernel module. A Mac that is running macOS
+  cannot be an end of this link and stays on TCP; that covers a Mac Studio kept on macOS and any
+  dual-boot Mac while it is booted into macOS. `tbxdma_preflight local` says so in its first line.
 - **Check that each Mac has a Thunderbolt domain under Linux before anything else**:
-  `ls /sys/bus/thunderbolt/devices` must list a `domain0` on both. The module can do nothing without
-  one. Upstream reports runs on M1 Pro pairs, an M4 Pro and Intel; it names no M2 Max.
+  `python -m omarchy_cluster.tbxdma_preflight local` reads it from sysfs. The module can do nothing
+  without one. Upstream reports runs on M1 Pro pairs, an M4 Pro and Intel; it names no M2 Max. Read on
+  2026-12-23, the M2 Max showed `domain0` with an eGPU on it, no other host on the bus, and no module
+  loaded: the domain is there, the cable and the module are not yet.
 - **It is opt-in and experimental.** omarchy-cluster never loads a kernel module. Detection reads sysfs
   and never opens the device. Upstream calls the module an experimental research module and says to
   keep a fallback boot path.
@@ -65,20 +70,58 @@ omarchy-cluster probe                               # from either: prints a tb_x
 peer running it`, or `no read/write access to /dev/tb_xdma0`. `probe` marks a pair eligible only when
 both ends report a usable device and the same `hopid` and `e2e`, and warns when either has `rx_cached=0`.
 
-## 3. Check the link
+## 3. Preflight: is this node ready, is this pair ready
 
 The link needs an IP path between the two Macs for its control channel, and both need the same cluster
 token (`~/.config/omarchy-cluster/token`). Any path works: the LAN, or the cable's own network interface
 if it is up alongside the module (not verified here).
 
 ```sh
-python -m omarchy_cluster.tbxdma_transport serve --addr 10.0.0.2:8031          # on the M2 Max
-python -m omarchy_cluster.tbxdma_transport check --addr 10.0.0.2:8031          # on the M1 Max
+python -m omarchy_cluster.tbxdma_preflight local                              # on each Mac: reads sysfs, opens nothing
+python -m omarchy_cluster.tbxdma_bench serve --addr 10.0.0.2:8032 --cpu 4     # on the M2 Max; leave it running
+python -m omarchy_cluster.tbxdma_preflight pair --addr 10.0.0.2:8032          # on the M1 Max
 ```
 
-`check` prints the path it used (`tb_xdma` or `tcp`, with the reason), an echo throughput and five
-ping times. It is a smoke test: it says whether the cable carries messages. Stop the `serve` before
-the next step, because one process may hold the device.
+Each prints one line per check (`ok`, `warn`, `fail` or `skip`) and ends `READY` or `NOT READY` with the
+checks that failed; the exit code is 0 or 2. A node or a pair is ready when nothing failed.
+
+`local` asks, from sysfs alone:
+
+| Check | Fails when |
+|---|---|
+| `os` | The node is not running Linux. |
+| `thunderbolt-domain` | The kernel shows no `domainN` under `/sys/bus/thunderbolt/devices`. |
+| `thunderbolt-peer` | No other host is on the bus. A dock or an eGPU is listed but is not a host. Warns on one lane or uneven directions. |
+| `module` | `tb_xdma` is not loaded. Warns on `rx_cached=0`. |
+| `device` | There is no `/dev/tb_xdmaN`, or this user may not open it. It also says which host each device's cable ends at, when sysfs gives the id. |
+| `token` | The cluster token is missing. |
+| `busy` | A lock named with `--lock-file` is held by another job, or a file named with `--busy-file` exists. A receive busy-polls a CPU, and a run beside someone else's timed job would disturb it. `--lock-file` is for a `flock`-style lock such as a machine's GPU lock: it is taken without waiting and held until the command ends, so a job that honours the lock does not start during the run. The file is created when it is missing, as `flock` does. |
+| `load` | Never fails. Warns when the 1-minute load is above 0.9. |
+
+`pair` connects to the peer's `tbxdma_bench serve` and adds what only two ends can say:
+
+| Check | What it establishes |
+|---|---|
+| `peer` | The peer's own `local` checks, run there (give its `serve` that machine's `--lock-file` or `--busy-file`). |
+| `parameters` | `hopid` and `e2e` are the same on both ends. |
+| `cable-ends` | Each end's sysfs names the other as the far end of its cable. A warning, not a failure, when the ids do not pair up: sysfs is a hint. |
+| `code` | Both ends run the same commit from a clean checkout. A warning when they do not: the two ends must speak the same version of the link, and a receipt should name one commit. |
+| `cable` | SYNC and a nonce probe, confirmed by both ends: this cable ends at the authenticated peer. |
+| `link-speed` | Speed and lanes as both devices report them. Warns when the two ends differ. Fails when a device does not say its peer is ready. |
+| `control-channel` | Interface, MTU and TCP segment size under the control channel on both ends. Warns when it is on Wi-Fi (every message's head and confirmation ride it) or the two MTUs differ. |
+| `ping` | A round trip on the control channel. |
+| `echo` | Messages of 4097 bytes and 256 KiB crossed the cable both ways intact, and none fell back. |
+| `recovery-drill` | The cable is failed on purpose and must carry a message again after SYNC. `--no-drill` leaves it out. |
+| `counters` | Neither device counted a CRC error or an overrun during these checks. |
+
+On a node with more than one cable, the link picks the device whose cable ends at the peer: the two
+ends tell each other their own Thunderbolt ids, and each looks for the device sysfs places at the far
+end of that id. Whether Linux on these Macs reports those ids for another host has not been seen yet;
+when they do not match, the first usable device is tried and the nonce probe decides. `--device` names
+one by hand.
+
+`python -m omarchy_cluster.tbxdma_transport serve` and `check` remain as a smaller smoke test of the
+same link. One process may hold a device, so stop one server before starting another.
 
 ## 4. Measure it against TCP
 
@@ -132,8 +175,53 @@ How to read the table:
   holds a larger burst without overruns; both ends must be given it.
 
 Keep the JSON. It records the kernel, the module's `hopid`, `e2e` and `rx_cached` and the link's speed
-and width for both ends, and names no host and no address. That file is the first measurement this pair
-will have.
+and width for both ends, and names no host and no address.
+
+## 5. The run that counts
+
+The first hardware run is held to criteria written before it, in `tbxdma_bench.PREREGISTERED` and
+`tbxdma_bench.judge`. One command does all of it against the peer's `tbxdma_bench serve`:
+
+```sh
+python -m omarchy_cluster.tbxdma_preflight run --addr 10.0.0.2:8032 --cpu 4 \
+    --lock-file /tmp/m1-gpu.lock --label "M1 Max to M2 Max, e2e=0" --receipt receipts/tbxdma-first-run
+```
+
+It runs the pair preflight and stops there, with exit code 2 and nothing measured, unless the pair is
+ready. Then it runs the benchmark with the fixed configuration (the nine sizes, the five legs, 200 round
+trips at most, three turns, gaps of 0 and 2 ms), applies the verdict and writes the receipt directory,
+which must be new or empty:
+
+| File | Holds |
+|---|---|
+| `preflight.json` | Every check on both ends. |
+| `bench.json` | The benchmark report. |
+| `verdict.json` | Each criterion, whether it was met and what was seen; the configuration it was held to. |
+| `capture.json` | Kernel, boot id, module parameters, the Thunderbolt bus and kernel log lines for both ends, before and after. |
+| `SHA256SUMS` | Digests of the files above. |
+
+The run passes (exit code 0) when all of these hold, and fails (exit code 1) otherwise:
+
+- a real cable was measured;
+- the run finished;
+- the cable was in use at the start and at the end;
+- every leg has a row at every size up to 64 KiB;
+- no leg failed;
+- no `link-cable` row fell back to TCP;
+- both devices counted 0 CRC errors and 0 overruns over the run.
+
+A link lost before the measurement leaves `verdict.json` saying so, with exit code 2. There is no speed
+threshold: the first run gives the first figures. `preflight.json` and `capture.json`
+carry the Thunderbolt ids and kernel log lines of both machines, so read them before publishing a
+receipt. Reading the kernel log may need root; when it cannot be read the capture says so and the run
+goes on.
+
+Do not run this on a machine someone else is timing something on. `--lock-file` is the guard: give each
+end its own machine's lock (the `run` on one, the `serve` on the other), and the run refuses while
+another job holds either. If the machine has its own tool for taking a turn under that lock, run the
+command under the tool instead and leave `--lock-file` out; do not do both. A dual-boot Mac that is
+doing timed work under macOS is not available at all: bringing it into Linux for this would end that
+work.
 
 ## How the link stays safe
 
@@ -155,6 +243,10 @@ error both ends must run the module's SYNC handshake. So:
   holds back for the peer's delayed ACK, which cost about 90 ms a round trip on loopback before it was
   set.
 - The receiver confirms the whole message on TCP. A message is delivered once, in order, or not at all.
+- The link copies a cable body once each way and never on its own: each chunk goes from the caller's
+  bytes into the device's send pool, and from the receive pool into the buffer the caller gets back.
+  This is not the module's zero-copy mode. That is its registered mode, which sends from and receives
+  into pinned pages; this backend does not use it.
 - **Any device error, timeout or checksum mismatch switches the link to TCP**, and the same message is
   sent again on the socket. The cable is tried again after a cool-off (30 s, doubling) with a fresh SYNC
   and a nonce probe both ends confirm. After the first bring-up a link retries at most three times.

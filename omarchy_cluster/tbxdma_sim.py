@@ -23,6 +23,10 @@ sender back), the Thunderbolt controller's own buffers, and time. Nothing
 holds a SEND back here, as with ``e2e=0``.
 
 ``corrupt``, ``drop`` and ``fail_sync`` make the next transfers go wrong.
+``mangle`` is the general fault: a function given each outgoing transfer's
+frames (a list of bytes, the sentinel ``FLUSH`` last) and the transfer's
+number, returning the frames that actually leave. It can lose, repeat, cut,
+damage or reorder single frames.
 """
 from __future__ import annotations
 
@@ -35,7 +39,7 @@ from . import tbxdma_transport as tbx
 
 POSTED = tbx.POOL_FRAMES   # receive buffers the module keeps posted
 WINDOW = 16                # frames EXCHANGE may run ahead of what it received
-_FLUSH = None              # the sentinel after each transfer
+_FLUSH = FLUSH = None      # the sentinel after each transfer
 _EMPTY = object()
 
 
@@ -55,6 +59,7 @@ class SimDevice:
         self.sent = self.high_water = 0   # transfers started; most frames ever waiting unread
         self.corrupt = self.drop = 0
         self.fail_sync = self.closed = False
+        self.mangle = None
         self.kernel_ns = 0                # the real device reports the kernel's own time per call
 
     # -- frames --
@@ -93,7 +98,8 @@ class SimDevice:
         if self.corrupt and len(data) > tbx.HEAD_LEN:  # payload transfers only, never a 64-byte head
             self.corrupt -= 1
             data = bytes([data[0] ^ 0xFF]) + data[1:]
-        return self._split(data)
+        frames = self._split(data)
+        return list(self.mangle(frames, self.sent)) if self.mangle else frames
 
     @staticmethod
     def _accept(frame, total, got):
@@ -145,6 +151,9 @@ class SimDevice:
             if frame is not _FLUSH:
                 parts.append(self._accept(frame, nbytes, len(parts)))
         return b"".join(parts)
+
+    def recv_into(self, dest, timeout_ms):
+        dest[:] = self.recv(len(dest), timeout_ms)
 
     def exchange(self, data, timeout_ms):
         out, total = self._outgoing(data), len(data)
