@@ -140,7 +140,7 @@ exit code. A `--baseline` that cannot be read as a links table is a usage error 
 |---|---|
 | `facts` | Fails when a node's agent did not answer. |
 | `thunderbolt-lanes` | Warns when a Thunderbolt cable to another host runs on one lane or unevenly. |
-| `thunderbolt-guest` | A host on a node's Thunderbolt bus is no node that reports that id. Ok when a node that reports no ids (macOS) has a Thunderbolt route there that carried traffic; otherwise a warning. |
+| `thunderbolt-guest` | A host on a node's Thunderbolt bus is no node that reports that id. Ok when a node that reports no ids (macOS) has a Thunderbolt route there that carried traffic; otherwise a warning. Such a node accounts for one host: with more unknown hosts on the bus than nodes that could be them, a warning names them all. |
 | `probed` | Fails when a pair is not in `links.json` or its probe failed. |
 | `route` | Fails when no route of the pair carried traffic both ways. Warns when the pinned route is Wi-Fi or an overlay. |
 | `direct-link` | A link the two nodes hold between them carried traffic: both ends on the Thunderbolt bus, or both on an active RDMA port, with addresses in one subnet, or both in a `/30` or `/31`. Fails when it did not. Warns when it is not the pinned route or its ends report different speeds. |

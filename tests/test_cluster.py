@@ -2,6 +2,8 @@ import json
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from omarchy_cluster import facts, probe
@@ -130,6 +132,39 @@ def test_links_roundtrip(tmp_path):
     assert probe.save_links(links, out) == out
     assert probe.load_links(out) == links
     assert probe.load_links(str(tmp_path / "missing.json")) is None
+
+
+def test_a_links_table_is_replaced_whole_or_not_at_all(tmp_path, monkeypatch):
+    """The table is read while a probe writes it (the hub's page, plan, serve, check-links), and a probe is
+    run again just when links fail. A save that does not finish must leave the last table readable."""
+    good = {"generated": "t", "pairs": [{"a": "a", "b": "b", "routes": [], "pinned": None}]}
+    out = tmp_path / "state" / "links.json"
+    probe.save_links(good, str(out))
+    os.chmod(str(out), 0o640)
+    seen = []
+    real_dump = json.dump
+
+    def dump(obj, f, **kw):
+        seen.append(probe.load_links(str(out)))  # what a reader gets while the new table is being written
+        if obj.get("generated") == "cut short":
+            f.write('{"generated": "cut sh')
+            raise OSError(28, "No space left on device")
+        real_dump(obj, f, **kw)
+
+    monkeypatch.setattr(probe.json, "dump", dump)
+    with pytest.raises(OSError, match="No space left"):
+        probe.save_links({"generated": "cut short", "pairs": []}, str(out))
+    assert probe.load_links(str(out)) == good and os.listdir(str(out.parent)) == ["links.json"]
+    newer = dict(good, generated="t2")
+    probe.save_links(newer, str(out))
+    assert seen == [good, good] and probe.load_links(str(out)) == newer
+    assert os.stat(str(out)).st_mode & 0o777 == 0o640 and os.listdir(str(out.parent)) == ["links.json"]
+    # a table kept elsewhere behind a symlink stays a symlink, and the file it points at is the one replaced
+    real = tmp_path / "elsewhere.json"
+    os.replace(str(out), str(real))
+    os.symlink(str(real), str(out))
+    probe.save_links(good, str(out))
+    assert os.path.islink(str(out)) and json.loads(real.read_text()) == good
 
 
 def test_iperf_client_targets_the_port_the_server_listens_on(monkeypatch):

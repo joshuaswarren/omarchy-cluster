@@ -28,7 +28,8 @@ What is checked, per node, per pair and for the cluster:
                      reports its ids. Ok when a node that reports none (macOS)
                      has a Thunderbolt route to this one that carried traffic:
                      it is taken to be that host. Otherwise a warning: the
-                     host has not joined, or its agent is down.
+                     host has not joined, or its agent is down. A node that
+                     reports no ids is taken to be one host, not several.
   probed             the pair is in links.json and its probe did not fail.
   route              a route carried traffic both ways and is pinned. Warns
                      when the pinned route is Wi-Fi or an overlay.
@@ -292,22 +293,37 @@ def _node_checks(nodes, facts, links):
                                  % ", ".join("%s (%s x %s in, %s x %s out)" % (
                                      p.get("name"), p.get("rx_speed"), p.get("rx_lanes"), p.get("tx_speed"),
                                      p.get("tx_lanes")) for p in odd), node=name))
+    unknown = {}
     for s in strangers(facts):
+        unknown.setdefault(s["node"], []).append(s)
+    for node, hosts in unknown.items():
         # a node that reports no ids cannot be matched by id; one with a Thunderbolt route here that carried
         # traffic is on the other end of some cable of this node
-        silent = sorted(n for n, f in facts.items() if n != s["node"] and not (tbx.bus_of(f) or {}).get("local_uuids")
+        silent = sorted(n for n, f in facts.items() if n != node and not (tbx.bus_of(f) or {}).get("local_uuids")
                         and any(r.get("thunderbolt") and probe.measured_gbps(r) > 0
-                                for p in (links or {}).get("pairs", []) if {p.get("a"), p.get("b")} == {n, s["node"]}
+                                for p in (links or {}).get("pairs", []) if {p.get("a"), p.get("b")} == {n, node}
                                 for r in p.get("routes", [])))
-        where = "the host at %s of its Thunderbolt bus (id %s) is no node that reports that id" % (
-            s["bus_name"], s["unique_id"])
-        if silent:
-            checks.append(_check("thunderbolt-guest", OK, "%s; %s reports no ids and has a Thunderbolt route here "
-                                 "that carried traffic: taken to be that host" % (where, " or ".join(silent)),
-                                 node=s["node"]))
-        else:
-            checks.append(_check("thunderbolt-guest", WARN, "%s: it has not joined or its agent is down"
-                                 % where, node=s["node"]))
+        if silent and len(silent) < len(hosts):
+            # Each such node is one host, and stands in for one. It used to stand in for every host on the bus
+            # that nothing accounted for, so a machine cabled here whose agent was down went unreported as soon
+            # as a Mac was cabled here too. Which of the hosts is the Mac the facts do not say.
+            checks.append(_check("thunderbolt-guest", WARN, "%d hosts on its Thunderbolt bus are no nodes that "
+                                 "report their ids (%s); %s, which reports no ids and has a Thunderbolt route here "
+                                 "that carried traffic, can be %d of them: the other %d has not joined or its agent "
+                                 "is down" % (len(hosts), ", ".join("%s: id %s" % (s["bus_name"], s["unique_id"])
+                                                                    for s in hosts), " or ".join(silent),
+                                              len(silent), len(hosts) - len(silent)), node=node))
+            continue
+        for s in hosts:
+            where = "the host at %s of its Thunderbolt bus (id %s) is no node that reports that id" % (
+                s["bus_name"], s["unique_id"])
+            if silent:
+                checks.append(_check("thunderbolt-guest", OK, "%s; %s reports no ids and has a Thunderbolt route "
+                                     "here that carried traffic: taken to be that host" % (where, " or ".join(silent)),
+                                     node=node))
+            else:
+                checks.append(_check("thunderbolt-guest", WARN, "%s: it has not joined or its agent is down"
+                                     % where, node=node))
     return checks
 
 

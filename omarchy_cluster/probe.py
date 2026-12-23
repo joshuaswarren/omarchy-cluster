@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import threading
 import time
@@ -513,10 +514,30 @@ def links_path(out=None):
 
 
 def save_links(links, out=None):
+    """Write the links table, whole or not at all: to a file beside it, then
+    renamed over it. The table is read while a probe runs (the hub's page
+    asks for it every second, and plan, serve and check-links each read it
+    once), and a probe is run again just when links are failing. Written in
+    place, the file was empty from the moment it was opened until the dump
+    finished, and stayed cut short if the dump did not finish: ``load_links``
+    reads either as no table at all. A table that is a symlink is written
+    where it points, and one that exists keeps its permissions."""
     path = links_path(out)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(links, f, indent=2)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    target = os.path.realpath(path)
+    part = os.path.join(os.path.dirname(target), ".%s.%d.part" % (os.path.basename(target), os.getpid()))
+    try:
+        with open(part, "w") as f:  # made as the table itself would be: the reader may be another user's
+            json.dump(links, f, indent=2)
+        if os.path.exists(target):
+            shutil.copymode(target, part)
+        os.replace(part, target)
+    except BaseException:
+        try:
+            os.unlink(part)
+        except OSError:
+            pass
+        raise
     return path
 
 
