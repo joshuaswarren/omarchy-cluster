@@ -35,7 +35,8 @@ device:
 - Any device error, timeout or checksum mismatch switches the link to TCP:
   the same message is sent again on the socket, and the cable is used again
   only after a cool-off and a fresh SYNC plus a nonce probe that both ends
-  confirm. A device problem never raises to the caller.
+  confirm (at most ``max_resyncs`` such retries after the first bring-up). A
+  device problem never raises to the caller.
 - A fault on the TCP channel itself (peer gone, a wait that ran out half way
   through a frame, a head that fails its checks) ends the link with
   ``LinkError``: the position in the stream is then unknown, so nothing more
@@ -228,6 +229,9 @@ def pair_eligible(fa, fb):
             return {"eligible": False, "reason": "%s: %s" % (side, t.get("reason"))}
         sides.append(t.get("params") or {})
     for key in ("hopid", "e2e"):
+        for side, p in zip("ab", sides):
+            if p.get(key) is None:  # unknown is not "the same": an agent that cannot read it cannot vouch for it
+                return {"eligible": False, "reason": "%s: module parameter %s not reported" % (side, key)}
         if sides[0].get(key) != sides[1].get(key):
             return {"eligible": False, "reason": "%s differs (a: %s, b: %s); it must match on both peers"
                     % (key, sides[0].get(key), sides[1].get(key))}

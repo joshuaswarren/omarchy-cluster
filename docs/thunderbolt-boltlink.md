@@ -77,7 +77,7 @@ python -m omarchy_cluster.tbxdma_transport check --addr 10.0.0.2:8031 --tcp    #
 `check` prints the path it used (`tb_xdma` or `tcp`, with the reason), the echo throughput and five
 ping times. Compare the two runs: that comparison is the first measurement this pair will have. The
 backend is Python and copies each chunk in and out of the device's buffers, so do not assume it reaches
-the 16 to 18 Gbit/s upstream's C benchmark streams at.
+the 16 to 18 Gbit/s upstream's C benchmark streamed at between two M1 Pro.
 
 ## How the link stays safe
 
@@ -93,7 +93,7 @@ error both ends must run the module's SYNC handshake. So:
 - The receiver confirms the whole message on TCP. A message is delivered once, in order, or not at all.
 - **Any device error, timeout or checksum mismatch switches the link to TCP**, and the same message is
   sent again on the socket. The cable is tried again after a cool-off (30 s, doubling) with a fresh SYNC
-  and a nonce probe both ends confirm, three times at most per link.
+  and a nonce probe both ends confirm. After the first bring-up a link retries at most three times.
 - The probe carries a nonce agreed on the authenticated socket, so a cable that ends at some other
   machine is not trusted.
 - TCP keepalive probes (after 5 s idle, every 2 s, three tries) notice a host that vanished. Every

@@ -230,6 +230,10 @@ def test_a_pair_is_eligible_only_when_both_ends_agree():
     got = tbx.pair_eligible(facts_for(e2e=True), facts_for())
     assert not got["eligible"] and got["reason"].startswith("e2e differs (a: True, b: False)")
     assert tbx.pair_eligible(facts_for(hopid=11), facts_for())["reason"].startswith("hopid differs")
+    bare = {"transports": {"tb_xdma": {"available": True, "reason": "an agent that reports no parameters"}}}
+    assert tbx.pair_eligible(bare, bare) == {"eligible": False, "reason": "a: module parameter hopid not reported"}
+    got = tbx.pair_eligible(facts_for(), facts_for(e2e=None))
+    assert got == {"eligible": False, "reason": "b: module parameter e2e not reported"}
     got = tbx.pair_eligible(facts_for(rx_cached=False), facts_for())
     assert got["eligible"] and got["warning"].startswith("rx_cached=0 on a")
 
