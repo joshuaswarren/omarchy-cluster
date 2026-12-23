@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import os
 import re
 import struct
@@ -541,6 +542,32 @@ def order_ring_by_links(names, links, anchor=None, keep_last=None, anchor_at_end
     return best if best is not None else list(names)
 
 
+# How many node sets get their ring ordered for one stage count: as many as weigh about this many orders
+# (840 sets of four stages, 7 of seven) and never fewer than one. From eight stages up that is the one set
+# the planner always tried: nine stages weigh 8! orders for it, and beyond MAX_RING_ORDER_NAMES
+# order_ring_by_links takes the order as given.
+RING_ORDERS_PER_SIZE = 5040
+STAGE_SETS_PER_SIZE = 20000  # node sets looked at for one stage count: every set of a cluster of up to 16 nodes
+
+
+def stage_sets(ranks, caps, no_decode, n_stages):
+    """Candidate node sets for a pipeline of n_stages, the preferred first. Each is n_stages nodes that can
+    hold at least one layer, smallest first, with the set's largest decode-eligible node last (the decode
+    tail). `ranks` is sorted by total memory, smallest first.
+
+    The first candidate is the largest eligible node as the tail and the largest of the others before it. It
+    used to be the only one: when its ring could not close (a pair with no measured route, a link that
+    flapped) or one of its nodes was busy with something else, the planner moved on to more stages over the
+    same nodes and never looked at a set without them, so three nodes any two of which could hold the model
+    got no plan at all. The rest follow in the order that gives up the fewest large nodes: every set that
+    keeps the largest node before any that drops it, and so on down."""
+    usable = [n for n in reversed(ranks) if caps[n] >= 1]
+    for combo in itertools.combinations(usable, n_stages):
+        tail = next((n for n in combo if n not in no_decode), None)
+        if tail is not None:
+            yield [n for n in reversed(combo) if n != tail] + [tail]
+
+
 def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(), max_stages=None, _disk=True):
     """nodes: {name: facts}; links: links dict. Returns the plan dict. A node's layers are capped by its free memory and
     by the free space of its model volume (issue 81)."""
@@ -573,49 +600,44 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
         counts = [min(max_stages, len(ranks))]
     else:
         counts = list(range(1, len(ranks) + 1))  # whole on one node first; split only when none fits
+    caps = {n: cap(n) for n in ranks}
     for n_stages in counts:
-        chosen = None
         if n_stages == 1:
             # whole model: the eligible node with the most free memory that can hold every layer
-            for n in sorted((n for n in ranks if n not in no_decode),
-                            key=lambda n: -nodes[n]["memory_free_bytes"]):
-                if cap(n) >= L:
-                    chosen = [n]
-                    break
-            if chosen is None:
+            candidates = [[n] for n in sorted((n for n in ranks if n not in no_decode),
+                                              key=lambda n: -nodes[n]["memory_free_bytes"]) if caps[n] >= L][:1]
+        else:
+            candidates = stage_sets(ranks, caps, no_decode, n_stages)
+        # of the sets that hold the model, the first `budget` get their ring ordered (see RING_ORDERS_PER_SIZE)
+        ordered, budget = 0, max(1, RING_ORDERS_PER_SIZE // math.factorial(n_stages - 1))
+        for chosen in itertools.islice(candidates, STAGE_SETS_PER_SIZE):
+            if sum(caps[n] for n in chosen) < L:
                 continue
-        for tail in (reversed(ranks) if chosen is None else ()):
-            if tail in no_decode:
-                continue
-            prefix = [n for n in ranks if n != tail]
-            if len(prefix) >= n_stages - 1:
-                chosen = prefix[-(n_stages - 1):] + [tail] if n_stages > 1 else [tail]
+            if ordered >= budget:
                 break
-        if chosen is None:
-            continue
-        if n_stages > 1:
-            # link-aware stage order for the ring: the decode tail stays last and the
-            # free stages take the order whose closed cycle (last sends back to first)
-            # has the highest weakest hop, by measured Gb/s over the pinned routes
-            chosen = order_ring_by_links(chosen, links, anchor=chosen[-1], anchor_at_end=True)
-            if _closing_route(links, chosen) is None:
+            ordered += 1
+            if n_stages > 1:
+                # link-aware stage order for the ring: the decode tail stays last and the
+                # free stages take the order whose closed cycle (last sends back to first)
+                # has the highest weakest hop, by measured Gb/s over the pinned routes
+                chosen = order_ring_by_links(chosen, links, anchor=chosen[-1], anchor_at_end=True)
+                if _closing_route(links, chosen) is None:
+                    route_missing = True
+                    continue
+            stages = [{"node": n, "max_layers": min(caps[n], L - n_stages + 1)} for n in chosen]
+            boundaries = _boundaries(links, chosen, info)
+            if boundaries is None:
                 route_missing = True
                 continue
-        caps = {n: cap(n) for n in chosen}
-        if min(caps.values()) < 1 or sum(caps.values()) < L:
-            continue
-        stages = [{"node": n, "max_layers": min(caps[n], L - n_stages + 1)} for n in chosen]
-        boundaries = _boundaries(links, chosen, info)
-        if boundaries is None:
-            route_missing = True
-            continue
-        plan = {"mode": "pipeline" if n_stages > 1 else "replica",
-                "model": info["ref"], "layers": L, "ctx_tokens": ctx_tokens,
-                "kv_layers": info.get("kv_layers") or L,
-                "kv_bytes_per_token": kv_tok,
-                "decode_tail": stages[-1]["node"],
-                "stages": stages, "boundaries": boundaries}
-        break
+            plan = {"mode": "pipeline" if n_stages > 1 else "replica",
+                    "model": info["ref"], "layers": L, "ctx_tokens": ctx_tokens,
+                    "kv_layers": info.get("kv_layers") or L,
+                    "kv_bytes_per_token": kv_tok,
+                    "decode_tail": stages[-1]["node"],
+                    "stages": stages, "boundaries": boundaries}
+            break
+        if plan is not None:
+            break
     if plan is None and _disk and info.get("stream"):
         plan = plan_stream(nodes, links, info, ctx_tokens, no_decode, max_stages)
         if plan["mode"] != "none":

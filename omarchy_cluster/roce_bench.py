@@ -22,6 +22,7 @@ import errno
 import json
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -72,6 +73,39 @@ def _recv_exact(sock, buf):
         if n == 0:
             raise ConnectionError("peer closed TCP socket")
         got += n
+
+
+def watch_peer(sock, idle_s=15, interval_s=5, count=6):
+    """TCP keepalive on a hop's socket, so a peer whose machine is gone
+    (power, cable, kernel) ends a wait instead of holding it for ever. The
+    hop's socket has no timeout, because a rank may rightly wait a long time
+    for its neighbour's compute; without keepalive a ``recv`` from a machine
+    that vanished never returned. With it the kernel probes after ``idle_s``
+    quiet seconds, every ``interval_s``, and gives the connection up after
+    ``count`` unanswered probes: the blocked ``recv`` raises. A peer that is
+    alive and merely busy answers the probes from its kernel, so a long
+    compute costs nothing.
+
+    Not covered: a peer whose machine answers while its process has stopped,
+    and a send already in flight when the peer went, which ends when the
+    kernel's own retransmissions give up (about a quarter of an hour on Linux
+    defaults). Returns whether keepalive is on; an option this system does
+    not have is skipped."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        return False
+    idle = getattr(socket, "TCP_KEEPIDLE", None)
+    if idle is None:  # macOS calls it TCP_KEEPALIVE, which Python exports there only from 3.10
+        idle = getattr(socket, "TCP_KEEPALIVE", 0x10 if sys.platform == "darwin" else None)
+    for opt, value in ((idle, idle_s), (getattr(socket, "TCP_KEEPINTVL", None), interval_s),
+                       (getattr(socket, "TCP_KEEPCNT", None), count)):
+        if opt is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, int(value))
+            except OSError:
+                pass
+    return True
 
 
 def _send_all(sock, data):
@@ -148,6 +182,7 @@ class TcpTensorChannel:
     def __init__(self, sock, shim_for_reduce=None, ack=True):
         self.sock = sock
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        watch_peer(self.sock)
         try:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
@@ -601,7 +636,7 @@ def run_file_ring(role, host="0.0.0.0", port=19485, wires=2,
                     # the peers would time different files - refuse to send
                     if (int(ann.get("size") or 0) != file_bytes
                             or ann.get("sha256") != local_digest.hexdigest()):
-                        raise RoceUnavailable(
+                        raise roce_transport.RoceUnavailable(
                             "server announced size %s sha %s but this client "
                             "rebuilt size %d sha %s; refusing to send"
                             % (ann.get("size"), ann.get("sha256"),
