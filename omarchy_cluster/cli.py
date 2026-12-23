@@ -372,6 +372,7 @@ def cmd_probe(args):
 
 
 def links_table(links):
+    from . import tbxdma_transport
     lines = []
     for pair in links.get("pairs", []):
         lines.append("%s <-> %s" % (pair["a"], pair["b"]))
@@ -383,8 +384,14 @@ def links_table(links):
             lines.append("  rdma: %s (%s)" % ("eligible" if m.get("eligible") else "not available", m.get("reason")))
         t = pair.get("tb_xdma")
         if t:
-            lines.append("  tb_xdma: %s (%s)%s" % ("eligible" if t.get("eligible") else "not available",
-                                                   t.get("reason"), "; " + t["warning"] if t.get("warning") else ""))
+            cable = {True: "; cabled to each other", False: "; not cabled to each other"}.get(t.get("cabled"), "")
+            if t.get("cabled") is True and t.get("cable") != tbxdma_transport.BOTH_ENDS:
+                cable = "; cabled (%s)" % t.get("cable")  # one end's word: say whose
+            elif cable and t.get("a_device") and t.get("b_device"):
+                cable += " (%s, %s)" % (t["a_device"], t["b_device"])
+            lines.append("  tb_xdma: %s (%s)%s%s" % ("eligible" if t.get("eligible") else "not available",
+                                                     t.get("reason"), "; " + t["warning"] if t.get("warning") else "",
+                                                     cable))
         pinned = pair.get("pinned") or {}
         for r in pair["routes"]:
             is_pin = bool(pinned and (r["a_ip"], r["b_ip"]) == (pinned.get("a_ip"), pinned.get("b_ip")))
@@ -404,6 +411,22 @@ def links_table(links):
         if not pair["routes"]:
             lines.append("  (no routes)")
     return "\n".join(lines)
+
+
+def cmd_check_links(args):
+    """Hold the links the nodes report against links.json (link_discovery). Exit 2 when a check failed."""
+    from . import link_discovery
+    baseline = None
+    if args.baseline:
+        baseline = link_discovery.table(probe_mod.load_links(args.baseline))
+        if baseline is None:  # a baseline the user named must be read; without it nothing is held to it
+            sys.exit("--baseline %s: cannot read it as a links file" % args.baseline)
+    nodes = discover.discover_nodes(mdns_timeout=args.mdns_timeout)
+    report = link_discovery.check(nodes, probe_mod.load_links(args.links), baseline, strict=args.strict)
+    print(json.dumps(report, indent=2) if args.json else link_discovery.format_report(report))
+    if not report["ready"]:  # the same verdict the report carries, whichever way it was printed
+        sys.exit(2)
+    return report
 
 
 def rtt_str(r):
@@ -1506,6 +1529,16 @@ def main(argv=None):
                    help="bandwidth test length per direction (default 3)")
     p.add_argument("--out", default=None)
     p.set_defaults(fn=cmd_probe)
+
+    p = sub.add_parser("check-links", help="hold the links the nodes report (RDMA ports, Thunderbolt cables) "
+                       "against links.json; exit 2 when one is missing or dead")
+    p.add_argument("--links", default=None)
+    p.add_argument("--baseline", default=None, metavar="PATH",
+                   help="a links.json saved when the cluster was as built: its fast links must still carry traffic")
+    p.add_argument("--mdns-timeout", type=float, default=4.0)
+    p.add_argument("--json", action="store_true", help="print the report as JSON")
+    p.add_argument("--strict", action="store_true", help="count a warning as a failure")
+    p.set_defaults(fn=cmd_check_links)
 
     p = sub.add_parser("status", help="show nodes and pinned routes")
     p.add_argument("--links", default=None)

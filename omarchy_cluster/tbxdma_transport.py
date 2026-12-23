@@ -794,6 +794,69 @@ def device_peers(sys_class=SYS_CLASS, dev_dir=DEV_DIR):
     return out
 
 
+def bus_facts(sys_tb=SYS_TB, sys_class=SYS_CLASS, dev_dir=DEV_DIR):
+    """What a node reports of its Thunderbolt bus so that the cluster can tell
+    which two nodes share a cable: {"local_uuids", "peers" (hosts on the bus:
+    id, bus name, speed, lanes), "device_peers" ({"/dev/tb_xdmaN": the id its
+    cable ends at})}. Reads sysfs only. A node that is not Linux, or has no
+    Thunderbolt domain, reports all three empty."""
+    bus = thunderbolt(sys_tb)
+    keep = ("name", "unique_id", "rx_speed", "tx_speed", "rx_lanes", "tx_lanes")
+    return {"local_uuids": bus["local_uuids"], "peers": [{k: p.get(k) for k in keep} for p in bus["peers"]],
+            "device_peers": device_peers(sys_class, dev_dir)}
+
+
+def bus_of(facts):
+    """A node's reported bus with every field the shape it should have, or None when it reports none."""
+    bus = (facts or {}).get("thunderbolt")
+    if not isinstance(bus, dict):
+        return None
+    def listed(key):
+        return bus[key] if isinstance(bus.get(key), list) else []
+    ends = bus.get("device_peers")
+    return {"local_uuids": [u for u in listed("local_uuids") if isinstance(u, str) and u],
+            "peers": [p for p in listed("peers") if isinstance(p, dict) and isinstance(p.get("unique_id"), str)],
+            "device_peers": {dev: uid for dev, uid in (ends.items() if isinstance(ends, dict) else ())
+                             if isinstance(dev, str) and isinstance(uid, str)}}
+
+
+BOTH_ENDS = "each end's sysfs names the other"
+
+
+def pair_cable(fa, fb):
+    """Whether a Thunderbolt cable joins these two nodes, from both nodes'
+    facts: {"cabled": True, False or None, "reason", "a_sees_b", "b_sees_a",
+    "a_device", "b_device", "a_link", "b_link"}. An end "sees" the other when
+    a host on its bus carries one of the other's own router ids. None means
+    it cannot be told: an end reports no bus (macOS, no Thunderbolt domain,
+    or an agent older than this fact). The devices are the tb_xdma devices
+    sysfs places at the far end's id; the links are each end's bus entry for
+    the other (speed, lanes). Like ``choose_device`` this reads sysfs ids,
+    which are a hint: the handshake's nonce probe is what proves a cable."""
+    out = {"cabled": None, "reason": None, "a_sees_b": None, "b_sees_a": None, "a_device": None, "b_device": None,
+           "a_link": None, "b_link": None}
+    a, b = bus_of(fa), bus_of(fb)
+    silent = [side for side, bus in (("a", a), ("b", b)) if not bus or not bus["local_uuids"]]
+    if silent:
+        out["reason"] = "%s no Thunderbolt bus" % ("a and b report" if len(silent) == 2 else silent[0] + " reports")
+        return out
+    for side, mine, theirs in (("a", a, b), ("b", b, a)):
+        link = next((p for p in mine["peers"] if p.get("unique_id") in theirs["local_uuids"]), None)
+        out["%s_link" % side] = link
+        out["%s_device" % side] = next((dev for dev, uid in sorted(mine["device_peers"].items())
+                                       if uid in theirs["local_uuids"]), None)
+    out["a_sees_b"], out["b_sees_a"] = out["a_link"] is not None, out["b_link"] is not None
+    if out["a_sees_b"] and out["b_sees_a"]:
+        out.update(cabled=True, reason=BOTH_ENDS)
+    elif out["a_sees_b"] or out["b_sees_a"]:
+        seer, blind = ("a", "b") if out["a_sees_b"] else ("b", "a")
+        out.update(cabled=True, reason="only %s's sysfs names the other end: %s has not found it on its bus"
+                   % (seer, blind))
+    else:
+        out.update(cabled=False, reason="neither end's sysfs names the other")
+    return out
+
+
 def choose_device(peer_uuids, path=None, found=None, peers=None):
     """(path or None, why): the device to open for a peer whose own router
     ids are ``peer_uuids``. A path named by hand wins. Otherwise the device
