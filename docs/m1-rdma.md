@@ -7,9 +7,10 @@ builds on top. Every number here is measured, not estimated.
 The short version: Apple's native RDMA family is missing from M1 Ultra kernel
 caches, so a kext built on it cannot load there. We use a DriverKit driver with
 its own verbs library instead. It owns a ConnectX-5 Ex in a Thunderbolt 4 dock
-and speaks RoCEv2 to a ConnectX-7 peer over a direct cable. On that link we run
-verified RDMA WRITE at about 9.4 Gbit/s, and omarchy-cluster runs tensor
-collectives over it with a transparent TCP fallback.
+and speaks RoCEv2 to a ConnectX-7 peer over a direct cable. With driver 0.606 one
+run reached 22.5 Gbit/s into the Mac, one run 13.8 Gbit/s out of it, and a 16 KiB
+allreduce over both machines took 34 to 38 µs (older drivers: about 9.4 Gbit/s).
+omarchy-cluster runs tensor collectives over the link with a transparent TCP fallback.
 
 ## Why Apple's native path is absent on M1
 

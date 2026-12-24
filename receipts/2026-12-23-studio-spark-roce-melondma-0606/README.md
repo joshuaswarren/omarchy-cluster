@@ -16,7 +16,7 @@ did not start, so nothing here has been repeated. No inference was run.
 No single run gave all four best figures. The TCP column is `roce_bench --mode tcp` from the other receipt, four runs at
 two MTUs.
 
-- **The gain is in small messages.** A 16 KiB allreduce was 6 to 11 times faster than over TCP. Tensor parallelism
+- **The gain is in small messages.** A 16 KiB allreduce was 6 to 12 times faster than over TCP. Tensor parallelism
   does two for each layer and token.
 - **For bulk data RoCE is a little faster into the Mac, and not clearly faster out of it.** The two runs out of the Mac lie
   on both sides of TCP.
@@ -57,7 +57,7 @@ Gb/s. `bidir` is the sum of both directions; the allreduce rate is the size of t
 
 ## Do not use the `tcp` arm of these files
 
-It shows 0.08 to 0.09 Gb/s from 64 KiB up. While MelonDMA has the card, the cable has no TCP interface, so that arm took another
+It shows 0.08 to 0.09 Gb/s in each direction from 64 KiB up. While MelonDMA has the card, the cable has no TCP interface, so that arm took another
 route between the machines. The TCP column above is from the cable.
 
 That matters for a launch too: `--transport auto` falls back to that other route when RoCE does not come up, without an
