@@ -583,10 +583,19 @@ def order_ring_by_links(names, links, anchor=None, keep_last=None, anchor_at_end
         return list(names)
     fixed_first = None if anchor_at_end else anchor
     fixed_last = keep_last or (anchor if anchor_at_end else None)
+    rates = {}
+
+    def rate(a, b):
+        # The planner uses the same measured bidirectional floor in either direction.
+        # Resolve a pin only once for this search, not once per candidate cycle.
+        if (a, b) not in rates:
+            rates[a, b] = rates[b, a] = pair_weight(links, a, b)[0]
+        return rates[a, b]
+
     best, best_key = None, None
     for perm in itertools.permutations(middle):  # list order: the first of equal orders wins
         order = ([fixed_first] if fixed_first else []) + list(perm) + ([fixed_last] if fixed_last else [])
-        hops = ring_hops(links, order)
+        hops = [rate(a, b) for a, b in zip(order, order[1:] + order[:1])]
         key = (min(hops), math.fsum(hops))
         if best is None or key > best_key:
             best, best_key = order, key
