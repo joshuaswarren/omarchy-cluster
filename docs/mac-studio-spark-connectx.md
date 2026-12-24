@@ -99,6 +99,20 @@ To repeat the other two runs in each direction, use `-P 16` in place of `-P 8`. 
 
 Each rate comes from the receiver. Each retransmit count comes from the sender of that run. All three pings came back in each direction. The 100 Gb/s Ethernet link rate is not the TCP rate through the Thunderbolt tunnel. The fastest run to the Mac had 13,817 retransmits. We measured TCP, not RDMA or distributed inference.
 
+### Remeasured on 2026-12-23
+
+Same hardware, 8 streams, 10 s, receiver rate, two runs each
+([receipt](../receipts/2026-12-23-studio-spark-cable-tcp-baseline/README.md)):
+
+| MTU | Mac to Spark (Gb/s) | Spark to Mac (Gb/s) |
+| --- | ---: | ---: |
+| 1500 | 11.79, 11.83 | 20.83, 20.84 |
+| 2034 | 12.12, 12.01 | 21.69, 21.68 |
+
+`networksetup -listvalidMTUrange en24` gives 1280 to 2034 for this card, so 9000 cannot be set on the Mac. The Spark
+port received 1.79 million pause frames from the Mac across these runs and sent none. We did not find what moved the rate into the Mac
+from 15 to 21 Gb/s since the first test.
+
 ## Why this test used TCP
 
 [Apple's RDMA over Thunderbolt](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt) links Thunderbolt 5 Macs. It does not provide RoCE on this card.
