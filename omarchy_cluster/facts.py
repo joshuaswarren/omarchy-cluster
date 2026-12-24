@@ -367,7 +367,8 @@ def _mac_interfaces():
         if m:
             info["ips"].append({"ip": m.group(1), "prefix": _prefix_from_netmask_hex(m.group(2))})
             continue
-        m = re.search(r"media: \S+ \((\d+)(\S*)base", line) or re.search(r"media: (\d+)(\S*)base", line)
+        # "10Gbase-T" but "2500Base-T" and "100GBase-CR4": Apple spells it both ways (xnu bsd/net/if_media.h)
+        m = re.search(r"media: (?:\S+ \()?(\d+)(\S*)base", line, re.I)
         if m and info["speed_mbps"] is None:
             mult = 1000 if "g" in (m.group(2) or "").lower() else 1
             info["speed_mbps"] = int(m.group(1)) * mult
