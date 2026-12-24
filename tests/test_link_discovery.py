@@ -371,6 +371,26 @@ def test_a_dead_100gbe_cable_fails_the_check_though_the_pair_still_works_over_th
                                               "12.30)"]
 
 
+@pytest.mark.parametrize("node", BOLT)
+def test_a_pinned_address_on_a_different_thunderbolt_interface_does_not_close_a_ring(cluster, node):
+    _, links = cluster.probe()
+    trio = ("m2max", "m5", "studio")
+    assert status(ld.check({n: v for n, v in cluster.discover().items() if n in trio}, links), "ring") == [ld.OK]
+
+    def move_address(base):
+        source = next(i for i in base[node]["interfaces"] if i["name"] == "thunderbolt0")
+        base[node]["interfaces"].append(dict(source, name="tb-other", ips=source["ips"]))
+        source["ips"] = []
+
+    cluster.edit(move_address)
+    report = ld.check({n: v for n, v in cluster.discover().items() if n in trio}, links)
+    assert status(report, "drift", BOLT) == [ld.FAIL]
+    assert "no longer on thunderbolt0" in detail(report, "drift", BOLT)[0]
+    assert status(report, "connected") == [ld.OK]
+    assert status(report, "ring") == [ld.WARN]
+    assert not report["ready"]
+
+
 def test_a_pulled_thunderbolt_cable_leaves_no_trace_in_the_facts_and_only_drift_and_the_baseline_show_it(cluster):
     baseline = cluster.probe()[1]
     cluster.unplug("tb-m5-m2max")
@@ -745,5 +765,5 @@ def test_a_pair_of_nodes_gets_connected_but_no_ring_check():
              "rtt_tcp_ms": 0.2, "eligible_for_decode": True}
     links = {"generated": "by hand", "pairs": [
         {"a": "big", "b": "lap", "routes": [route], "pinned": probe.pin_pair([route])}]}
-    checks = ld._cluster_checks({"big": {"interfaces": []}, "lap": {"interfaces": []}}, links)
+    checks = ld._cluster_checks({"big": {"interfaces": []}, "lap": {"interfaces": []}}, links, [])
     assert [(c["check"], c["status"]) for c in checks] == [("connected", "ok")]

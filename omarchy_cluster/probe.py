@@ -510,10 +510,12 @@ def pin_pair(routes):
 
 
 def current_pin(pair, *, allow_pin_only=False):
-    """Require a measured two-way route, resolving the pin against the candidate rows.
+    """Require a measured two-way route from a successful probe of the pair.
 
     Placement can explicitly opt into legacy tables that carry only the pin.
     """
+    if pair.get("error"):
+        return None
     stored, routes = pair.get("pinned"), pair.get("routes", [])
     if not routes and not allow_pin_only:
         return None
