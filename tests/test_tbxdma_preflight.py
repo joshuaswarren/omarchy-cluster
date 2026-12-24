@@ -585,3 +585,28 @@ def test_pair_and_run_over_loopback_tcp_report_not_ready_without_a_cable(monkeyp
     assert json.loads((receipt / "verdict.json").read_text())["measured"] is False
     with pytest.raises(SystemExit, match="written once"):
         against_a_server(["run", "--receipt", str(receipt)])
+
+
+def test_a_node_that_cannot_read_its_load_omits_the_check_instead_of_guessing(tmp_path, monkeypatch):
+    """`load` never fails, and it does not invent a reading: with getloadavg
+    erroring there is no `load` row at all and the node is still ready."""
+    bus = tbx.thunderbolt(tb_sysfs(tmp_path, peers=[("0-3", THERE)]))
+
+    def broken():
+        raise OSError("getloadavg unavailable")
+
+    monkeypatch.setattr(pf.os, "getloadavg", broken)
+    checks = pf.local_checks(found=found(), bus=bus, peers={"/dev/tb_xdma0": THERE}, token_present=True,
+                             system="Linux")
+    assert "load" not in status(checks) and pf.ready(checks)
+
+
+def test_a_control_channel_socket_that_says_nothing_is_reported_as_no_tcp():
+    closed = socket.socket()
+    closed.close()
+    assert pf.socket_facts(closed) == {"tcp": False}
+    unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        assert pf.socket_facts(unix) == {"tcp": False}
+    finally:
+        unix.close()
