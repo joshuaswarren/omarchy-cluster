@@ -81,6 +81,9 @@ ranks say so in their `rankN.log`:
 
 `local` is the machine whose log it is and `peer` the one at the other end. `ready` is an end that
 found nothing wrong. With `roce` the ranks end instead, and the error has the same two reasons.
+When only one rank of a hop was started with `roce`, the other ends too, whatever it was started
+with: `the other rank requires RoCEv2, and it did not come up` for `auto`, `peer required roce
+while local forced tcp` for `tcp`.
 
 | Reason | What it means |
 |---|---|

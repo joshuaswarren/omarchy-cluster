@@ -874,6 +874,10 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
         if transport == "roce":
             sock.close()
             raise roce_transport.RoceUnavailable("RoCEv2 setup failed (%s)" % why)
+        if peer.get("mode") == "roce":  # that rank has ended: its end of this socket is closed
+            sock.close()
+            raise roce_transport.RoceUnavailable(
+                "the other rank requires RoCEv2, and it did not come up (%s)" % why)
         print("this hop runs over TCP, not RoCEv2 (%s)" % why, flush=True)
         sock.settimeout(None)
         tcp_ch = roce_bench.TcpTensorChannel(
