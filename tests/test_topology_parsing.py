@@ -138,7 +138,7 @@ class TestThreeMacRing:
     def test_a_pair_the_cable_cannot_tell_is_not_pinned(self):
         one_way = pair("big", "lap", carries=False)
         assert one_way["pinned"] is None  # no measured direction back: never pinned
-        assert pair("big", "lap")["pinned"] == probe.pin_pair([one_way["routes"][0]]) or True
+        assert pair("big", "lap")["pinned"] is not None  # the pair that works both ways is
 
     def test_the_link_is_named_in_plain_words(self):
         cable = {"thunderbolt": True}
