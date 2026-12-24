@@ -628,6 +628,31 @@ def test_a_stale_table_does_not_speak_for_what_the_nodes_report_now(cluster):
         "must match on both peers): probe again"]
 
 
+def test_a_middle_nodes_other_usable_cable_cannot_carry_this_pair(cluster):
+    _, measured = cluster.probe()
+
+    def only_the_other_end_is_usable(base):
+        middle = base["m5"]
+        middle["thunderbolt"]["device_peers"]["/dev/tb_xdma1"] = ID["studio"]
+        middle["transports"]["tb_xdma"]["devices"] = ["/dev/tb_xdma1"]  # /dev/tb_xdma0 still exists but is unusable
+
+    cluster.edit(only_the_other_end_is_usable)
+    nodes = cluster.discover()
+    a, b = (nodes[n]["facts"] for n in BOLT)
+    tb = probe.pair_transports(a, b)["tb_xdma"]
+    assert tb["cabled"] is True and tb["b_device"] == "/dev/tb_xdma0"
+    assert tb["eligible"] is False and "only to other hosts" in tb["reason"]
+    now = ld.check(nodes, measured)
+    summary = next(p for p in now["pairs"] if (p["a"], p["b"]) == BOLT)
+    assert summary["bulk"] == "tcp"
+    assert any("only to other hosts" in line for line in detail(now, "drift", BOLT))
+    assert "the pair stays on TCP" in detail(now, "boltlink", BOLT)[0]
+
+    # A device with no observed endpoint remains for the live handshake to decide.
+    b["thunderbolt"]["device_peers"].pop("/dev/tb_xdma1")
+    assert probe.pair_transports(a, b)["tb_xdma"]["eligible"] is True
+
+
 # ---- the command ----
 
 def test_check_links_prints_the_report_and_exits_2_when_a_link_is_gone(cluster, tmp_path, capsys):

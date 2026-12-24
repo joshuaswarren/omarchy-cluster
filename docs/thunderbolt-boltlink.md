@@ -70,12 +70,14 @@ omarchy-cluster probe                               # from either: prints a tb_x
 peer running it`, or `no read/write access to /dev/tb_xdma0`. `probe` marks a pair eligible only when
 both ends report a usable device and the same `hopid` and `e2e`, and warns when either has `rx_cached=0`.
 
-Eligible is each node's own state. With more than two Linux Macs, two that each hold a device need not
+Eligibility starts from each node's own state. With more than two Linux Macs, two that each hold a device need not
 be cabled to each other, so each agent also reports its Thunderbolt bus (its own router ids, the hosts
 on the bus, which device ends at which host) and `probe` adds `cabled to each other` or `not cabled to
 each other` to the pair's line, with the device on each end. It says neither when an end reports no bus.
 `omarchy-cluster check-links` ([command reference](cli.md)) then says, for each pair a cable joins,
 whether `tb_xdma` can use it and why not, and whether the cluster still has the links it was built with.
+When all usable devices on one end are known to lead to other hosts, that cable cannot carry this pair.
+An unknown device endpoint is still left to the live handshake.
 
 ### A machine with two cables: one network per cable
 

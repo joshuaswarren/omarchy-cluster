@@ -435,10 +435,11 @@ def _rdma_checks(pair):
     return checks
 
 
-def _boltlink_check(pair, cable, fa, fb):
+def _boltlink_check(pair, cable, fa, fb, *, eligible=None):
     """The cable and the module as the two nodes report them now. What the table recorded of either when it
     was measured is the drift check's to compare."""
-    tb, names = tbx.pair_eligible(fa, fb), (pair["a"], pair["b"])
+    tb = tbx.pair_eligible(fa, fb) if eligible is None else eligible
+    names = (pair["a"], pair["b"])
     ends = " (%s on %s, %s on %s)" % (cable["a_device"], names[0], cable["b_device"], names[1]) \
         if cable["a_device"] and cable["b_device"] else ""
     one_sided = cable["cabled"] and not (cable["a_sees_b"] and cable["b_sees_a"])
@@ -603,12 +604,18 @@ def _pair_checks(facts, links):
                     ": only Wi-Fi or overlay routes carried traffic" if slow else ""), pair=(pair["a"], pair["b"])))
             checks += _direct_checks(pair, fa, fb, cable)
             checks += _rdma_checks(pair)
-            checks += [c for c in (_boltlink_check(pair, cable, fa, fb), _control_check(pair)) if c]
+            eligible = tbx.pair_eligible(fa, fb)
+            # Fresh facts can rule out a stored carrier, but do not certify a
+            # new one. Keep the original row for the drift comparison.
+            live_pair = pair
+            if not eligible["eligible"] or cable["cabled"] is False:
+                live_pair = dict(pair, tb_xdma={"eligible": False})
+            checks += [c for c in (_boltlink_check(pair, cable, fa, fb, eligible=eligible), _control_check(live_pair)) if c]
             checks += _drift_checks(pair, fa, fb, cable)
             summary.append({"a": pair["a"], "b": pair["b"], "cabled": cable["cabled"],
                             "pinned": None if not pin else {
                                 "media": pin.get("media"), "a_iface": pin.get("a_iface"), "b_iface": pin.get("b_iface"),
-                                "gbps": probe.measured_gbps(pin)}, **carriers(pair)})
+                                "gbps": probe.measured_gbps(pin)}, **carriers(live_pair)})
     return checks, summary
 
 

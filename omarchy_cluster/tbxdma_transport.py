@@ -285,17 +285,24 @@ def detect(sys_class=SYS_CLASS, sys_params=SYS_PARAMS, dev_dir=DEV_DIR, system=N
 
 
 def pair_eligible(fa, fb):
-    """Whether tb_xdma could carry this pair, from both nodes' facts: both
-    report a usable device and the module parameters that must match do.
-    Two nodes that each have a link are not thereby cabled to each other;
-    ``Link.handshake`` proves that with a nonce sent over the cable."""
+    """Whether both nodes have usable tb_xdma devices with matching parameters.
+    For a known cable, rule it out if an end's usable devices are all known
+    to lead elsewhere. Unknown endpoints still need ``Link.handshake``."""
     sides = []
-    for side, f in (("a", fa), ("b", fb)):
+    cabled = pair_cable(fa, fb)["cabled"]
+    for side, f, peer in (("a", fa, fb), ("b", fb, fa)):
         t = (f or {}).get("transports", {}).get("tb_xdma")
         if t is None:
             return {"eligible": False, "reason": "%s: agent does not report tb_xdma" % side}
         if not t.get("available"):
             return {"eligible": False, "reason": "%s: %s" % (side, t.get("reason"))}
+        devices = t.get("devices")
+        if cabled is True and isinstance(devices, list) and devices:
+            mine, theirs = bus_of(f), bus_of(peer)
+            if mine and theirs and theirs["local_uuids"]:
+                ends = [mine["device_peers"].get(d) if isinstance(d, str) else None for d in devices]
+                if all(ends) and not set(ends).intersection(theirs["local_uuids"]):
+                    return {"eligible": False, "reason": "%s: usable tb_xdma devices lead only to other hosts" % side}
         sides.append(t.get("params") or {})
     for key in ("hopid", "e2e"):
         for side, p in zip("ab", sides):

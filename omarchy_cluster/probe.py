@@ -527,10 +527,10 @@ def mcdma_pair(fa, fb):
 
 def pair_transports(fa, fb):
     """Per-pair transport eligibility recorded in links.json. Route choice is unchanged (TCP):
-    these say what could carry the pair, not what does. tb_xdma eligibility is each node's own
-    state (a usable device, matching parameters); "cabled" adds whether the two are cabled to
-    each other, by the Thunderbolt ids both report (True, False, or None when an end reports
-    no bus), and which device on each end sysfs places at the other."""
+    these say what could carry the pair, not what does. tb_xdma eligibility uses usable devices
+    and matching parameters, and excludes known cables whose usable devices lead elsewhere.
+    "cabled" adds whether the two are cabled to each other (True, False, or None when an end
+    reports no bus), and which device on each end sysfs places at the other."""
     from . import tbxdma_transport
     tb = tbxdma_transport.pair_eligible(fa, fb)
     cable = tbxdma_transport.pair_cable(fa, fb)
