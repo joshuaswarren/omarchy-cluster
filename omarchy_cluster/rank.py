@@ -1720,7 +1720,8 @@ def main(argv=None):
                     default=int(os.environ.get("OMARCHY_DIST_PORT", "19490")))
     ap.add_argument("--roce-local-ip", default=os.environ.get("OMARCHY_ROCE_LOCAL_IP"))
     ap.add_argument("--roce-gid-index", type=int, default=None)
-    ap.add_argument("--roce-mtu", type=int, default=1024)
+    ap.add_argument("--roce-mtu", type=int, default=int(os.environ.get("OMARCHY_ROCE_MTU", "1024")),
+                    help="path MTU to ask for; a hop uses the smaller of what its two ends ask for")
     ap.add_argument("--roce-max-bytes", type=int, default=16 << 20)
     ap.add_argument("--parallel", choices=("pipeline", "tensor"),
                     default=os.environ.get("OMARCHY_RANK_PARALLEL", "pipeline"),

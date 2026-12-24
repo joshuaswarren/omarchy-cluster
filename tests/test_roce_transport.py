@@ -1262,7 +1262,7 @@ def test_roce_bench_ab_loopback_fakeshim_and_tcp():
     def run_cli():
         try:
             out["rep"] = roce_bench.run_ab(
-                "client", host="127.0.0.1", port=base_port,
+                "client", host="127.0.0.1", port=base_port, path_mtu=4096,
                 sizes=(256, 1024), shim_loader=lambda: s_cli)
         except BaseException as e:
             cli_err.append(e)
@@ -1282,6 +1282,9 @@ def test_roce_bench_ab_loopback_fakeshim_and_tcp():
                 assert rep[tr][sz][m]["ok"] is True
     table = roce_bench.format_ab_table(rep)
     assert "ring_allreduce_f32" in table and "PASS" in table
+    # the server asked for 1024, so that is what the link used, whatever this end asked for
+    assert (rep["path_mtu"], rep["path_mtu_used"], rep["tcp_path"]["peer"]) == (4096, 1024, "127.0.0.1")
+    assert "RoCEv2 path MTU 1024 (asked for 4096). TCP: 127.0.0.1 -> 127.0.0.1" in table
 
 
 def test_roce_bench_tcp_only_runs_without_a_shim(monkeypatch):

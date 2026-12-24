@@ -509,8 +509,11 @@ def run_ab(role, host="127.0.0.1", port=19485, local_ip=None, gid_index=None,
         tcp_ch = TcpTensorChannel(data, shim_for_reduce=shim)
         roce_res = _measure_transport("roce", role, ctrl, roce_ch, sizes, True)
         tcp_res = _measure_transport("tcp", role, ctrl, tcp_ch, sizes, False)
+        used = roce_transport.shared_mtu_enum(path_mtu, peer_info.get("path_mtu"))
         return {"roce": roce_res, "tcp": tcp_res, "sizes": list(sizes),
-                "path_mtu": path_mtu}
+                "path_mtu": path_mtu,  # what this end asked for
+                "path_mtu_used": next(size for size, code in roce_transport.MTU_ENUM.items() if code == used),
+                "tcp_path": _tcp_path(data)}
     finally:
         for s in (ctrl, data, srv_ctrl, srv_data):
             if s is not None:
@@ -808,6 +811,9 @@ def format_ab_table(report):
                 % (label, metric, r["p50_us"], t["p50_us"], lat_x,
                    r[bw_key], t[bw_key], bw_x, ok)
             )
+    path = report.get("tcp_path") or {}
+    lines += ["", "RoCEv2 path MTU %s (asked for %s). TCP: %s -> %s, MSS %s"
+              % (report.get("path_mtu_used"), report.get("path_mtu"), path.get("local"), path.get("peer"), path.get("mss"))]
     return "\n".join(lines)
 
 
