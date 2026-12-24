@@ -237,12 +237,14 @@ python3 -m omarchy_cluster.melon_pair serve pair.json --model <MODEL> --split 32
   because the cable has no TCP interface while the driver has the card.
 - **For a larger path MTU set `"path_mtu": 4096`.** Both ranks and both ends of the bench then ask for it. The Linux port
   needs an MTU of 4192 or more, and the driver 0.606.
-- `plan` also prints the `roce_bench` command for each end. Its report now has `path_mtu_used`, what the two ends agreed
+- `plan` also prints the `roce_bench` command for each end. Run it once before the first model: `check` looks at each end
+  by itself, and does not connect the two or send data over the cable. The report of the bench now has `path_mtu_used`, what the two ends agreed
   on, and `tcp_path`, the route of the TCP arm.
 - Arguments after `--` go to `omarchy-cluster serve`.
 
 This was tested without the machines: the commands go through the parsers of `serve`, `rank` and `roce_bench`, and two
-ranks meet over a pretend device (`tests/test_melon_pair.py`). It has not run on the pair.
+ranks meet over a pretend device, also with a fault at either end or a link lost in a run (`tests/test_melon_pair.py`,
+`tests/test_melon_pair_fallback.py`). It has not run on the pair.
 
 ## What omarchy-cluster builds on top
 
