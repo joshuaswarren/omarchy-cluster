@@ -95,6 +95,21 @@ def test_an_exact_stage_count_looks_past_its_first_set_too():
     assert got == [] and "pinned route" in why  # three stages need every pair of the three
 
 
+def test_an_explicit_stage_count_cannot_exceed_the_number_of_layers():
+    info = dict(INFO, layers=2, kv_layers=2, weights_bytes=20 * GB)
+    lk = links(ROUTED)
+    assert stages(THREE, lk, info, max_stages=2)[0] == ["m2", "studio"]
+    chosen, reason = stages(THREE, lk, info, max_stages=3)
+    assert not chosen and "2 layers" in reason
+
+
+def test_pipeline_table_labels_the_decode_tail_as_rank_zero():
+    plan = planner.plan_placement(THREE, links(ROUTED), INFO, max_stages=3)
+    rows = [line.split()[:3] for line in planner.plan_table(plan).splitlines() if line.startswith("  rank ")]
+    assert rows == [["rank", str(rank), stage["node"]] for rank, stage in enumerate(reversed(plan["stages"]))]
+    assert rows[0][2] == plan["decode_tail"]
+
+
 def test_the_reason_names_what_is_missing():
     assert stages(THREE, links({}))[1] == "no feasible plan: a boundary lacks a measured pinned route"
     small = {name: node(64, 20) for name in THREE}

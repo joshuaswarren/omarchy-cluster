@@ -642,6 +642,8 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
     ranks.sort(key=lambda n: nodes[n]["memory_total_bytes"])
 
     L = info["layers"]
+    if max_stages and max_stages > L:
+        return {"mode": "none", "reason": f"no feasible plan: {max_stages} stages for {L} layers (one layer per stage minimum)"}
     plan = None
     route_missing = False  # a candidate had the memory but a boundary had no pinned route
     if not decode_possible:
@@ -650,7 +652,7 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
         # exact request (e.g. --stages 2): use the requested stage count.
         counts = [min(max_stages, len(ranks))]
     else:
-        counts = list(range(1, len(ranks) + 1))  # whole on one node first; split only when none fits
+        counts = range(1, min(len(ranks), L) + 1)  # each rank needs a layer; try one first
     caps = {n: cap(n) for n in ranks}
     for n_stages in counts:
         if n_stages == 1:
@@ -838,7 +840,9 @@ def plan_table(plan):
              "%s: %s (%d layers%s, KV %.1f KB/token)"
              % (plan["mode"].upper(), plan["model"], plan["layers"], held,
                 plan["kv_bytes_per_token"] / 1024)]
-    for i, s in enumerate(plan["stages"]):
+    # Placement stores pipeline stages in model order; serve runs the decode tail as rank 0.
+    ranks = reversed(plan["stages"]) if plan["mode"] == "pipeline" else plan["stages"]
+    for i, s in enumerate(ranks):
         lines.append("  rank %d  %-16s fits up to %d layers%s"
                      % (i, s["node"], s["max_layers"],
                         "  (engine; samples, runs the last layers)" if i == 0 else ""))
