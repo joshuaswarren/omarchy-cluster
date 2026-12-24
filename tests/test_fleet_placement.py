@@ -119,6 +119,22 @@ def test_a_third_cable_puts_every_hop_on_thunderbolt_and_any_one_cable_out_puts_
     assert hops(plan, now) == {**dict.fromkeys(RING, THUNDERBOLT_GBPS), out: LAN_GBPS}
 
 
+@pytest.mark.parametrize("with_routes", [True, False])
+def test_a_failed_pair_cannot_close_the_three_node_ring_even_with_a_stored_pin(with_routes):
+    nodes, links = fleet(RING, LAPTOPS)
+    info = lab_model(180)
+    assert planner.plan_placement(nodes, links, info, max_stages=3)["mode"] == "pipeline"
+
+    pair = next(p for p in links["pairs"] if (p["a"], p["b"]) == CLOSING)
+    pair["error"] = "probe failed"
+    if not with_routes:
+        pair.pop("routes")
+    assert planner.pinned_route(links, *CLOSING) is None
+    assert planner.plan_placement(nodes, links, info, max_stages=3) == {
+        "mode": "none", "reason": "no feasible plan: a boundary lacks a measured pinned route"}
+    assert planner.plan_placement(nodes, links, lab_model(150), max_stages=2)["mode"] == "pipeline"
+
+
 def test_the_laptops_alone_with_one_off_hold_what_the_other_two_have_memory_for():
     nodes, links = fleet(ROW, LAPTOPS)
     for off, holds_150 in (("m1max", ["m2max", "m5"]), ("m2max", []), ("m5", [])):
