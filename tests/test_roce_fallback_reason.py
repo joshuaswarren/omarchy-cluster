@@ -94,7 +94,7 @@ def test_an_error_without_a_text_is_not_reported_as_ready(monkeypatch, capsys):
     assert sorted(LINE.findall(capsys.readouterr().out)) == [("OSError()", "ready"), ("ready", "OSError()")]
 
 
-@pytest.mark.parametrize("out", itertools.product((False, True), repeat=2))
+@pytest.mark.parametrize("out", list(itertools.product((False, True), repeat=2)))
 def test_in_a_pipeline_only_the_two_ranks_of_the_hop_that_lost_its_cable_say_so(capsys, out):
     cables = {(0, 1): Cable(), (1, 2): Cable()}
     for cable, pulled in zip(cables.values(), out):

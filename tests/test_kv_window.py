@@ -341,6 +341,12 @@ class TestW71Regressions:
             with pytest.raises(KeyError):
                 window.read(name)
 
+    # fork is required here (nested-function Process targets are not
+    # picklable under spawn), and the pytest process always carries
+    # threads, so CPython's fork-in-multithreaded-process notice is
+    # expected every run; the probe is exactly what it was written for.
+    @pytest.mark.filterwarnings(
+        "ignore:This process.*is multi-threaded:DeprecationWarning")
     def test_republish_never_hides_the_value(self, tmp_path):
         """w71's probe, process-honest: one WRITER process republishing while
         two READER processes on their own mappings hammer the slot. The
