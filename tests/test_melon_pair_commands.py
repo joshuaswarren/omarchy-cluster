@@ -208,6 +208,16 @@ def test_the_two_ends_cannot_share_an_address(field):
     assert str(e.value) == "%s is %r on both ends" % (field, raw["linux"][field])
 
 
+@pytest.mark.parametrize("side", ["mac", "linux"])
+@pytest.mark.parametrize("cable_end", ["mac", "linux"])
+def test_no_lan_address_is_an_end_of_the_cable(side, cable_end):
+    raw = copy.deepcopy(PAIR)
+    raw[side]["lan_ip"] = raw[cable_end]["roce_ip"]
+    with pytest.raises(ValueError) as e:
+        melon_pair.validate(raw)
+    assert str(e.value).startswith("%s.lan_ip: %r is on the RoCE cable" % (side, raw[cable_end]["roce_ip"]))
+
+
 @pytest.fixture
 def pair_file(tmp_path):
     path = tmp_path / "pair.json"
