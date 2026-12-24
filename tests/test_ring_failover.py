@@ -126,6 +126,23 @@ def test_a_table_from_before_a_cable_went_is_called_out_for_its_pair_alone(ring,
         lost = pair == PAIR_OF[cable]
         assert rides(ring, pin) == (None if lost else CABLE_OF[pair])
         assert status(ring, links, "drift", pair=pair) == ([ld.FAIL, ld.WARN] if lost else [])
+    assert status(ring, links, "connected") == [ld.OK]  # the two other pins still join all three
+    assert status(ring, links, "ring") == [ld.WARN]
+    assert status(ring, ring.probe(), "ring") == [ld.OK]  # a fresh probe proves the LAN fallback
+
+
+@pytest.mark.parametrize("fault", ["missing addresses", "failed probe"])
+def test_two_unusable_pins_cannot_claim_the_cluster_is_connected(ring, fault):
+    links = ring.probe()
+    if fault == "missing addresses":
+        ring.out.update(("big-mid", "mid-lap"))
+    else:
+        for pair in links["pairs"]:
+            if "mid" in (pair["a"], pair["b"]):
+                pair["error"] = "probe failed after the pin was saved"
+    assert status(ring, links, "connected") == [ld.FAIL]
+    assert status(ring, links, "ring") == []
+    assert status(ring, ring.probe(), "connected") == [ld.OK]
 
 
 # -- all cables in one network, as the machines address them by themselves --
