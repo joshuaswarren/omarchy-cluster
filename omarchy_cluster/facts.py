@@ -250,6 +250,18 @@ def _linux_thunderbolt(name, net_root="/sys/class/net"):
     return os.path.basename(bus) == "thunderbolt"
 
 
+def _linux_tb_peer(name, net_root="/sys/class/net"):
+    """The Thunderbolt bus device a thunderbolt-net interface sits on ("2-1": the entry of the machine at the
+    other end of that cable in ``thunderbolt_bus()["peers"]``), or None when sysfs does not say. The interface's
+    device is a service of that bus device ("2-1.0" under "2-1"); it is what ties an interface, and so its
+    addresses, to one cable on a machine that has several."""
+    service = os.path.realpath(os.path.join(net_root, name, "device"))
+    if os.path.basename(os.path.realpath(os.path.join(service, "subsystem"))) != "thunderbolt":
+        return None
+    port = os.path.basename(os.path.dirname(service))
+    return port if port and os.path.basename(service).startswith(port + ".") else None
+
+
 def _read_text(path):
     """File content, or "" when it cannot be read (empty GID slots raise OSError)."""
     try:
@@ -314,6 +326,9 @@ def _linux_interfaces():
             "thunderbolt": _linux_thunderbolt(name),
             "rdma": name in rdma,
         })
+        port = _linux_tb_peer(name) if result[-1]["thunderbolt"] else None
+        if port:
+            result[-1]["tb_peer"] = port
     return result
 
 

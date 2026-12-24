@@ -1,0 +1,31 @@
+mid arp_ignore 0
+kernel 7.0.14-32-pve
+== mid routes
+169.254.0.0/16 dev tb0 scope link src 169.254.200.1 metric 101 
+169.254.0.0/16 dev tb1 scope link src 169.254.25.1 metric 102 
+== as addressed (one 169.254/16 on both of mid's cables)
+T1  mid -> big, plain connect                                  FAIL timed out
+   mid's neighbour entries for big after T1: 169.254.2.5 dev tb0 INCOMPLETE ;
+T2  mid -> big, source bound to mid's big-facing address       FAIL timed out
+T3  big -> mid's big-facing address                            FAIL timed out
+T4  mid -> lap, plain connect                                  OK   from 169.254.200.1: hello from 169.254.30.1
+T5  lap -> mid's lap-facing address                            OK   from 169.254.30.1: hello from 169.254.200.1
+T6  mid -> lap, source bound to mid's BIG-facing address       OK   from 169.254.25.1: hello from 169.254.30.1
+T7  mid -> big, socket bound to device tb1                     OK   from 169.254.25.1: hello from 169.254.2.5
+T8  big -> mid, mid's listener bound to device tb1             OK   from 169.254.2.5: hello from 169.254.25.1
+T9  lap -> mid's BIG-facing address                            OK   from 169.254.30.1: hello from 169.254.25.1
+T10 big -> lap                                                 FAIL timed out
+T11 lap -> big                                                 FAIL timed out
+== A: a source rule on mid for its big-facing address (addresses unchanged)
+A1  mid -> big, plain connect                                  FAIL timed out
+A2  mid -> big, source bound to mid's big-facing address       OK   from 169.254.25.1: hello from 169.254.2.5
+A3  big -> mid's big-facing address                            OK   from 169.254.2.5: hello from 169.254.25.1
+A4  mid -> lap, plain connect                                  OK   from 169.254.200.1: hello from 169.254.30.1
+A5  lap -> mid's lap-facing address                            OK   from 169.254.30.1: hello from 169.254.200.1
+== B: the big cable on a network of its own (10.78.0.0/30), no link-local address on it
+B1  mid -> big, plain connect                                  OK   from 10.78.0.1: hello from 10.78.0.2
+B2  big -> mid, plain connect                                  OK   from 10.78.0.2: hello from 10.78.0.1
+B3  mid -> big, source bound                                   OK   from 10.78.0.1: hello from 10.78.0.2
+B4  mid -> lap, plain connect                                  OK   from 169.254.200.1: hello from 169.254.30.1
+B5  lap -> mid's lap-facing address                            OK   from 169.254.30.1: hello from 169.254.200.1
+exit 0
