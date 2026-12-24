@@ -98,6 +98,22 @@ For a Mac with MelonDMA and a DGX Spark, `python3 -m omarchy_cluster.melon_pair 
 first three on both ends before a model is loaded. A hop keeps its transport for as long as it runs:
 after the fix, start the model again.
 
+### What `melon_pair check` refuses, in its own words
+
+Every probe prints one line and names its subject; these are the refusals and what to do about each
+([0.606 and the path MTU](m1-rdma.md#3-path-mtu-above-1024-failed-before-0606) is the driver gate's story).
+
+| `melon_pair check` says | What it means, what to do |
+|---|---|
+| `com.melondma.rdma.dext is not activated and enabled: …` | macOS lists the extension but it is not the live one (a pending uninstall, a reboot owed, a user approval owed). Reboot if one is owed, approve it, and check that only one copy is enabled. |
+| `com.melondma.rdma.dext 0.554: a path MTU of 4096 needs 0.606 or later` | The live driver predates the path-MTU fix. Update MelonDMA on the Mac to 0.606 or later, or keep the pair at path MTU 1024. |
+| `enp1s0f0np0 has no address 169.254.x.x` | The Linux port the pair file names does not carry the RoCE address. Add it (`ip addr add …/30 dev …`) or fix the pair file's `roce_ip`. |
+| `enp1s0f0np0 has no link: the port is down, or the cable is out` | The address survived but the carrier did not. Reseat the cable; the address alone is not enough. |
+| `enp1s0f0np0 reports MAC 02:…:ff; MelonDMA is configured to send to 02:…:2` | The port's hardware address differs from the pair file. Either the file is stale after a port change (re-run `probe`) or the wrong interface is cabled. |
+| `enp1s0f0np0 has MTU 1500; a path MTU of 4096 needs 4192 or more` | The port MTU must cover the path MTU plus the header overhead. Raise the port MTU to the named least. |
+| the Mac answers no ARP: run `sudo ip neigh replace <ip> lladdr <mac> dev <iface> nud permanent` | Linux will not resolve a GID-only peer, so the neighbour entry must be pinned. Run the printed `ip neigh replace` command. |
+
+
 ## macOS Local Network permission (Sequoia and Tahoe)
 
 A `cluster-agent` launched over SSH runs in the launchd context, which has no

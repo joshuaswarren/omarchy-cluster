@@ -357,3 +357,22 @@ def test_plan_runs_nothing_and_prints_all(pair_file, capsys):
     assert melon_pair.main(["plan", pair_file, "--model", "m", "--split", "32,4"], ssh=None, call=None) == 0
     out = capsys.readouterr().out
     assert "me@studio$ systemextensionsctl list" in out and "--role client" in out and "omarchy_cluster.cli serve m" in out
+
+
+@pytest.mark.parametrize("fragment", [
+    "is not activated and enabled:",
+    "a path MTU of 4096 needs 0.606 or later",
+    "has no address ",
+    "has no link: the port is down, or the cable is out",
+    "reports MAC ",
+    "has MTU 1500; a path MTU of 4096 needs 4192 or more",
+    "the Mac answers no ARP: run `sudo ip neigh replace",
+])
+def test_every_check_refusal_is_in_the_troubleshooting_doc(fragment):
+    """docs/troubleshooting.md carries a row for every refusal `melon_pair check`
+    can print, in the validator's own words. A message that changes wording
+    without the doc breaks this test, so the operator page cannot drift from
+    what the checks actually say."""
+    from pathlib import Path as _Path
+    doc = (_Path(__file__).resolve().parents[1] / "docs" / "troubleshooting.md").read_text(encoding="utf-8")
+    assert fragment in doc, fragment
