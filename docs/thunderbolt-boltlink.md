@@ -121,6 +121,13 @@ On a machine where NetworkManager manages the interface, set the address in its 
 puts the link-local address back; that has not been tried here. Use a different `/30` for each cable. After
 the change run `omarchy-cluster probe` again: the stored table still holds the old addresses.
 
+**In a closed ring of three Macs give every cable its own `/30`.** Every machine then has two cables, and a
+cable works only when both its ends send out of it. As addressed by default at most one of the three works.
+None does when each machine prefers the cable to the next one round: every pair is then on the LAN, and
+pulling any cable makes another one work. A `/30` on one cable, enough for a row, gives two that work.
+This is from `tests/test_ring_failover.py`, which runs the probe on a model of the routing above. The lab's
+Macs are in a row, and no ring has been cabled.
+
 The agent tells the cluster which bus device each Thunderbolt interface sits on, so with or without this
 fault `probe` counts as a pair's cable only the interfaces of the cable that joins them.
 

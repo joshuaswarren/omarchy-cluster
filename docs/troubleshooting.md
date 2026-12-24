@@ -72,6 +72,29 @@ delete `~/.local/state/omarchy-cluster/layer-ms.json` and restart `serve`.
 - A node may run several ranks (own ring port each: 52100, 52101, ...), but all
   its layers must fit its free memory together.
 
+## A RoCE hop that runs over TCP
+
+With `OMARCHY_RANK_TRANSPORT=auto` a hop that cannot bring up RoCEv2 runs over TCP. Both of its
+ranks say so in their `rankN.log`:
+
+    this hop runs over TCP, not RoCEv2 (local=ready, peer=shim register failed: -1)
+
+`local` is the machine whose log it is and `peer` the one at the other end. `ready` is an end that
+found nothing wrong. With `roce` the ranks end instead, and the error has the same two reasons.
+
+| Reason | What it means |
+|---|---|
+| `no RoCE shim available` | `libroce_shim.so` is not there, does not load, or could not open an RDMA device. Build it with `tools/build-roce-shim.sh`, or name another path in `OMARCHY_ROCE_SHIM`. If it is there, check the driver. |
+| `shim register failed: N` | The device opened and the driver refused the buffer. MelonDMA did this on 2026-12-23 while macOS listed it as enabled ([receipt](../receipts/2026-12-23-studio-spark-roce-melondma-0606/README.md)). |
+| `no RoCEv2 GID entry` | The port has no IPv4 address in its GID table. Give the Linux port its address; on the Mac set `MELONDMA_LOCAL_IP` ([guide](m1-rdma.md#2-the-dext-does-not-arp)). |
+| `peer buffer A mismatches local B bytes` | The two ranks were started with different `max_bytes`. |
+| `shim connect failed: N` | Both ends were ready and the queue pair did not come up. |
+| `tcp requested` | The other rank was started with `tcp`. |
+
+For a Mac with MelonDMA and a DGX Spark, `python3 -m omarchy_cluster.melon_pair check PAIR.json` tries the
+first three on both ends before a model is loaded. A hop keeps its transport for as long as it runs:
+after the fix, start the model again.
+
 ## macOS Local Network permission (Sequoia and Tahoe)
 
 A `cluster-agent` launched over SSH runs in the launchd context, which has no
