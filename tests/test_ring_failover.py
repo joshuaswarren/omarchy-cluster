@@ -225,6 +225,29 @@ def test_a_model_that_needs_all_three_keeps_its_layers_and_loses_only_the_hop_wh
     assert planner.ring_bottleneck(links, order) == min(hops.values())
 
 
+@pytest.mark.parametrize("reason", ["other_cable", "two_links"])
+def test_a_stored_pin_cannot_close_the_ring_if_the_probed_route_is_no_longer_usable(ring, reason):
+    nodes = {name: n["facts"] for name, n in machines(ring).items()}
+    info, links = lab_model(220), ring.probe()
+    built = planner.plan_placement(nodes, links, info)
+    order = ring_of(built)
+    ends = {order[-1], order[0]}
+    pair = next(p for p in links["pairs"] if {p["a"], p["b"]} == ends)
+    old_pin = pair["pinned"]
+    fallback = next(r for r in pair["routes"] if probe.measured_gbps(r) > 0 and not r["thunderbolt"])
+    # The latest route classification is authoritative, including when the
+    # persisted pin is a separate copy which still looks healthy.
+    pair["routes"] = [dict(old_pin, **{reason: True}), fallback]
+    assert planner.pinned_route(links, *ends) is fallback
+    reduced = planner.plan_placement(nodes, links, info)
+    assert ring_of(reduced) == order
+    assert planner.ring_bottleneck(links, order) == probe.measured_gbps(fallback)
+
+    pair["routes"].remove(fallback)
+    assert planner.pinned_route(links, *ends) is None
+    assert planner.plan_placement(nodes, links, info)["mode"] == "none"
+
+
 def test_the_planner_weighs_the_hop_home_also_for_a_backend_that_has_none(ring):
     """A limit, held here so that a change to it is seen. Every order of three machines is the same ring, so with
     the big-mid cable out the planner keeps the order it had, and that is right for the MLX ring. ``PipelineGroup``

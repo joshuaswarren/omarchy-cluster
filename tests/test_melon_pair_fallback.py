@@ -152,6 +152,13 @@ def lab(tmp_path, monkeypatch):
     return lambda transport="auto", **kw: Lab(tmp_path, monkeypatch, transport, **kw)
 
 
+def test_rank_processes_import_from_the_checked_checkout(lab):
+    run = lab()
+    for side, (command, env) in zip(SIDES, run.commands):
+        assert command[0] == run.pair[side]["python"]
+        assert env["PYTHONPATH"] == run.pair[side]["src"]
+
+
 def kinds(groups):
     return [getattr(g, "transport_name", g) for g in groups]
 
@@ -200,9 +207,9 @@ def test_check_names_the_end_whose_card_would_not_do_for_a_rank(fault, ends):
         card = Card(faultnet.Cable(), 0, local_ip=both[end]["roce_ip"])
         card.open()
         card.fault = fault if end in ends else None
-        result = melon_pair.here(both[end]["roce_ip"], max_bytes=1024, shim_loader=lambda: None if card.fault == "no driver" else card)
+        result = melon_pair.here(both[end]["roce_ip"], shim_loader=lambda: None if card.fault == "no driver" else card)
         assert result["ok"] == (end not in ends or fault not in AT_ONE_END)
-        said[end] = json.dumps(result)
+        said[end] = (0 if result["ok"] else 1, json.dumps(result), "")
     failed = {row["side"] for row in melon_pair.check(both, machines(**said)) if row["status"] == melon_pair.FAIL}
     assert failed == (set() if fault == "queue pair" else set(ends))
 

@@ -443,16 +443,21 @@ def choose_split(layer_ms, caps, n_layers):
 
 
 def pinned_route(links, a, b):
-    """The route between two nodes that carried traffic in both directions, else None.
-    A stored pin that lacks one direction (written before probe.measured_gbps required both)
-    is dropped and the pair's stored routes are ranked again."""
+    """The usable route between two nodes that carried traffic in both directions, else None.
+    If an old pin lacks one direction or describes a route no longer eligible as a link
+    of its own, drop it and rank the pair's stored routes again."""
     for pair in links.get("pairs", []):
         names = {pair.get("a"), pair.get("b")}
         if names == {a, b}:
-            stored = pair.get("pinned")
-            if stored and probe.measured_gbps(stored) > 0:
+            stored, routes = pair.get("pinned"), pair.get("routes", [])
+            if stored and routes and stored.get("a_ip") and stored.get("b_ip"):
+                # A persisted pin is a separate copy of the row. Use its address
+                # pair to find the current measurements and cable classification.
+                ips = (stored["a_ip"], stored["b_ip"])
+                stored = next((r for r in routes if (r.get("a_ip"), r.get("b_ip")) == ips), None)
+            if stored and probe.usable(stored) and probe.measured_gbps(stored) > 0:
                 return stored
-            return probe.pin_pair(pair.get("routes", []))
+            return probe.pin_pair(routes)
     return None
 
 

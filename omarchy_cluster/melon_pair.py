@@ -121,7 +121,8 @@ def serve_argv(pair, model, split, transport="roce", extra=()):
         argv += ["--ring-ip", "%s=%s" % (pair[side]["node"], pair[side]["lan_ip"])]
     env = ["OMARCHY_RANK_TRANSPORT=%s" % transport, "OMARCHY_ROCE_MTU=%d" % pair["path_mtu"]]
     for rank, side in enumerate(order):
-        own = dict(side_env(pair, side), OMARCHY_ROCE_LOCAL_IP=pair[side]["roce_ip"])
+        end = pair[side]
+        own = dict(side_env(pair, side), OMARCHY_ROCE_LOCAL_IP=end["roce_ip"], PYTHONPATH=end["src"])
         env += ["%d:%s=%s" % (rank, name, value) for name, value in own.items()]
     for item in env:
         argv += ["--rank-env", item]
@@ -183,12 +184,15 @@ def _extension(pair, out):
 
 def _address(pair, out):
     end, links = pair["linux"], json.loads(out or "[]")
-    ips = [a.get("local") for link in links for a in link.get("addr_info", [])]
-    mtu = max([link.get("mtu", 0) for link in links] or [0])
-    if end["roce_ip"] not in ips:
+    port = next((link for link in links if link.get("ifname") == end["iface"]), None)
+    if port is None or end["roce_ip"] not in [a.get("local") for a in port.get("addr_info", [])]:
         return FAIL, "%s has no address %s" % (end["iface"], end["roce_ip"])
-    if not any("LOWER_UP" in link.get("flags", []) for link in links):  # the address can stay when the cable is out
+    if "LOWER_UP" not in port.get("flags", []):  # the address can stay when the cable is out
         return FAIL, "%s has no link: the port is down, or the cable is out" % end["iface"]
+    mac = port.get("address")
+    if not isinstance(mac, str) or mac.lower() != end["roce_mac"]:
+        return FAIL, "%s reports MAC %s; MelonDMA is configured to send to %s" % (end["iface"], mac or "unknown", end["roce_mac"])
+    mtu = port.get("mtu", 0)
     if mtu < pair["path_mtu"] + MTU_OVERHEAD:
         return FAIL, "%s has MTU %d; a path MTU of %d needs %d or more" % (
             end["iface"], mtu, pair["path_mtu"], pair["path_mtu"] + MTU_OVERHEAD)
@@ -206,9 +210,14 @@ def _neighbour(pair, out):
 
 def _register(pair, out):
     report = json.loads(out.strip().splitlines()[-1])
-    if report["ok"]:
-        return OK, "registered %d bytes, GID index %d" % (report["registered_bytes"], report["gid_index"])
-    return FAIL, report["reason"]
+    if report["ok"] is True:
+        size, index = report["registered_bytes"], report["gid_index"]
+        if type(size) is not int or size < RANK_BUFFER or type(index) is not int or index < 0:
+            raise ValueError("invalid registration size or GID index")
+        return OK, "registered %d bytes, GID index %d" % (size, index)
+    if report["ok"] is False and isinstance(report["reason"], str) and report["reason"]:
+        return FAIL, report["reason"]
+    raise ValueError("invalid registration result")
 
 
 def _probes(pair):
@@ -237,6 +246,8 @@ def check(pair, ssh=bootstrap.ssh_run):
             else:
                 try:
                     status, detail = read(pair, out)
+                    if code and status == OK:
+                        status, detail = FAIL, "`%s` exited %d despite reporting success: %s" % (command, code, last)
                 except (ValueError, LookupError, AttributeError, TypeError):
                     status, detail = FAIL, "`%s` exited %d with output that cannot be read: %s" % (command, code, last)
         except bootstrap.BootstrapError as e:

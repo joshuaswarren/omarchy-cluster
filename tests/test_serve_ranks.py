@@ -61,6 +61,17 @@ def test_four_ranks_start_in_the_order_given_with_the_split_and_a_ring_address_o
     assert ring == ["10.0.0.1", "10.0.0.2", "10.9.9.9", "10.0.0.4"]  # the override replaces the third rank's first interface
 
 
+def test_automatic_pair_launches_the_planners_decode_tail_as_rank_zero(tmp_path, monkeypatch, cluster):
+    plan = {"mode": "pipeline", "stages": [{"node": "m2"}, {"node": "studio"}], "decode_tail": "studio"}
+    monkeypatch.setattr(cli, "cmd_place", lambda args: plan)
+
+    cli.cmd_serve(serve_args(make_model(tmp_path)))
+
+    assert [(c["ip"], c["rank"]) for c in cluster] == [("10.0.0.1", 0), ("10.0.0.2", 1)]
+    assert cluster[0]["hostfile"] == [["10.0.0.1:52100"], ["10.0.0.2:52100"]]
+    assert [stage["node"] for stage in plan["stages"]] == ["m2", "studio"]
+
+
 def test_more_than_two_ranks_from_the_planner_need_an_explicit_split(tmp_path, monkeypatch, cluster):
     three = {"mode": "pipeline", "stages": [{"node": "studio"}, {"node": "m2"}, {"node": "m1max"}]}
     monkeypatch.setattr(cli, "cmd_place", lambda args: three)

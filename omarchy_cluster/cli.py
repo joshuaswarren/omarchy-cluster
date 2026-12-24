@@ -539,7 +539,10 @@ def cmd_place(args):
 def _launch_rank_via_agent(node, rank, model, layers, hostfile_content, args, facts_os):
     py = args.python_mac if "macOS" in (facts_os or "") else args.python_linux
     tok = _read_local_token()
-    pp = "~/.local/share/omarchy-cluster/src"
+    env = _rank_env(args, rank)
+    # The agent sets PYTHONPATH from the launch field, not from env. Let a
+    # rank use the exact checkout its preflight imported, and keep extra paths.
+    pp = env.pop("PYTHONPATH", "~/.local/share/omarchy-cluster/src")
     if args.rank_pythonpath:
         pp += ":" + args.rank_pythonpath
     payload = {"rank": rank, "model": model, "layers": layers,
@@ -547,7 +550,7 @@ def _launch_rank_via_agent(node, rank, model, layers, hostfile_content, args, fa
                "engine_port": args.engine_port,
                "python": py,
                "pythonpath": pp,
-               "env": _rank_env(args, rank),
+               "env": env,
                "gpu_turn_minutes": args.gpu_turn if "macOS" not in (facts_os or "") else 0}
     if rank:
         payload["engine_url"] = args.engine_url
@@ -785,6 +788,10 @@ def cmd_serve(args):
                  % (",".join(s["node"] for s in stages), ",".join(str(n) for n in plan["split"])))
     if len(stages) > 2 and not explicit:
         sys.exit("more than 2 ranks needs --nodes in rank order and --split (rank 0 runs the last layers)")
+    if not explicit and len(stages) == 2 and plan.get("decode_tail") == stages[-1]["node"]:
+        # Placement lists model order (decode last); the launcher lists rank
+        # order (decode is rank 0). Explicit and streamed plans use rank order.
+        stages = list(reversed(stages))
     hostfile = os.path.expanduser("~/.local/state/omarchy-cluster/ring-hostfile.json")
     os.makedirs(os.path.dirname(hostfile), exist_ok=True)
     nodes = {n: d for n, d in discover.discover_nodes().items() if d.get("facts")}
