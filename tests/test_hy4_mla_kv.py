@@ -3,11 +3,11 @@ and the mlp_layer_types dense count. Config shapes mirror tencent/Hy4.1-flash;
 no weights are read."""
 import json
 
-from omarchy_cluster import adapters, planner
+from omarchy_cluster import planner
 
 GB = 1_000_000_000
 LATENT = 512 + 64          # kv_lora_rank + qk_rope_head_dim
-INDEXER = 16 * 128         # compressed_indexer heads x head_dim
+INDEXER = 128                # compressed_indexer_head_dim — ONE shared key per token, not per head
 DSA = (0, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41)  # sparse-attention layer indices
 
 
@@ -91,5 +91,18 @@ def test_expert_shape_counts_the_mlp_layer_types_dense_layer():
     assert expert_bytes > 0
 
 
-def test_hy4flash_adapter_is_registered_with_the_serve_packages():
-    assert "mlx_omarchy_hy4flash" in adapters.PACKAGES
+def test_deepseek_v2_keeps_per_head_pricing():
+    """deepseek_v2 carries the same kv_lora_rank fields but caches expanded per-head K/V in
+    mlx-lm — latent pricing would undercharge it ~9x, so it must not take the MLA path."""
+    cfg = dict(hy4_text())
+    cfg["model_type"] = "deepseek_v2"
+    info = planner._info("m", None, {"text_config": cfg}, 1024)
+    assert "latent_kv" not in info
+    assert planner.kv_bytes_per_token(info) == 2 * 42 * 32 * 64 * 2
+
+
+def test_deepseek_v3_takes_latent_pricing():
+    cfg = dict(hy4_text())
+    cfg["model_type"] = "deepseek_v3"
+    info = planner._info("m", None, {"text_config": cfg}, 1024)
+    assert info["latent_kv"] == LATENT

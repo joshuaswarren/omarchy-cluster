@@ -1,12 +1,9 @@
 """Model adapters that the omarchy-mlx checkout carries for mlx-lm.
 
-mlx-lm main has no loader for three model types the cluster serves; omarchy-mlx ships one for each under `serve/`:
+mlx-lm main has no loader for two model types the cluster serves; omarchy-mlx ships one for each under `serve/`:
 - `mlx_omarchy_muse`: `muse_spark`, the mlx-community Muse Spark Open checkpoints in the Hugging Face text_config layout
   (the class of mlx-lm pull request 1975).
 - `mlx_omarchy_ergo`: `ergo`, the released Amazon Ergo checkpoints (MXFP4, MXFP8, BF16) in their own tensor names.
-- `mlx_omarchy_hy4flash`: `hy_v4_flash`, the Hy4.1-Flash checkpoints (MLA latent cache, per-layer
-  sliding/sparse attention, sparse experts, the embedded DFly2.1 draft head) in the Hugging Face
-  text_config layout.
 Both use only mx operations, so they run on Metal and on the Vulkan backend alike. `OMARCHY_MLX_SERVE` names that `serve`
 directory; every rank that loads a model calls `register_adapters()` first, so the classes exist before mlx-lm looks the
 model type up. A package that is absent is skipped.
@@ -18,7 +15,7 @@ import importlib
 import os
 import sys
 
-PACKAGES = ("mlx_omarchy_muse", "mlx_omarchy_ergo", "mlx_omarchy_hy4flash")
+PACKAGES = ("mlx_omarchy_muse", "mlx_omarchy_ergo")
 
 
 def register_adapters():

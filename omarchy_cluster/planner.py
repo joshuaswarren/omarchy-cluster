@@ -80,6 +80,10 @@ _EXPERT_MATRICES = {"ergo": 2}
 _FP32_EMBED = {"ergo"}
 # Classes that drop the tables a pipeline rank never reads (ErgoModel.pipeline with MLX_OMARCHY_PIPELINE_PRUNE=1).
 _PRUNES_TABLES = {"ergo"}
+# MLA model types whose loader caches the compressed kv_cmpr+k_pe latent per token instead of
+# per-head K/V planes. deepseek_v2 has the same config fields but expands to per-head K/V in
+# mlx-lm, so field presence alone must not flip pricing (w14: 10,240 vs 1,152 B/token/layer).
+_LATENT_KV_MODEL_TYPES = {"hy_v4_flash", "deepseek_v3"}
 # Experts in flight per projection, as top_k multiples: the bytes read for a call, the arrays made from them, and
 # (measured on a SwitchGLU prefill, when experts.py still stacked them) the per-chunk outputs and their reassembly.
 IN_FLIGHT = 3
@@ -133,21 +137,23 @@ def _info(ref, path, cfg, weights):
         "weights_bytes": weights,
     }
     mla_rank, rope_dim = int(tc.get("kv_lora_rank") or 0), int(tc.get("qk_rope_head_dim") or 0)
-    if mla_rank and rope_dim:
-        # MLA (hy_v4_flash, deepseek_v41): one kv_cmpr + k_pe latent vector per cached token on
-        # every attention layer, not per-head K/V planes. The sparse-attention indexer keeps its
-        # own small key cache on the deepseek_sparse_attention layers.
+    model_type = tc.get("model_type", cfg.get("model_type"))
+    if mla_rank and rope_dim and model_type in _LATENT_KV_MODEL_TYPES:
+        # MLA latent caching: one kv_cmpr + k_pe latent vector per cached token on every
+        # attention layer, not per-head K/V planes. Only model types whose loader actually
+        # caches the latent qualify — deepseek_v2 in mlx-lm expands to per-head K/V, so a
+        # bare kv_lora_rank match would undercharge it ~9x. The sparse-attention indexer
+        # keeps ONE shared key vector per token on the deepseek_sparse_attention layers
+        # (compressed_indexer_head_dim wide, shared by the indexer heads).
         info["latent_kv"] = mla_rank + rope_dim
-        idx_heads, idx_dim = (int(tc.get("compressed_indexer_num_attention_heads") or 0),
-                              int(tc.get("compressed_indexer_head_dim") or 0))
+        idx_dim = int(tc.get("compressed_indexer_head_dim") or 0)
         types = tc.get("layer_types")
-        if idx_heads and idx_dim and isinstance(types, list) and len(types) == info["layers"]:
-            info["indexer_kv"] = idx_heads * idx_dim
+        if idx_dim and isinstance(types, list) and len(types) == info["layers"]:
+            info["indexer_kv"] = idx_dim
             info["kv_indexer_pattern"] = [t == "deepseek_sparse_attention" for t in types]
     shape = expert_shape(cfg)
     if shape:
         experts, top_k, expert_bytes, moe_layers = shape
-        model_type = tc.get("model_type", cfg.get("model_type"))
         table = int(tc.get("vocab_size", 0)) * info["hidden"]  # embedding and head entries
         q = cfg.get("quantization") or {}
         # mlx affine quantizes the tables with the rest; MX checkpoints keep them bfloat16 (Ergo's embedding float32)
