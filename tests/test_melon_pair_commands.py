@@ -231,6 +231,13 @@ def refused(argv, capsys):
     return capsys.readouterr().err
 
 
+@pytest.mark.parametrize("command", ["plan", "serve"])
+@pytest.mark.parametrize("split", ["3", "3,1,1", "3,0", "0,2", "3,-1", "3,no", "3,"])
+def test_invalid_pair_split_is_refused_before_probing_or_launching(command, split, pair_file, capsys):
+    assert "two positive layer counts" in refused(
+        [command, pair_file, "--model", "m", "--split", split], capsys)
+
+
 def test_what_the_command_line_refuses(pair_file, tmp_path, capsys):
     assert "check takes no arguments after --" in refused(["check", pair_file, "--", "--port", "9000"], capsys)
     assert "No such file" in refused(["check", str(tmp_path / "none.json")], capsys)

@@ -275,8 +275,8 @@ def control_route(pair):
     """The route a ``tbxdma_transport.Link`` between the pair should run its
     TCP channel on: the fastest measured route that is not on the Thunderbolt
     bus; failing that, one off the bus that answered (wired before Wi-Fi,
-    then by round trip); failing that, the pinned route. The cable's own
-    network interface goes away with the cable, and the link's fallback is
+    then by round trip); failing that, the pin if revalidated against the
+    route rows. The cable's own network interface goes away with the cable, and the link's fallback is
     that TCP channel: on any other route a pulled cable costs the cable only.
     A route that answered counts though it has no measured speed: the probe
     measures Wi-Fi only for a pair with nothing better, and a pair with a
@@ -288,7 +288,7 @@ def control_route(pair):
         return measured[0]
     answered = sorted((r for r in off if r.get("rtt_tcp_ms") is not None),
                       key=lambda r: (not r.get("eligible_for_decode"), r["rtt_tcp_ms"]))
-    return answered[0] if answered else pair.get("pinned")
+    return answered[0] if answered else probe.current_pin(pair)
 
 
 def carriers(pair):
@@ -462,7 +462,10 @@ def _control_check(pair):
     if not (tb.get("eligible") and tb.get("cabled") is not False):
         return None
     route = control_route(pair)
-    if route and not route.get("thunderbolt"):
+    if route is None:
+        return _check("control-channel", WARN, "no usable TCP route for the tb_xdma link's control channel",
+                      pair=names)
+    if not route.get("thunderbolt"):
         if route.get("eligible_for_decode"):
             return _check("control-channel", OK, "a tb_xdma link's TCP channel can ride %s, which a pulled cable "
                           "leaves standing" % _route_name(route), pair=names)

@@ -113,6 +113,12 @@ def sides(pair):
 
 def serve_argv(pair, model, split, transport="roce", extra=()):
     """The `omarchy-cluster serve` command. `extra` comes last, so it wins over what is set here."""
+    try:
+        counts = [int(part) for part in split.split(",")]
+    except ValueError:
+        counts = []
+    if len(counts) != 2 or min(counts) < 1:
+        raise ValueError("--split wants two positive layer counts, one per rank, got %r" % split)
     order = sides(pair)
     argv = [sys.executable, "-m", "omarchy_cluster.cli", "serve", model,
             "--nodes", ",".join(pair[side]["node"] for side in order), "--split", split,
@@ -301,7 +307,10 @@ def main(argv=None, ssh=bootstrap.ssh_run, call=subprocess.call):
     except (OSError, ValueError) as e:
         parser.error("%s: %s" % (args.pair, e))
     if args.cmd != "check":
-        command = serve_argv(pair, args.model, args.split, args.transport, extra)
+        try:
+            command = serve_argv(pair, args.model, args.split, args.transport, extra)
+        except ValueError as e:
+            parser.error(str(e))
     if args.cmd == "plan":
         print(plan(pair, command))
         return 0
