@@ -6,11 +6,13 @@ and the network (loopback sockets).
 """
 import itertools
 import re
+from unittest.mock import Mock
 
 import pytest
 
 import faultnet
 from faultnet import Cable, Net
+from omarchy_cluster import roce_distributed as rd
 from omarchy_cluster import roce_transport as rt
 
 LINE = re.compile(r"^this hop runs over TCP, not RoCEv2 \(local=(.*), peer=(.*)\)$", re.M)
@@ -125,6 +127,20 @@ def test_a_hop_that_got_what_was_asked_for_says_nothing(monkeypatch, capsys, tra
     assert chain.transports == ["tcp" if transport == "tcp" else "rocev2"]
     assert capsys.readouterr().out == ""
     chain.close()
+
+
+@pytest.mark.parametrize("transport", ["tcp", "auto", "roce"])
+@pytest.mark.parametrize("failure", ["socket setup", "peer size"])
+def test_bootstrap_releases_the_socket_when_setup_cannot_finish(monkeypatch, transport, failure):
+    sock = Mock()
+    monkeypatch.setattr(rd, "_open_bootstrap_socket", lambda *a, **kw: sock)
+    monkeypatch.setattr(rd, "_send_json_line", Mock())
+    monkeypatch.setattr(rd, "_recv_json_line", lambda _: {"mode": "tcp", "max_bytes": "unreadable"})
+    if failure == "socket setup":
+        sock.setsockopt.side_effect = OSError("socket setup")
+    with pytest.raises(OSError if failure == "socket setup" else ValueError):
+        rd.connect_distributed_group(rank=1, host="unused", port=1, transport=transport, shim_loader=lambda: None)
+    sock.close.assert_called_once()
 
 
 def test_a_machine_without_the_library_says_so(capsys):

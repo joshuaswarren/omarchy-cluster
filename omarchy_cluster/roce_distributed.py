@@ -774,11 +774,11 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
         bcast = _tcp_bcast_default()
     bcast = bool(bcast)
 
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    sock.settimeout(max(1.0, float(timeout_s if hello_wait_s is None else hello_wait_s)))
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.settimeout(max(1.0, float(timeout_s if hello_wait_s is None else hello_wait_s)))
 
-    if transport == "tcp":
-        try:
+        if transport == "tcp":
             _send_json_line(sock, {"mode": "tcp", "rank": rank, "roce_ok": False,
                                    "info": None, "max_bytes": max_bytes,
                                    "parallel": parallel,
@@ -791,22 +791,21 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
             if peer.get("mode") == "roce":
                 raise roce_transport.RoceUnavailable(
                     "peer required roce while local forced tcp")
-        except BaseException:
-            sock.close()
-            raise
-        peer_max = int(peer.get("max_bytes") or max_bytes)
-        if peer_max <= 0:
-            sock.close()
-            raise ValueError("peer max_bytes must be positive")
-        shared_max = min(max_bytes, peer_max)
-        sock.settimeout(None)
-        tcp_ch = roce_bench.TcpTensorChannel(
-            sock, ack=not (pipelined and bool(peer.get("pipelined"))))
-        return TensorDistributedGroup(
-            tcp_ch, rank=rank, transport_name="tcp",
-            max_bytes=shared_max, timeout_s=timeout_s,
-            wire_bf16=wire_bf16 and bool(peer.get("wire_bf16")),
-            peer_bcast=bcast and bool(peer.get("bcast")))
+            peer_max = int(peer.get("max_bytes") or max_bytes)
+            if peer_max <= 0:
+                raise ValueError("peer max_bytes must be positive")
+            shared_max = min(max_bytes, peer_max)
+            sock.settimeout(None)
+            tcp_ch = roce_bench.TcpTensorChannel(
+                sock, ack=not (pipelined and bool(peer.get("pipelined"))))
+            return TensorDistributedGroup(
+                tcp_ch, rank=rank, transport_name="tcp",
+                max_bytes=shared_max, timeout_s=timeout_s,
+                wire_bf16=wire_bf16 and bool(peer.get("wire_bf16")),
+                peer_bcast=bcast and bool(peer.get("bcast")))
+    except BaseException:
+        sock.close()
+        raise
 
     # Attempt RoCEv2 channel setup on this rank
     roce_ch = None

@@ -8,6 +8,8 @@ hops and bulk weight moves are scored on their own terms."""
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from omarchy_cluster import planner
@@ -62,6 +64,20 @@ def test_roce_boundary_hops_on_measured_latency():
     assert b["latency_us"] == 6.96
     assert b["path_mtu"] == 1024
     assert b["per_token_ms"] == round(act_ms + 6.96 / 1000.0, 4)
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["named-endpoints", "legacy-pair-order"])
+def test_reversed_studio_spark_boundary_names_the_source_endpoint_first(legacy):
+    route = _roce_route(a_iface="studio-cx", b_iface="spark-cx", path_mtu=4096)
+    if legacy:
+        del route["a_node"], route["b_node"]
+    forward, = planner._boundaries(_links(route), ["studio", "spark"], _info())
+    reverse, = planner._boundaries(_links(route), ["spark", "studio"], _info())
+    assert forward["route"] == "studio-cx:169.254.162.115 -> spark-cx:169.254.162.106"
+    assert reverse["route"] == "spark-cx:169.254.162.106 -> studio-cx:169.254.162.115"
+    assert reverse["gbps"] == forward["gbps"]
+    assert reverse["per_token_ms"] == forward["per_token_ms"]
+    assert reverse["path_mtu"] == forward["path_mtu"] == 4096
 
 
 def test_roce_hop_beats_tcp_hop_in_planner_terms():
