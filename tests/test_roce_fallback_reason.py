@@ -15,6 +15,7 @@ from omarchy_cluster import roce_transport as rt
 
 LINE = re.compile(r"^this hop runs over TCP, not RoCEv2 \(local=(.*), peer=(.*)\)$", re.M)
 ERROR = re.compile(r"^RoCEv2 setup failed \(local=(.*), peer=(.*)\)$")
+REQUIRED = re.compile(r"^the other rank requires RoCEv2, and it did not come up \(local=(.*), peer=(.*)\)$")
 
 
 def fail(text):
@@ -75,6 +76,49 @@ def test_roce_ends_both_ranks_and_the_error_blames_the_right_end(monkeypatch, ca
     assert net.leaks() == ([], [])
 
 
+def one_wants_roce(wants, other):
+    """The transport of each end, as ``--rank-env 1:OMARCHY_RANK_TRANSPORT=roce`` gives each rank its own."""
+    return ["roce" if end == wants else other for end in (0, 1)]
+
+
+WANTS = pytest.mark.parametrize("wants", [0, 1], ids=["the upper rank wants roce", "the lower rank wants roce"])
+
+
+@WANTS
+@pytest.mark.parametrize("cause", CAUSES)
+@pytest.mark.parametrize("ends", [(0,), (1,), (0, 1)], ids=["upper", "lower", "both"])
+def test_a_rank_on_auto_ends_with_the_rank_that_wants_roce_and_does_not_say_tcp(monkeypatch, capsys, cause, ends, wants):
+    """The rank that wants RoCEv2 ends and closes the socket. The rank on ``auto`` used to say that the hop runs over
+    TCP, and went on with that socket."""
+    faults = dict.fromkeys(ends, cause)
+    net = Hop(faults, one_wants_roce(wants, "auto"), monkeypatch)
+    with pytest.raises(rt.RoceUnavailable) as error:
+        net.chain([0, 1])
+    assert (ERROR if wants == 0 else REQUIRED).match(str(error.value)).groups() == told(faults, 0)
+    assert capsys.readouterr().out == ""
+    assert net.leaks() == ([], [])
+
+
+@WANTS
+def test_a_rank_on_tcp_ends_with_the_rank_that_wants_roce(monkeypatch, capsys, wants):
+    net = Hop({}, one_wants_roce(wants, "tcp"), monkeypatch)
+    with pytest.raises(rt.RoceUnavailable) as error:
+        net.chain([0, 1])
+    assert str(error.value) == ("RoCEv2 setup failed (local=ready, peer=tcp requested)" if wants == 0 else
+                                "peer required roce while local forced tcp")
+    assert capsys.readouterr().out == ""
+    sockets, cards = net.leaks()
+    assert sockets == [] and [card.side for card in cards] == [1 - wants]  # a rank on tcp never takes its card
+
+
+@WANTS
+def test_auto_and_roce_on_a_good_cable_run_over_roce_and_say_nothing(monkeypatch, capsys, wants):
+    chain = Hop({}, one_wants_roce(wants, "auto"), monkeypatch).chain([0, 1])
+    assert chain.transports == ["rocev2"]
+    assert capsys.readouterr().out == ""
+    chain.close()
+
+
 @pytest.mark.parametrize("transport", ["auto", "roce", "tcp"])
 def test_a_hop_that_got_what_was_asked_for_says_nothing(monkeypatch, capsys, transport):
     chain = Hop({}, transport, monkeypatch).chain([0, 1])
@@ -94,7 +138,7 @@ def test_an_error_without_a_text_is_not_reported_as_ready(monkeypatch, capsys):
     assert sorted(LINE.findall(capsys.readouterr().out)) == [("OSError()", "ready"), ("ready", "OSError()")]
 
 
-@pytest.mark.parametrize("out", itertools.product((False, True), repeat=2))
+@pytest.mark.parametrize("out", list(itertools.product((False, True), repeat=2)))
 def test_in_a_pipeline_only_the_two_ranks_of_the_hop_that_lost_its_cable_say_so(capsys, out):
     cables = {(0, 1): Cable(), (1, 2): Cable()}
     for cable, pulled in zip(cables.values(), out):

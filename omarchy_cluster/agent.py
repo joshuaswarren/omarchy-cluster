@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -306,10 +307,21 @@ def sink_serve(port=DEFAULT_SINK_PORT, seconds=10.0):
         srv.close()
 
 
+def _ip_arg(value, field):
+    """A literal IP for an iperf3 argv element. Rejects anything that is not an
+    IP and normalizes what is: a request string beginning with '-' would be
+    read by iperf3 as one of its own options."""
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        raise ValueError("%s must be an IP address" % field)
+
+
 def iperf_client(dst_ip, bind_ip, seconds, port=DEFAULT_IPERF_PORT):
     # Some iperf3 3.22 builds reject client-side -1 and -P and may lack
     # --connect-timeout; every one of those is a default value anyway.
-    cmd = ["iperf3", "-c", dst_ip, "-p", str(port), "-B", bind_ip, "-t", str(int(seconds)), "-J"]
+    cmd = ["iperf3", "-c", _ip_arg(dst_ip, "ip"), "-p", str(int(port)), "-B",
+           _ip_arg(bind_ip, "bind_ip"), "-t", str(int(seconds)), "-J"]
     for extra in (["--connect-timeout", "2000"], []):
         try:
             p = subprocess.run(cmd + extra, capture_output=True,
@@ -332,7 +344,7 @@ def iperf_client(dst_ip, bind_ip, seconds, port=DEFAULT_IPERF_PORT):
 
 
 def iperf_server(bind_ip, seconds, port=DEFAULT_IPERF_PORT):
-    cmd = ["iperf3", "-s", "-1", "-B", bind_ip, "-p", str(port)]
+    cmd = ["iperf3", "-s", "-1", "-B", _ip_arg(bind_ip, "bind_ip"), "-p", str(int(port))]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 20)
         return p.returncode == 0
