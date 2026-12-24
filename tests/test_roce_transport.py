@@ -409,6 +409,19 @@ def test_resolve_gid_index_matches_ipv4_mapped_entry():
         shim, "169.254.162.106", explicit=3) == 3
 
 
+def test_resolve_ignores_an_ipv6_gid_with_a_matching_ipv4_suffix():
+    shim = roce_transport.FakeShim()
+    shim.open()
+    mapped = "00000000000000000000ffffa9fea26a"
+    other = "fe800000000000000000ffffa9fea26a"
+    shim.gid_table = ["00" * 16, mapped, other]
+    assert roce_transport.resolve_gid_index(shim, "169.254.162.106") == 1
+    assert roce_transport.resolve_gid_index(shim) == 1
+    shim.gid_table = [other]
+    with pytest.raises(roce_transport.RoceUnavailable, match="no RoCEv2 GID entry"):
+        roce_transport.resolve_gid_index(shim, "169.254.162.106")
+
+
 def test_resolve_prefers_the_last_matching_entry():
     """ConnectX tables repeat the same mapped GID across entries of
     increasing gid_type (live Spark: gid 2 = IB/RoCE v1, gid 3 = RoCE v2,

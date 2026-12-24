@@ -158,13 +158,20 @@ def here(local_ip, path_mtu=1024, max_bytes=RANK_BUFFER, shim_loader=roce_transp
     except (roce_transport.RoceUnavailable, OSError, ValueError) as e:
         shim.close()
         return {"ok": False, "reason": "the device opened, but gave no registered buffer: %s" % e}
-    gid = bytes.fromhex(channel.info["gid"])
-    index = channel.gid_index
-    channel.close()
-    found = str(ipaddress.IPv4Address(gid[12:16]))
+    try:
+        actual = channel.info["buf_len"]
+        if actual != channel.buf_len:
+            return {"ok": False, "reason": "registered %s bytes; the rank needs exactly %d" % (actual, channel.buf_len)}
+        gid = ipaddress.IPv6Address(bytes.fromhex(channel.info["gid"]))
+        index = channel.gid_index
+        found = str(gid.ipv4_mapped or gid)
+    except (TypeError, ValueError) as e:
+        return {"ok": False, "reason": "the port reported an invalid GID: %s" % e}
+    finally:
+        channel.close()
     if found != local_ip:  # the lookup takes another address when this one is not there
         return {"ok": False, "reason": "the port has no GID for %s; the nearest is %s" % (local_ip, found)}
-    return {"ok": True, "gid_index": index, "registered_bytes": channel.buf_len}
+    return {"ok": True, "gid_index": index, "registered_bytes": actual}
 
 
 def _version(text):
