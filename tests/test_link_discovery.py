@@ -355,6 +355,9 @@ def test_a_dead_100gbe_cable_fails_the_check_though_the_pair_still_works_over_th
         "the point-to-point link enp1s0f0np0 10.77.0.2 -> en24 10.77.0.1 did not carry traffic both ways "
         "(unreachable): the pair is on enP7s7 192.168.2.20 -> en0 192.168.2.10"]
     assert status(report, "rdma") == [] and status(report, "connected") == ["ok"]
+    # A fresh LAN pin is still a usable edge even when the cable it replaced failed its check.
+    trio = {name: nodes[name] for name in ("spark", "studio", "m5")}
+    assert status(ld.check(trio, links), "ring") == [ld.OK]
     assert ld.format_report(report).splitlines()[-1] == "NOT AS DISCOVERED: direct-link (spark <-> studio)"
     held = ld.check(nodes, links, baseline)
     assert detail(held, "baseline", FAST) == [
@@ -527,7 +530,11 @@ def test_what_another_machine_or_a_mangled_file_says_is_left_out_not_crashed_on(
                     {"transports": {"tb_xdma": {"available": True, "params": "hopid=10"}}},
                     {"thunderbolt": {"local_uuids": "x", "peers": [{"unique_id": ["a"]}], "device_peers": {"d": 7}}}):
         report = ld.check(with_facts("m5", **changed), links)
-        assert report["nodes"] == ["m2max", "m5", "spark", "studio"] and status(report, "ring") == ["ok"], changed
+        assert report["nodes"] == ["m2max", "m5", "spark", "studio"], changed
+        if "interfaces" in changed:  # no readable addresses back m5's pins
+            assert status(report, "connected") == [ld.FAIL] and status(report, "ring") == [], changed
+        else:
+            assert status(report, "ring") == [ld.OK], changed
     gone = ld.check(with_facts("m5", interfaces=None), links)  # with no interfaces, the addresses the table pins
     assert status(gone, "drift", BOLT)[0] == "fail"            # are not on the node
     garbled = dict(nodes, m5=dict(nodes["m5"], facts="not facts"))

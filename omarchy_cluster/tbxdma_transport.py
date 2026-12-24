@@ -1091,7 +1091,14 @@ def recv_file(link, path, timeout=600.0):
     is written beside the target and renamed when whole: a partial copy is
     not a file."""
     t0, digest, got = time.monotonic(), hashlib.sha256(), 0
-    size = int(json.loads(link.recv(timeout))["bytes"])
+    announcement = link.recv(timeout)
+    try:
+        header = json.loads(announcement)
+    except (ValueError, RecursionError) as e:
+        raise FramingError("invalid file size announcement") from e
+    size = header.get("bytes") if isinstance(header, dict) else None
+    if type(size) is not int or size < 0:
+        raise FramingError("file size must be a non-negative integer")
     tmp = path + ".part"
     try:
         with open(tmp, "wb") as f:

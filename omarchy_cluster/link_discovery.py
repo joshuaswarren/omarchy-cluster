@@ -622,7 +622,7 @@ def _pair_checks(facts, links):
     return checks, summary
 
 
-def _cluster_checks(facts, links):
+def _cluster_checks(facts, links, pair_checks):
     checks = []
     links = links or {"pairs": []}
     gone = sorted({n for p in links.get("pairs", []) for n in (p.get("a"), p.get("b"))} - set(facts))
@@ -633,6 +633,10 @@ def _cluster_checks(facts, links):
     if len(names) < 2:
         checks.append(_check("connected", SKIP, "fewer than two nodes answered"))
         return checks
+    # A failed probe or a vanished pinned address cannot be an edge, even if the old pin is still in the table.
+    unavailable = {frozenset(c["pair"]) for c in pair_checks
+                   if c["status"] == FAIL and c["check"] in ("probed", "drift")}
+    links = {"pairs": [p for p in links.get("pairs", []) if frozenset((p["a"], p["b"])) not in unavailable]}
     groups = {n: {n} for n in names}
     for i, a in enumerate(names):
         for b in names[i + 1:]:
@@ -670,8 +674,8 @@ def check(nodes, links, baseline=None, strict=False):
     checks = _node_checks(nodes, facts, links)
     if given is not None and links is None:
         checks.append(_check("probed", FAIL, "links.json is not a links table: run omarchy-cluster probe"))
-    pair, summary = _pair_checks(facts, links)
-    checks += pair + (against_baseline(baseline, links) if baseline else []) + _cluster_checks(facts, links)
+    pair_checks, summary = _pair_checks(facts, links)
+    checks += pair_checks + (against_baseline(baseline, links) if baseline else []) + _cluster_checks(facts, links, pair_checks)
     return {"schema": SCHEMA, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "links_generated": (links or {}).get("generated"),
             "baseline_generated": (baseline or {}).get("generated"), "nodes": sorted(nodes or {}),

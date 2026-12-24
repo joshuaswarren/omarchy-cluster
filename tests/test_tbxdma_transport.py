@@ -10,6 +10,7 @@ import socket
 import struct
 import threading
 import zlib
+from unittest.mock import Mock
 
 import pytest
 
@@ -521,18 +522,33 @@ def test_only_a_holder_of_the_token_gets_a_link():
 
 # ---- files ----
 
-def test_a_file_crosses_whole_with_its_digest_confirmed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("size", [0, 1_000_001])
+def test_a_file_crosses_whole_with_its_digest_confirmed(tmp_path, monkeypatch, size):
     monkeypatch.setattr(tbx, "FILE_PART", 300000)
     src, dst = tmp_path / "slot.bin", tmp_path / "out" / "slot.bin"
     dst.parent.mkdir()
-    src.write_bytes(os.urandom(1000001))
+    src.write_bytes(os.urandom(size))
     a, b = pair(*cable())
     peer = Bg(tbx.recv_file, b, str(dst))
     sent = tbx.send_file(a, str(src))
     got = peer.result()
     assert dst.read_bytes() == src.read_bytes() and os.listdir(dst.parent) == ["slot.bin"]
     assert sent["sha256"] == got["sha256"] == hashlib.sha256(src.read_bytes()).hexdigest()
-    assert (sent["bytes"], sent["sha_verified"], sent["path"], got["path"]) == (1000001, True, "tb_xdma", "tb_xdma")
+    assert (sent["bytes"], sent["sha_verified"], sent["path"], got["path"]) == (size, True, "tb_xdma", "tb_xdma")
+
+
+@pytest.mark.parametrize("header", [b'{"bytes": -1}', b'{"bytes": false}', b'{"bytes": 0.5}',
+                                   b'{"bytes": "0"}', b'{}', b'[]', b'not-json'])
+def test_an_invalid_file_size_leaves_the_previous_checkpoint_intact(tmp_path, header):
+    path = tmp_path / "slot.bin"
+    path.write_bytes(b"previous checkpoint")
+    link = Mock()
+    link.recv.side_effect = [header]  # a bad announcement must not read another message or acknowledge one
+    with pytest.raises(tbx.FramingError, match="file size"):
+        tbx.recv_file(link, str(path))
+    link.recv.assert_called_once()
+    link.send.assert_not_called()
+    assert path.read_bytes() == b"previous checkpoint" and list(tmp_path.iterdir()) == [path]
 
 
 def test_a_file_that_arrives_wrong_leaves_nothing_behind(tmp_path):
