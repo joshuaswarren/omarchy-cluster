@@ -92,7 +92,12 @@ across opens; on the Linux peer the RoCEv2 GID index for the link-local address
 was 3. Set `MELONDMA_LOCAL_IP`, `MELONDMA_LOCAL_MAC` and `MELONDMA_REMOTE_MAC`,
 or call `ibv_mlx5_configure_roce()` after `ibv_open_device()`.
 
-### 3. Path MTU is stuck at 1024
+### 3. Path MTU above 1024 failed before 0.606
+
+With MelonDMA 0.606 a bench run whose client asked for 4096 passed every payload check
+([receipt](../receipts/2026-12-23-studio-spark-roce-melondma-0606/README.md)). The report does not hold the path MTU that the two ends agreed
+on, so it does not prove that packets above 1024 crossed the cable. 1024 stays the default. The rest of this section is
+about the builds before that.
 
 Raising the path MTU above 1024 fails with completion error 12
 (`IBV_WC_RETRY_EXC_ERR`): the QP reaches RTS, the WRITE is posted, retries run
@@ -118,6 +123,23 @@ All transfers below were payload-verified on both ends.
 | Same, peer MTU 9000 (`active_mtu` 4096) | 9.08 Gbit/s, 1082 ops/s |
 | Path MTU sweep | 1024 works; 2048 and 4096 fail (retry exceeded) |
 
+These runs are from a driver before 0.606.
+
+### MelonDMA 0.606, Mac Studio and DGX Spark, 2026-12-23
+
+`roce_bench --mode ab`, one run for each path MTU that the client asked for. The TCP column is the same bench on the
+same cable, before the driver took the card.
+
+| | Asked for 1024 | Asked for 4096 | TCP |
+| --- | ---: | ---: | ---: |
+| Spark to Mac, 16 MiB | **22.53 Gb/s** | 22.12 Gb/s | 17.1 to 20.2 Gb/s |
+| Mac to Spark, 16 MiB | 9.75 Gb/s | **13.75 Gb/s** | 11.3 to 11.9 Gb/s |
+| 16 KiB send with its acknowledgement, Spark to Mac, p50 | **19.81 µs** | 27.15 µs | 349 to 553 µs |
+| 16 KiB float32 allreduce, p50 | 38.08 µs | **34.11 µs** | 234 to 393 µs |
+
+The gain is in small messages. Two runs an hour later did not start, because the driver refused to register memory, so
+these figures have not been repeated ([receipt](../receipts/2026-12-23-studio-spark-roce-melondma-0606/README.md)).
+
 ### Driver loopback (no wire), 64 iterations
 
 | Size | µs/msg | Aggregate |
@@ -126,10 +148,10 @@ All transfers below were payload-verified on both ends.
 | 1 MiB | 866.73 | 9.76 Gbit/s |
 | 4 MiB | 3460.89 | 9.72 Gbit/s |
 
-The loopback ceiling matters: the wire result matches it, so the current
-9.4 Gbit/s is a post/completion limit in the driver, not the 40 Gb/s
-Thunderbolt tunnel. A larger MTU removes per-packet overhead only after that
-limit moves.
+The loopback ceiling mattered in that driver: the wire result matched it, so its
+9.4 Gbit/s was a post/completion limit in the driver, not the 40 Gb/s
+Thunderbolt tunnel. The 0.606 runs above are well past it into the Mac, and at
+or past it out of the Mac.
 
 ### Contrast: plain TCP over the same cable
 
@@ -254,6 +276,5 @@ Two limits worth knowing before you build on this:
 - Large weights and KV move with RDMA WRITE. A shared-storage Metal buffer can
   be registered (`melon_reg_metal_mr()`); a private `MTLBuffer` cannot, and the
   GPU does not ring the NIC doorbell — copies go through pinned staging memory.
-- The MTU fix in the dext is pending; until the port operational MTU is
-  programmed and reported, keep the path MTU at 1024 and expect about
-  9.4 Gbit/s of verified RDMA WRITE on this hardware.
+- Keep the path MTU at 1024 unless both ends were started with a larger one and a
+  bench run passed with it (section 3 above).
