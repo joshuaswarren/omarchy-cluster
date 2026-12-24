@@ -483,13 +483,21 @@ def _drift_checks(pair, fa, fb, cable):
     checks, names = [], (pair["a"], pair["b"])
     pin = pair.get("pinned")
     if pin:
-        gone = ["%s on %s" % (ip, node) for node, f, ip in ((names[0], fa, pin.get("a_ip")),
-                                                              (names[1], fb, pin.get("b_ip")))
-                if ip not in [addr for _, addr in probe.iface_ips(f)]]
+        gone, moved = [], []
+        for side, node, facts in (("a", names[0], fa), ("b", names[1], fb)):
+            ip, iface = pin.get(f"{side}_ip"), pin.get(f"{side}_iface")
+            owners = [i.get("name") for i, addr in probe.iface_ips(facts) if addr == ip]
+            if not owners:
+                gone.append(f"{ip} on {node}")
+            elif iface and iface not in owners:
+                moved.append(f"{ip} on {node} is no longer on {iface}")
         if gone:
             checks.append(_check("drift", FAIL, "links.json pins a route whose address is gone (%s): probe again"
                                  % ", ".join(gone), pair=names))
-        elif pin.get("rdma_capable"):
+        if moved:
+            checks.append(_check("drift", FAIL, "links.json pins a route whose address has moved (%s): probe again"
+                                 % ", ".join(moved), pair=names))
+        if not gone and not moved and pin.get("rdma_capable"):
             off = [node for node, f, name in ((names[0], fa, pin.get("a_iface")), (names[1], fb, pin.get("b_iface")))
                    if not any(i.get("name") == name and i.get("rdma") for i in f.get("interfaces", []))]
             if off:
@@ -633,7 +641,7 @@ def _cluster_checks(facts, links, pair_checks):
     if len(names) < 2:
         checks.append(_check("connected", SKIP, "fewer than two nodes answered"))
         return checks
-    # A failed probe or a vanished pinned address cannot be an edge, even if the old pin is still in the table.
+    # A failed probe or a stale pinned address cannot be an edge, even if the old pin is still in the table.
     unavailable = {frozenset(c["pair"]) for c in pair_checks
                    if c["status"] == FAIL and c["check"] in ("probed", "drift")}
     links = {"pairs": [p for p in links.get("pairs", []) if frozenset((p["a"], p["b"])) not in unavailable]}
