@@ -38,8 +38,8 @@ def pair(**changes):
     return melon_pair.validate(raw)
 
 
-def address(ip="169.254.0.2", mtu=9000, flags=("BROADCAST", "MULTICAST", "UP", "LOWER_UP")):
-    return json.dumps([{"ifname": "enp1s0f0np0", "flags": flags, "mtu": mtu,
+def address(ip="169.254.0.2", mtu=9000, flags=("BROADCAST", "MULTICAST", "UP", "LOWER_UP"), mac="02:00:00:00:00:0b"):
+    return json.dumps([{"ifname": "enp1s0f0np0", "flags": flags, "mtu": mtu, "address": mac,
                         "addr_info": [{"family": "inet", "local": ip, "prefixlen": 16}]}])
 
 
@@ -131,14 +131,15 @@ def test_serve_gives_each_rank_its_own_end_of_the_link(monkeypatch):
     both = {"OMARCHY_RANK_TRANSPORT": "roce", "OMARCHY_ROCE_MTU": "4096"}
     assert cli._rank_env(args, 0) == dict(both, OMARCHY_ROCE_LOCAL_IP="169.254.0.1", MELONDMA_LOCAL_IP="169.254.0.1",
                                           MELONDMA_LOCAL_MAC="02:00:00:00:00:0a", MELONDMA_REMOTE_MAC="02:00:00:00:00:0b",
-                                          DYLD_LIBRARY_PATH="/opt/MelonDMA/build")
-    assert cli._rank_env(args, 1) == dict(both, OMARCHY_ROCE_LOCAL_IP="169.254.0.2")
+                                          DYLD_LIBRARY_PATH="/opt/MelonDMA/build", PYTHONPATH="/opt/cluster/src")
+    assert cli._rank_env(args, 1) == dict(both, OMARCHY_ROCE_LOCAL_IP="169.254.0.2", PYTHONPATH="/srv/cluster/src")
 
 
 def test_the_spark_can_be_rank_0(monkeypatch):
     args = served(monkeypatch, melon_pair.serve_argv(pair(rank0="linux"), "m", "4,32"))
     assert args.nodes == "spark,studio"
     assert "MELONDMA_LOCAL_IP" not in cli._rank_env(args, 0) and cli._rank_env(args, 1)["MELONDMA_LOCAL_IP"] == "169.254.0.1"
+    assert [cli._rank_env(args, r)["PYTHONPATH"] for r in range(2)] == ["/srv/cluster/src", "/opt/cluster/src"]
 
 
 def test_what_the_user_adds_wins(monkeypatch):
@@ -226,6 +227,9 @@ def test_a_driver_that_is_enabled_and_registers_nothing_fails():
     ({"address": (1, "", 'Device "enp1s0f0np0" does not exist.')}, "linux address", "does not exist"),
     ({"address": address(flags=["NO-CARRIER", "BROADCAST", "MULTICAST", "UP"])}, "linux address", "enp1s0f0np0 has no link"),
     ({"address": address(flags=["BROADCAST", "MULTICAST"])}, "linux address", "enp1s0f0np0 has no link"),
+    ({"address": address(mac="02:00:00:00:00:ff")}, "linux address", "reports MAC 02:00:00:00:00:ff"),
+    ({"address": address(mac=None)}, "linux address", "reports MAC unknown"),
+    ({"address": address().replace("enp1s0f0np0", "enp1s0f0np1")}, "linux address", "enp1s0f0np0 has no address"),
     ({"neighbour": "[]"}, "linux neighbour", "sudo ip neigh replace 169.254.0.1 lladdr 02:00:00:00:00:0a dev enp1s0f0np0 nud permanent"),
     ({"neighbour": neighbour(state="STALE")}, "linux neighbour", "answers no ARP"),
     ({"neighbour": neighbour(mac="02:00:00:00:00:ff")}, "linux neighbour", "answers no ARP"),
@@ -233,6 +237,9 @@ def test_a_driver_that_is_enabled_and_registers_nothing_fails():
     ({"linux": (1, "", "/usr/bin/python3: No module named omarchy_cluster.melon_pair")}, "linux register", "/srv/cluster/src on spark has no melon_pair"),
     ({"linux": (1, "", "ModuleNotFoundError: No module named 'numpy'")}, "linux register", "cannot be read: ModuleNotFoundError: No module named 'numpy'"),
     ({"mac": (142, "", "Alarm clock: 14")}, "mac register", "exited 142 with output that cannot be read: Alarm clock"),
+    ({"mac": (1, REGISTERED, "remote command failed")}, "mac register", "exited 1 despite reporting success"),
+    ({"linux": REGISTERED.replace("true", '"false"')}, "linux register", "output that cannot be read"),
+    ({"linux": REGISTERED.replace("67109184", "4096")}, "linux register", "output that cannot be read"),
     ({"mac": bootstrap.BootstrapError("ssh to me@studio timed out")}, "mac register", "timed out"),
 ])
 def test_each_fault_is_found_and_named(answers, name, message):
@@ -311,7 +318,7 @@ def test_the_exit_code_of_check_says_whether_the_pair_is_ready(pair_file, capsys
 
 
 @pytest.mark.parametrize("result, code, status", [
-    ({"ok": True, "gid_index": 3, "registered_bytes": 4096}, 0, melon_pair.OK), ({"ok": False, "reason": "no device"}, 1, melon_pair.FAIL)])
+    (json.loads(REGISTERED), 0, melon_pair.OK), ({"ok": False, "reason": "no device"}, 1, melon_pair.FAIL)])
 def test_here_as_check_starts_it_over_ssh_prints_what_check_reads(monkeypatch, capsys, result, code, status):
     """From the words of the remote command, by way of sys.argv, to the row in the report. The device is not opened."""
     asked, alarms = [], []

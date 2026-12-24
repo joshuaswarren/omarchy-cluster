@@ -18,11 +18,10 @@ import sys
 import pytest
 
 from omarchy_cluster import cli, melon_pair
-from test_melon_pair import EXTENSIONS, PAIR, neighbour
+from test_melon_pair import EXTENSIONS, PAIR, address, neighbour
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-ADDRESS = json.dumps([{"ifname": "enp1s0f0np0", "flags": ["BROADCAST", "MULTICAST", "UP", "LOWER_UP"], "mtu": 9000,
-                       "addr_info": [{"family": "inet", "local": "169.254.0.2", "prefixlen": 16}]}])
+ADDRESS = address()
 # In each end's Python before melon_pair is there. On the Mac the driver's library learns its address from the environment.
 CARD = '''
 import json, os, pathlib, signal, time

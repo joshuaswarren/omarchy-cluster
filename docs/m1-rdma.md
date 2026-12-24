@@ -220,7 +220,7 @@ checks the link first. Write one file for the pair, with full paths, and keep it
 ```
 
 `node` is the name in `omarchy-cluster discover`. The Mac's `python` is the one with the user client entitlement (section 1
-above). `src` holds the checkout that the agent runs, with `libroce_shim.so` built on each end by
+above). `src` is the checkout used by both the check and the launched rank, with `libroce_shim.so` built on each end by
 `tools/build-roce-shim.sh`; `"shim"` names another place for it. `rank0` runs the last layers and answers requests.
 
 ```sh
@@ -231,7 +231,7 @@ python3 -m omarchy_cluster.melon_pair serve pair.json --model <MODEL> --split 32
 
 - **`check` registers memory on both ends**, as a rank does. On 2026-12-23 the driver was listed as `activated enabled` and
   refused that ([receipt](../receipts/2026-12-23-studio-spark-roce-melondma-0606/README.md)). It also looks at the driver,
-  the Linux port's address, link and MTU, and the pinned neighbour. It reports and repairs nothing. `serve` starts nothing when
+  the Linux port's IP, MAC, link and MTU, and the pinned neighbour. It reports and repairs nothing. `serve` starts nothing when
   one of these fails.
 - **The transport is `roce`, not `auto`.** With `auto` a link that does not come up means a model that runs over the LAN,
   because the cable has no TCP interface while the driver has the card.
