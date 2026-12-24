@@ -674,3 +674,26 @@ def test_check_links_prints_the_report_and_exits_2_when_a_link_is_gone(cluster, 
     cli.main(["check-links", "--links", now, "--json"])
     report = json.loads(capsys.readouterr().out)
     assert (report["ready"], report["strict"]) == (True, False)
+
+
+def test_a_prefix_an_agent_cannot_read_hides_no_other_network_but_gives_this_node_none():
+    """`prefix: 0` (or an unreadable one) is how an agent says it does not know: the address joins no
+    network of its own, instead of a guess."""
+    facts = {"interfaces": [{"ips": [{"ip": "169.254.2.1", "prefix": 0}]}]}
+    assert ld._network(facts, "169.254.2.1") is None
+    facts["interfaces"][0]["ips"][0]["prefix"] = "unreadable"
+    assert ld._network(facts, "169.254.2.1") is None
+    facts["interfaces"][0]["ips"][0]["prefix"] = 16
+    assert str(ld._network(facts, "169.254.2.1")) == "169.254.0.0/16"
+
+
+def test_a_pair_of_nodes_gets_connected_but_no_ring_check():
+    """With fewer than three nodes there is no ring to order: `connected` says all, and no `ring` row
+    pretends one was tried."""
+    route = {"a_node": "big", "a_ip": "169.254.11.1", "b_node": "lap",
+             "b_ip": "169.254.11.2", "gbps_a2b": 9.0, "gbps_b2a": 9.0,
+             "rtt_tcp_ms": 0.2, "eligible_for_decode": True}
+    links = {"generated": "by hand", "pairs": [
+        {"a": "big", "b": "lap", "routes": [route], "pinned": probe.pin_pair([route])}]}
+    checks = ld._cluster_checks({"big": {"interfaces": []}, "lap": {"interfaces": []}}, links)
+    assert [(c["check"], c["status"]) for c in checks] == [("connected", "ok")]

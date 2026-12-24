@@ -263,3 +263,26 @@ def test_plan_prints_the_command_that_serve_would_start(tmp_path, capsys):
     printed = capsys.readouterr().out.splitlines()[-1]
     assert melon_pair.main(["serve", *words], ssh=ends, call=lambda command: started.append(command) or 0) == 0
     assert [shlex.split(printed)] == started
+
+
+def test_here_prints_its_result_and_exit_codes_by_ok(monkeypatch, capsys):
+    monkeypatch.setattr(melon_pair, "here",
+                        lambda local_ip, path_mtu: {"ok": True, "mtu": path_mtu})
+    assert melon_pair.main(["here", "--local-ip", "169.254.0.1", "--path-mtu", "2048"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "mtu": 2048}
+    monkeypatch.setattr(melon_pair, "here", lambda local_ip, path_mtu: {"ok": False})
+    assert melon_pair.main(["here", "--local-ip", "169.254.0.1"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"ok": False}
+
+
+def test_check_takes_no_arguments_after_the_separator():
+    with pytest.raises(SystemExit):
+        melon_pair.main(["check", "pair.json", "--", "stray"])
+
+
+def test_plan_appends_separator_arguments_to_the_serve_command(tmp_path, capsys):
+    pair_file = tmp_path / "pair.json"
+    pair_file.write_text(json.dumps(PAIR))
+    assert melon_pair.main(["plan", str(pair_file), "--model", "m", "--split", "1,1", "--", "stray"]) == 0
+    out = capsys.readouterr().out
+    assert out.rstrip().endswith("stray"), out
