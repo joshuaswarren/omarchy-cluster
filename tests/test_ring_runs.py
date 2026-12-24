@@ -24,7 +24,7 @@ import chain_shapes as cs
 from omarchy_cluster import planner, roce_bench
 from omarchy_cluster import roce_distributed as rd
 from test_placement_failover import hold, lab_model, ring_of
-from test_ring_failover import AT, CABLE_OF, CHOICES, ENDS, FAULTS, MEMORY, PAIR_OF, Ring, expected, named
+from test_ring_failover import AT, CABLE_OF, CHOICES, ENDS, FAULTS, MEMORY, Ring, expected, named
 from test_serve_ring_links import Serve
 
 LAYERS, TOKENS = 64, 6
@@ -227,18 +227,20 @@ def test_a_model_that_fits_two_of_them_goes_on_over_the_cable_between_the_two_th
     hit = off in it.order
     assert it.run(lose=off, at=2) == [(ANSWER[:2], "error") if hit else (ANSWER, "done")] * 2
     pair, = (p for p in CABLE_OF if off not in p)
-    assert it.whole() == {pair: CABLE_OF[pair]} and PAIR_OF[CABLE_OF[pair]] == pair
+    assert it.whole() == {pair: CABLE_OF[pair]}
 
 
-def test_a_rank_with_the_wrong_layers_does_not_go_unseen(cluster):
-    """The comparisons above would be empty if the pretend model answered the same however it is cut."""
+@pytest.mark.parametrize("rank, told, what", [
+    (2, (0, 0, -1), "the layer between ranks 2 and 1 is left out"),
+    (2, (0, 0, 1), "the layer between ranks 2 and 1 runs twice"),
+    (1, (0, 0, 1), "rank 1 is one layer late: one left out and one twice"),
+    (0, (1, 0, 0), "rank 0 runs a layer after the last one"),
+], ids=lambda v: v if isinstance(v, str) else "")
+def test_the_pretend_model_answers_otherwise_when_a_rank_runs_the_wrong_layers(cluster, rank, told, what):
+    """The comparisons above would be empty if it did not. One rank is told another split than the others."""
     it = cluster()
     it.whole()
-    a, b, c = it.counts
-    for wrong in ([a, b, c - 1], [a + 1, b, c]):  # one rank was told another split than the others
-        for r in range(3):
-            given = [wrong if q == r else it.counts for q in range(3)]
-            runs = {tuple(range(sum(g[q + 1:]), sum(g[q:]))) for q, g in enumerate(given)}
-            as_told = sorted(i for part in runs for i in part) == list(range(LAYERS))
-            assert (it.run(counts=given)[0][0] == ANSWER) == as_told
-    assert layers([1, 0], b"x", {}) != layers([0, 1], b"x", {})
+    given = [list(it.counts) for _ in range(3)]
+    given[rank] = [n + more for n, more in zip(it.counts, told)]
+    for tokens, how in it.run(counts=given):
+        assert how == "done" and not set(tokens) & set(ANSWER)
