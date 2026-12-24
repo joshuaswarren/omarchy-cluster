@@ -194,12 +194,15 @@ def _route(a, b, iface_a, iface_b, ip_a, ip_b, gbps, rtt_ms, **more):
     return route
 
 
-LAB = {"studio": 128, "spark": 128, "m5": 32, "m2max": 64}  # GB of unified memory
+# GB of unified memory, made up: two large machines and two small ones. The lab's own sizes and cables are in
+# test_fleet_placement.py.
+LAB = {"studio": 128, "spark": 128, "m5": 32, "m2max": 64}
 
 
 def lab():
-    """Four machines laid out like the lab's: every pair on a LAN, Studio and Spark also on a 100GbE cable
-    with a verified RDMA path, the two laptops also on a Thunderbolt cable, Studio and the M5 on a second one."""
+    """Four machines with the lab's names and kinds of link, not its sizes: every pair on a LAN, Studio and Spark
+    also on a 100GbE cable with a verified RDMA path, the two laptops also on a Thunderbolt cable, Studio and the
+    M5 on a second one."""
     nodes = {name: {"unified_memory": True, "memory_total_bytes": gb * GB, "memory_free_bytes": int(gb * GB * 0.85)}
              for name, gb in LAB.items()}
     lan = {"studio": (10.0, "en0"), "spark": (10.0, "enP7s7"), "m5": (2.5, "enp4s0u1"), "m2max": (2.5, "enu1")}
