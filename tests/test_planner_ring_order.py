@@ -187,3 +187,9 @@ def test_ring_hops_and_bottleneck_agree(order):
     else:
         with pytest.raises(ValueError):
             planner.ring_bottleneck(links, order)
+
+
+def test_an_empty_node_list_is_returned_not_weighed():
+    """No names is no ring: fail closed with the input, not a crash on the empty hop list."""
+    assert planner.order_ring_by_links([], LINKS) == []
+    assert planner.order_ring_by_links([], {"pairs": []}) == []

@@ -39,6 +39,19 @@ class TestSharedMtu:
         for a, b in ((4096, 2048), (512, None), (999, 333), (4096, 1)):
             assert roce_transport.shared_mtu_enum(a, b) in set(roce_transport.MTU_ENUM.values())
 
+    def test_a_non_enum_announcement_floors_to_the_largest_size_it_fits(self):
+        # An end that announces a real-but-unlisted size must not be sent a
+        # bigger packet: 700 floors to 512, not the old flat 1024 fallback.
+        size_of = {v: k for k, v in roce_transport.MTU_ENUM.items()}
+        assert size_of[roce_transport.shared_mtu_enum(700, 4096)] == 512
+        assert size_of[roce_transport.shared_mtu_enum(4096, 700)] == 512  # symmetric
+        assert size_of[roce_transport.shared_mtu_enum(300, 2048)] == 256
+        # Nothing expressible fits a sub-256 announcement: the smallest enum wins.
+        assert size_of[roce_transport.shared_mtu_enum(255, 512)] == 256
+        # Enum entries and the sizes above them are unchanged.
+        assert size_of[roce_transport.shared_mtu_enum(1500, 4096)] == 1024
+        assert size_of[roce_transport.shared_mtu_enum(9000, 2048)] == 2048
+
 
 class TestRankEnvironment:
     """What each end needs to open its card, and how the two ranks are told about it."""
