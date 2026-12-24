@@ -100,9 +100,10 @@ def test_an_address_pair_through_the_other_cables_interface_is_marked_and_not_el
     assert {r["a_iface"] for r in other} == {"thunderbolt1"} and len(other) == 4  # mid's interface to big
     assert not any(r["thunderbolt"] or r["eligible_for_decode"] for r in other)
     assert {r["link_class"] for r in other} == {"network", "wifi"}  # none is a "cable"
-    # mid's cable address towards lap's Ethernet is as it was: a wired route that is not the cable
+    # mid's cable address towards lap's Ethernet is no link of its own either: out on one, back on the other
     mixed = [r for r in routes if r["a_iface"] == "thunderbolt0" and r["b_iface"] == "enu1"]
-    assert len(mixed) == 1 and mixed[0]["eligible_for_decode"] and "other_cable" not in mixed[0]
+    assert len(mixed) == 1 and mixed[0]["two_links"] and "other_cable" not in mixed[0]
+    assert not mixed[0]["eligible_for_decode"] and not mixed[0]["thunderbolt"]
     # between the two ends every address pair with a Thunderbolt interface goes through a cable to mid
     ends = probe.candidate_routes(big, lap)
     assert sum(1 for r in ends if r.get("other_cable")) == 7 and len(ends) == 16

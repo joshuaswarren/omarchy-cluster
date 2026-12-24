@@ -115,6 +115,12 @@ and is never pinned, even when something answers on it (with `arp_ignore` 0, the
 the kernel carries it over another interface). A node that does not report `tb_peer`
 (macOS, an older agent) is treated as before.
 
+An address pair of one node's cable and the other node's network is recorded with
+`two_links: true` when that other node is on the cable's network too: it goes out over the
+cable and comes back over the network. The probe binds its source address and can get an
+answer there where an engine, which binds none, gets no connection, so such a pair is not
+decode-eligible, gets no bandwidth test and is never pinned or used as a control route.
+
 An `rdma_capable` route is then proved by one small transfer each way through the two
 agents (`roce_verify`), and only a verified route gets a `latency_us`; hops use the route
 when that is 50 us or less. The sending agent reports two times. `write_us` is one RDMA
