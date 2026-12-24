@@ -1866,6 +1866,43 @@ def test_open_hop_entries_dedupes_a_single_context_loader():
         shim.close()
 
 
+def test_open_hop_entries_keeps_the_wires_that_opened():
+    """A second context that opens but has no RoCEv2 GID entry (MelonDMA on
+    the Mac Studio) ends the wire count there; the first wire still carries
+    the hop, and the context that could not is closed."""
+    good = roce_transport.FakeShim(qp=300)
+    no_gid = roce_transport.FakeShim(qp=301, gid_table=["00" * 16])
+    spare = roce_transport.FakeShim(qp=302)
+    shims = [good, no_gid, spare]
+    for shim in shims:
+        shim.open()
+    handed = iter(shims)
+    entries = roce_transport._open_hop_entries(
+        3, {"path_mtu": 1024, "local_ip": "169.254.162.106"},
+        lambda: next(handed))
+    try:
+        assert [e[0] for e in entries] == [good]
+        assert no_gid.closed
+        assert not good.closed
+        # the loader is not asked again once a wire failed to come up
+        assert next(handed) is spare
+    finally:
+        for shim in shims:
+            shim.close()
+
+
+def test_open_hop_entries_first_wire_failure_still_raises():
+    """With no wire up there is nothing to fall back on inside the hop: the
+    failure reaches the caller, which takes the HTTP path."""
+    no_gid = roce_transport.FakeShim(qp=301, gid_table=["00" * 16])
+    no_gid.open()
+    with pytest.raises(roce_transport.RoceUnavailable):
+        roce_transport._open_hop_entries(
+            2, {"path_mtu": 1024, "local_ip": "169.254.162.106"},
+            lambda: no_gid)
+    assert no_gid.closed
+
+
 def _fake_multi_agent(monkeypatch, pairs, remote, collapse=False):
     """A _post_agent_json stand-in for the arm+go KV sender. collapse=True
     emulates a pre-multi-wire agent: it ignores the wires offer and answers

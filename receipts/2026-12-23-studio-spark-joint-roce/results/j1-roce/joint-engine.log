@@ -1,0 +1,17 @@
+joint engine on :8045 (prefill http://192.168.10.105:8052 -> decode http://127.0.0.1:8046, slot 0)
+librdma_shim: QP[2107392] direct SQ mapped size=4096 uar=33 bf=0x800 bf_buf=256 db=0x80
+librdma_shim: CQ[4204032] overcommitted: 128 queue entries complete into 64 CQEs (QP[2107392] added 128); it overflows if that many are outstanding at once
+librdma_shim: QP[2109440] direct SQ mapped size=4096 uar=34 bf=0x800 bf_buf=256 db=0x80
+librdma_shim: CQ[4206080] overcommitted: 128 queue entries complete into 64 CQEs (QP[2109440] added 128); it overflows if that many are outstanding at once
+librdma_shim: QP[2111488] direct SQ mapped size=4096 uar=33 bf=0x800 bf_buf=256 db=0x80
+librdma_shim: CQ[4208128] overcommitted: 128 queue entries complete into 64 CQEs (QP[2111488] added 128); it overflows if that many are outstanding at once
+librdma_shim: QP[2113536] direct SQ mapped size=4096 uar=34 bf=0x800 bf_buf=256 db=0x80
+librdma_shim: CQ[4210176] overcommitted: 128 queue entries complete into 64 CQEs (QP[2113536] added 128); it overflows if that many are outstanding at once
+librdma_shim: QP[2115584] direct SQ mapped size=4096 uar=33 bf=0x800 bf_buf=256 db=0x80
+librdma_shim: CQ[4212224] overcommitted: 128 queue entries complete into 64 CQEs (QP[2115584] added 128); it overflows if that many are outstanding at once
+librdma_shim: QP[2117632] direct SQ mapped size=4096 uar=34 bf=0x800 bf_buf=256 db=0x80
+librdma_shim: CQ[4214272] overcommitted: 128 queue entries complete into 64 CQEs (QP[2117632] added 128); it overflows if that many are outstanding at once
+librdma_shim: QP[2119680] direct SQ mapped size=4096 uar=33 bf=0x800 bf_buf=256 db=0x80
+librdma_shim: CQ[4216320] overcommitted: 128 queue entries complete into 64 CQEs (QP[2119680] added 128); it overflows if that many are outstanding at once
+librdma_shim: QP[2121728] direct SQ mapped size=4096 uar=34 bf=0x800 bf_buf=256 db=0x80
+librdma_shim: CQ[4218368] overcommitted: 128 queue entries complete into 64 CQEs (QP[2121728] added 128); it overflows if that many are outstanding at once

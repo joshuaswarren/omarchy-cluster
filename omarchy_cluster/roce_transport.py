@@ -1627,7 +1627,10 @@ def _hop_wires():
 def _open_hop_entries(count, route, loader):
     """(shim, receiver RoceLink) pairs for one hop, up to `count` wires.
     A loader that cannot open another distinct context (None, or the same
-    shim twice - one context hosts one QP) simply yields fewer wires."""
+    shim twice - one context hosts one QP) simply yields fewer wires, and so
+    does a context that opens but cannot carry a link once one wire is up:
+    under MelonDMA a second context has no RoCEv2 GID entry, and letting
+    that failure out sent every hop on the Mac Studio back to HTTP."""
     entries = []
     seen = set()
     try:
@@ -1640,6 +1643,11 @@ def _open_hop_entries(count, route, loader):
                 link = RoceLink(shim, "receiver", ring=True,
                                 path_mtu=route.get("path_mtu"),
                                 local_ip=route.get("local_ip"))
+            except RoceUnavailable:
+                shim.close()
+                if entries:
+                    break       # the wires already up carry the hop
+                raise
             except BaseException:
                 shim.close()
                 raise

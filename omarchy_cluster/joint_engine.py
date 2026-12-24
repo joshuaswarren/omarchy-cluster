@@ -464,7 +464,11 @@ def joint_generate(cfg, req, transport=None):
             def transport(name, src, dst, timeout=600.0):
                 try:
                     return roce(name, src, dst, timeout)
-                except roce_transport.RoceUnavailable:
+                except roce_transport.RoceUnavailable as e:
+                    # say why: the reply only shows transport "lan", and a
+                    # hop that never used its RoCE route looked healthy
+                    print("joint: RoCE KV hop unavailable (%s); using the agent HTTP path" % e,
+                          file=sys.stderr, flush=True)
                     return base(name, src, dst, timeout)  # tools absent: TCP as before
     with _REQUEST_LOCK:
         res = _joint_generate_locked(cfg, req, transport)
