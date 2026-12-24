@@ -49,9 +49,9 @@ def validate(pair):
     if not isinstance(pair, dict) or set(pair) - {"mac", "linux", "rank0", "path_mtu"}:
         raise ValueError('the pair file wants "mac", "linux" and, when they differ from the defaults, "rank0" and "path_mtu"')
     out = {"rank0": pair.get("rank0", "mac"), "path_mtu": pair.get("path_mtu", 1024)}
-    if out["rank0"] not in _FIELDS:
+    if out["rank0"] not in tuple(_FIELDS):  # a JSON list or object cannot be looked up in a dict
         raise ValueError('rank0 must be "mac" or "linux", got %r' % (out["rank0"],))
-    if out["path_mtu"] not in roce_transport.MTU_ENUM:
+    if type(out["path_mtu"]) is not int or out["path_mtu"] not in roce_transport.MTU_ENUM:  # 4096.0 == 4096
         raise ValueError("path_mtu must be one of %s, got %r" % (sorted(roce_transport.MTU_ENUM), out["path_mtu"]))
     for side, (required, optional) in _FIELDS.items():
         end = pair.get(side)
@@ -68,11 +68,15 @@ def validate(pair):
         end = dict(end, roce_mac=end["roce_mac"].lower())
         for name in ("lan_ip", "roce_ip"):
             try:
-                ipaddress.IPv4Address(end[name])
+                ip = ipaddress.IPv4Address(end[name])
             except ValueError:
                 raise ValueError("%s.%s: %r is no IPv4 address" % (side, name, end[name])) from None
+            if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_reserved:
+                raise ValueError("%s.%s: %r is not the address of one machine" % (side, name, end[name]))
         if not _MAC.fullmatch(end["roce_mac"]):
             raise ValueError("%s.roce_mac: %r is no MAC address" % (side, end["roce_mac"]))
+        if int(end["roce_mac"][:2], 16) & 1 or end["roce_mac"] == "00:00:00:00:00:00":  # bit 0: multicast
+            raise ValueError("%s.roce_mac: %r is not the address of one card" % (side, end["roce_mac"]))
         for name in ("python", "src", "melondma_lib", "shim"):  # a remote shell would not expand ~ in a quoted word
             if name in end and not end[name].startswith("/"):
                 raise ValueError("%s.%s: %r must be a full path" % (side, name, end[name]))
@@ -80,6 +84,10 @@ def validate(pair):
     for name in ("node", "lan_ip", "roce_ip", "roce_mac"):
         if out["mac"][name] == out["linux"][name]:
             raise ValueError("%s is %r on both ends" % (name, out["mac"][name]))
+    for side in _FIELDS:
+        if out[side]["lan_ip"] in (out["mac"]["roce_ip"], out["linux"]["roce_ip"]):
+            raise ValueError("%s.lan_ip: %r is on the RoCE cable, which has no TCP interface while MelonDMA has the card" % (
+                side, out[side]["lan_ip"]))
     return out
 
 
@@ -178,6 +186,8 @@ def _address(pair, out):
     mtu = max([link.get("mtu", 0) for link in links] or [0])
     if end["roce_ip"] not in ips:
         return FAIL, "%s has no address %s" % (end["iface"], end["roce_ip"])
+    if not any("LOWER_UP" in link.get("flags", []) for link in links):  # the address can stay when the cable is out
+        return FAIL, "%s has no link: the port is down, or the cable is out" % end["iface"]
     if mtu < pair["path_mtu"] + MTU_OVERHEAD:
         return FAIL, "%s has MTU %d; a path MTU of %d needs %d or more" % (
             end["iface"], mtu, pair["path_mtu"], pair["path_mtu"] + MTU_OVERHEAD)
