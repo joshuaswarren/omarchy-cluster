@@ -146,7 +146,7 @@ def test_stored_one_way_pin_is_replaced_by_the_best_two_way_route():
     nodes = {"a": facts(100, 128), "b": facts(80, 94)}
     plan = planner.plan_placement(nodes, stale_links(), INFO, max_stages=2)
     assert plan["mode"] == "pipeline"
-    assert plan["boundaries"][0]["route"].startswith("en0:10.0.0.1")
+    assert plan["boundaries"][0]["route"] == "en1:10.0.0.2 -> en0:10.0.0.1"
     assert plan["boundaries"][0]["gbps"] == 1.992
     route = planner.pinned_route(stale_links(), "a", "b")
     assert (route["a_iface"], route["a_ip"]) == ("en0", "10.0.0.1")

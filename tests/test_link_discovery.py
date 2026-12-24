@@ -497,6 +497,24 @@ def test_a_pair_whose_only_link_is_the_cable_is_told_its_fallback_rides_the_cabl
     assert detail(report, "route", ("m5", "spark"))[0].endswith(": only Wi-Fi or overlay routes carried traffic")
 
 
+def test_boltlink_control_does_not_reuse_a_pin_for_the_middle_nodes_other_cable():
+    stale = {"a_ip": "10.77.1.2", "b_ip": "10.77.1.1", "thunderbolt": True,
+             "eligible_for_decode": True, "gbps_a2b": 10.0, "gbps_b2a": 10.0}
+    other_cable = dict(stale, other_cable=True)
+    valid = dict(stale, a_ip="10.77.2.1", b_ip="10.77.2.2", gbps_a2b=8.0, gbps_b2a=8.0)
+    pair = {"a": "m2max", "b": "m5", "pinned": stale, "routes": [other_cable, valid],
+            "tb_xdma": {"eligible": True, "cabled": True}}
+    assert ld.control_route(pair) is valid
+    pair["routes"].pop()  # only the unusable row remains
+    assert ld.control_route(pair) is None
+    check = ld._control_check(pair)
+    assert check["status"] == ld.WARN
+    assert "no usable TCP route" in check["detail"]
+    pair["routes"].clear()
+    assert probe.current_pin(pair) is None
+    assert ld.control_route(pair) is None
+
+
 def test_what_another_machine_or_a_mangled_file_says_is_left_out_not_crashed_on(cluster):
     nodes, links = cluster.probe()
 

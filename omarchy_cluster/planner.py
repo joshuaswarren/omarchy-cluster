@@ -483,23 +483,16 @@ def choose_split(layer_ms, caps, n_layers):
     return split
 
 
+def _link_pair(links, a, b):
+    return next((p for p in links.get("pairs", []) if {p.get("a"), p.get("b")} == {a, b}), None)
+
+
 def pinned_route(links, a, b):
     """The usable route between two nodes that carried traffic in both directions, else None.
     If an old pin lacks one direction or describes a route no longer eligible as a link
     of its own, drop it and rank the pair's stored routes again."""
-    for pair in links.get("pairs", []):
-        names = {pair.get("a"), pair.get("b")}
-        if names == {a, b}:
-            stored, routes = pair.get("pinned"), pair.get("routes", [])
-            if stored and routes and stored.get("a_ip") and stored.get("b_ip"):
-                # A persisted pin is a separate copy of the row. Use its address
-                # pair to find the current measurements and cable classification.
-                ips = (stored["a_ip"], stored["b_ip"])
-                stored = next((r for r in routes if (r.get("a_ip"), r.get("b_ip")) == ips), None)
-            if stored and probe.usable(stored) and probe.measured_gbps(stored) > 0:
-                return stored
-            return probe.pin_pair(routes)
-    return None
+    pair = _link_pair(links, a, b)
+    return probe.current_pin(pair, allow_pin_only=True) if pair is not None else None
 
 
 def pair_weight(links, a, b):
@@ -716,7 +709,8 @@ def _boundaries(links, names, info):
     route falls back to its rtt_tcp_ms. Bulk stays gbps-driven - streaming reads never consume hop latency."""
     out = []
     for a, b in zip(names, names[1:]):
-        route = pinned_route(links, a, b)
+        pair = _link_pair(links, a, b)
+        route = probe.current_pin(pair, allow_pin_only=True) if pair is not None else None
         if not route:
             return None
         gbps = probe.measured_gbps(route)
@@ -724,9 +718,14 @@ def _boundaries(links, names, info):
         rtt = route.get("rtt_tcp_ms") or 0.0
         lat_us = route.get("latency_us")
         hop_ms = lat_us / 1000.0 if lat_us else rtt
+        # Older rows can omit the endpoint node names; their pair gives the order.
+        route_a, route_b = route.get("a_node"), route.get("b_node")
+        stored_a = route_a if (route_a, route_b) in ((a, b), (b, a)) else pair["a"]
+        src, dst = ("a", "b") if stored_a == a else ("b", "a")
         out.append({
             "from": a, "to": b,
-            "route": "%s:%s -> %s:%s" % (route["a_iface"], route["a_ip"], route["b_iface"], route["b_ip"]),
+            "route": "%s:%s -> %s:%s" % (route[src + "_iface"], route[src + "_ip"],
+                                         route[dst + "_iface"], route[dst + "_ip"]),
             "gbps": gbps, "rtt_ms": round(rtt, 3),
             "latency_us": lat_us, "path_mtu": route.get("path_mtu"),
             "per_token_ms": round(act_bytes * 8 / 1e9 / gbps * 1000 + hop_ms, 4),

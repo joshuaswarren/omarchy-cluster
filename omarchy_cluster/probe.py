@@ -509,6 +509,24 @@ def pin_pair(routes):
     return ranked[0] if ranked else None
 
 
+def current_pin(pair, *, allow_pin_only=False):
+    """Require a measured two-way route, resolving the pin against the candidate rows.
+
+    Placement can explicitly opt into legacy tables that carry only the pin.
+    """
+    stored, routes = pair.get("pinned"), pair.get("routes", [])
+    if not routes and not allow_pin_only:
+        return None
+    if stored and routes:
+        # The persisted pin is a copy; the route row has the current
+        # measurements and cable classification.
+        ips = (stored.get("a_ip"), stored.get("b_ip"))
+        stored = next((r for r in routes if (r.get("a_ip"), r.get("b_ip")) == ips), None) if all(ips) else None
+    if stored and usable(stored) and measured_gbps(stored) > 0:
+        return stored
+    return pin_pair(routes)
+
+
 def mcdma_pair(fa, fb):
     """Whether MCDMA could carry this pair: only when both ends report it available. "soft_transport"
     is true when either end runs a software provider (rxe, siw).

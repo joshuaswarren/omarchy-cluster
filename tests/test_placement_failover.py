@@ -138,8 +138,8 @@ def hold(nodes, links, info, off=()):
         assert [(b["from"], b["to"]) for b in plan["boundaries"]] == hops[:-1]
         for boundary in plan["boundaries"]:
             route = planner.pinned_route(links, boundary["from"], boundary["to"])
-            assert boundary["route"] == "%s:%s -> %s:%s" % (route["a_iface"], route["a_ip"], route["b_iface"],
-                                                             route["b_ip"])
+            ends = {route[s + "_node"]: "%s:%s" % (route[s + "_iface"], route[s + "_ip"]) for s in ("a", "b")}
+            assert boundary["route"] == "%s -> %s" % (ends[boundary["from"]], ends[boundary["to"]])
             assert boundary["gbps"] == probe.measured_gbps(route) and boundary["latency_us"] == route["latency_us"]
             assert boundary["gbps"] == weight(links, boundary["from"], boundary["to"])
         slowest = min(weight(links, a, b) for a, b in hops)
@@ -360,7 +360,7 @@ def test_the_100gbe_cable_pulled_keeps_the_two_large_machines_and_moves_their_ho
     plan, _ = hold(nodes, now, info)
     assert ring_of(plan) == ring_of(built) == ["studio", "spark"]
     hop = plan["boundaries"][0]
-    assert (hop["latency_us"], hop["path_mtu"]) == (None, None) and hop["route"].startswith("enP7s7:")
+    assert (hop["latency_us"], hop["path_mtu"]) == (None, None) and hop["route"].startswith("en0:")
     assert hop["gbps"] < built["boundaries"][0]["gbps"] and hop["per_token_ms"] > built["boundaries"][0]["per_token_ms"]
     assert planner.plan_placement(nodes, probed(links), info) == built
 
