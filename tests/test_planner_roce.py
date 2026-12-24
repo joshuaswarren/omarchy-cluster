@@ -90,6 +90,16 @@ def _plan(boundaries):
             "boundaries": boundaries}
 
 
+def test_a_path_mtu_of_4096_reaches_the_boundary_and_costs_the_same_hop():
+    """MelonDMA 0.606 is the first driver that passes a path MTU above 1024 (docs/m1-rdma.md), and a pair file may
+    ask for 4096. The planner carries it into the plan and scores the hop as it does at 1024: on the measured
+    latency, not on the MTU."""
+    small, large = _boundary(_roce_route()), _boundary(_roce_route(path_mtu=4096))
+    assert large["path_mtu"] == 4096
+    assert large["latency_us"] == 6.96
+    assert large["per_token_ms"] == small["per_token_ms"]
+
+
 def test_plan_table_shows_hop_microseconds_for_roce():
     """The printed boundary names the measured hop in microseconds on a
     RoCE route and keeps the rtt wording on a TCP route."""
