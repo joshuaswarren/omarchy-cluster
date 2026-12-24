@@ -810,7 +810,7 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
 
     # Attempt RoCEv2 channel setup on this rank
     roce_ch = None
-    reason = None
+    reason = None  # what went wrong at this end; peer_reason is the other end's
     try:
         shim = (shim_loader or roce_transport.load_shim)()
         if shim is None:
@@ -824,7 +824,7 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
                 shim.close()
                 raise
     except Exception as e:  # noqa: BLE001
-        reason = str(e)
+        reason = str(e) or repr(e)
         roce_ch = None
 
     try:
@@ -846,34 +846,35 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
         if peer_max <= 0:
             raise ValueError("peer max_bytes must be positive")
         shared_max = min(max_bytes, peer_max)
+        peer_reason = peer.get("reason")
 
         if roce_ch is not None and peer.get("roce_ok") and peer.get("info"):
-            conn_err = None
             try:
                 roce_ch.connect(peer["info"])
             except Exception as e:  # noqa: BLE001
-                conn_err = str(e)
-            _send_json_line(sock, {"connected": conn_err is None,
-                                   "reason": conn_err})
+                reason = str(e) or repr(e)
+            _send_json_line(sock, {"connected": reason is None,
+                                   "reason": reason})
             peer_conn = _recv_json_line(sock)
-            if conn_err is None and peer_conn.get("connected"):
+            if reason is None and peer_conn.get("connected"):
                 sock.close()
                 return TensorDistributedGroup(
                     roce_ch, rank=rank, transport_name="rocev2",
                     max_bytes=shared_max, timeout_s=timeout_s,
                     wire_bf16=wire_bf16 and bool(peer.get("wire_bf16")),
                     peer_bcast=bcast and bool(peer.get("bcast")))
-            reason = conn_err or peer_conn.get("reason") or "peer connect failed"
+            if not peer_conn.get("connected"):
+                peer_reason = peer_conn.get("reason") or "connect failed"
 
         # RoCE could not come up on both ranks
         if roce_ch is not None:
             roce_ch.close()
             roce_ch = None
+        why = "local=%s, peer=%s" % (reason or "ready", peer_reason or "ready")
         if transport == "roce":
             sock.close()
-            raise roce_transport.RoceUnavailable(
-                "RoCEv2 setup failed (local=%s, peer=%s)"
-                % (reason, peer.get("reason")))
+            raise roce_transport.RoceUnavailable("RoCEv2 setup failed (%s)" % why)
+        print("this hop runs over TCP, not RoCEv2 (%s)" % why, flush=True)
         sock.settimeout(None)
         tcp_ch = roce_bench.TcpTensorChannel(
             sock, ack=not (pipelined and bool(peer.get("pipelined"))))

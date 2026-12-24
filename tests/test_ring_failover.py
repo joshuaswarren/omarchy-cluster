@@ -40,18 +40,18 @@ ROUND = [{"big": "big-mid", "mid": "mid-lap", "lap": "big-lap"}, {"big": "big-la
 
 
 class Ring(Row):
-    """With ``first`` None each cable has a /30 of its own. Else all are in 169.254.0.0/16, and ``first`` is the
-    cable of each machine's lower metric: the one it sends out of while both are in."""
+    """With ``first`` None each cable has a /30 of its own. Else all but those in ``own`` are in 169.254.0.0/16, and
+    ``first`` is the cable of each machine's lower metric: the one it sends out of while both are in."""
 
-    def __init__(self, first=None):
+    def __init__(self, first=None, own=()):
         super().__init__()
-        self.first = first
+        self.first, self.own = first, tuple(ENDS) if first is None else own
         for node, bus, ip, peer in (("big", "2-1", "169.254.2.6", cs.LAP_IDS[1]),
                                     ("lap", "1-1", "169.254.30.2", cs.BIG_IDS[0])):
             self._base[node]["interfaces"].append(cs._cable("thunderbolt1", ip, tb_peer=bus))
             self._base[node]["thunderbolt"]["peers"].append(cs._peer(bus, peer))
-        for net, ends in enumerate(ENDS.values() if first is None else ()):
-            for host, (node, iface) in enumerate(ends, 1):
+        for net, cable in enumerate(self.own):
+            for host, (node, iface) in enumerate(ENDS[cable], 1):
                 port = next(i for i in self._base[node]["interfaces"] if i["name"] == iface)
                 port["ips"] = [{"ip": "10.78.%d.%d" % (net, host), "prefix": 30}]
 
@@ -73,14 +73,13 @@ def ring(monkeypatch):
 
 def carrying(ring):
     """The cables that carry their pair, from the cables and the choices alone: not the model's routing."""
-    live = [c for c in ENDS if not ring.dead(c)]
-    if ring.first is None:
-        return set(live)
+    live = {c for c in ENDS if not ring.dead(c)}
+    shared = live - set(ring.own)
 
     def out_of(node):
-        mine = [c for c in AT[node] if c in live]
+        mine = [c for c in AT[node] if c in shared]
         return ring.first[node] if ring.first[node] in mine else mine[0]
-    return {c for c in live if {out_of(node) for node in PAIR_OF[c]} == {c}}
+    return live - shared | {c for c in shared if {out_of(node) for node in PAIR_OF[c]} == {c}}
 
 
 def expected(ring):
@@ -166,6 +165,19 @@ def test_when_no_cable_of_the_ring_works_pulling_any_one_of_them_makes_another_w
     stale, = (pair for pair, pin in pins(links).items() if pin["thunderbolt"])
     assert rides(ring, pins(links)[stale]) is None
     assert set(ridden(ring, ring.probe()).values()) == {"lan"}
+
+
+@pytest.mark.parametrize("own", [c for n in (1, 2) for c in itertools.combinations(ENDS, n)], ids="+".join)
+def test_a_network_for_one_cable_of_the_ring_gives_two_that_work_and_for_two_all_three(monkeypatch, own):
+    """What was enough for the row, one cable with a network of its own, is not for the ring: the other two then
+    meet at one machine, which sends out of one of them."""
+    for first in CHOICES:
+        ring = Ring(first, own).install(monkeypatch)
+        links = ring.probe()
+        assert len(carrying(ring)) == len(own) + 1 and set(own) < carrying(ring)
+        assert ridden(ring, links) == expected(ring), first
+        warned = [node for node in AT if status(ring, links, "addresses", node=node)]
+        assert warned == [node for node in AT if not set(AT[node]) & set(own)], first
 
 
 # -- what runs on it --

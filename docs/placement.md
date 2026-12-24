@@ -248,8 +248,9 @@ Which rank dials which was read from the two backends' sources: upstream MLX
 `mlx/distributed/ring/ring.cpp` at the pinned commit (`connect_to = (rank + 1) % size`)
 and `roce_distributed.connect_pipeline_group` here (`hosts[rank - 1]`).
 `tests/test_serve_ring_links.py` holds the addresses `serve` picks against those two
-rules and a route table, for every order of three machines in a row. No machine has run
-a ring with addresses picked this way.
+rules and a route table, for every order of three machines in a row, and
+`tests/test_ring_failover.py` for a closed ring of three. No machine has run a ring with
+addresses picked this way.
 
 ### Wire format
 
