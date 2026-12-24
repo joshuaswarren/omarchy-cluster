@@ -195,6 +195,21 @@ def test_a_requested_stage_count_holds_for_a_stream_plan():
     assert plan["mode"] == "stream" and [s["node"] for s in plan["stages"]] == ["big", "mid"]
 
 
+def test_exact_streamed_stage_count_tries_another_measured_pair(monkeypatch):
+    nodes = {"big": node(600 * MB), "mid": node(400 * MB), "small": node(300 * MB)}
+    topology = links(["big", "small"])
+    info = tiny_info()
+    plan = planner.plan_placement(nodes, topology, info, ctx_tokens=16,
+                                  max_stages=2, no_decode=("big",))
+    assert plan["mode"] == "stream"
+    assert [stage["node"] for stage in plan["stages"]] == ["small", "big"]
+    assert plan["decode_tail"] == "small" and sum(plan["split"]) == info["layers"]
+
+    monkeypatch.setattr(planner, "RING_ORDERS_PER_SIZE", 1)
+    assert planner.plan_placement(nodes, topology, info, ctx_tokens=16,
+                                  max_stages=2, no_decode=("big",))["mode"] == "none"
+
+
 def test_a_class_that_does_not_prune_charges_both_tables_to_every_rank():
     info = dict(tiny_info(), embed_bytes=50 * MB, head_bytes=50 * MB)
     assert planner.table_bytes(info, 1, 3) == 100 * MB
