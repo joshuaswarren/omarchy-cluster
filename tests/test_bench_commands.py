@@ -160,6 +160,9 @@ class TestKeepalive:
         import socket as _socket
         a, _b = TestTcpChannelGuards._tcp_pair()
         ch = roce_bench.TcpTensorChannel(a)
-        assert a.getsockopt(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE) == 1
-        idle = a.getsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPIDLE)
-        assert idle == 15
+        # Linux reads the flag back as 1, macOS as its own nonzero encoding.
+        assert a.getsockopt(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE) != 0
+        # macOS calls the idle-time option TCP_KEEPALIVE, like watch_peer does.
+        idle_opt = getattr(_socket, "TCP_KEEPIDLE", getattr(_socket, "TCP_KEEPALIVE", None))
+        if idle_opt is not None:
+            assert a.getsockopt(_socket.IPPROTO_TCP, idle_opt) == 15
