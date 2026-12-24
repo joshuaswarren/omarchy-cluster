@@ -187,6 +187,50 @@ transfer (100 iterations per size, sha256-verified per size):
 That is 9–14.6x per hop on the live link, and it is why the tensor channel
 below keeps a persistent hop.
 
+## Run one model on a Mac and a DGX Spark over the cable
+
+`omarchy-cluster serve` runs the model. `melon_pair` gives it the environment that each end of this link needs, and
+checks the link first. Write one file for the pair, with full paths, and keep it out of a public repository:
+
+```json
+{
+  "mac":   {"node": "studio", "ssh": "me@studio", "lan_ip": "192.0.2.10",
+            "roce_ip": "169.254.0.1", "roce_mac": "02:00:00:00:00:0a",
+            "python": "/opt/roce/Python", "src": "/Users/me/.local/share/omarchy-cluster/src",
+            "melondma_lib": "/Users/me/src/MelonDMA/src/dext/build"},
+  "linux": {"node": "spark", "ssh": "me@spark", "lan_ip": "192.0.2.20",
+            "roce_ip": "169.254.0.2", "roce_mac": "02:00:00:00:00:0b", "iface": "enp1s0f0np0",
+            "python": "/usr/bin/python3", "src": "/home/me/.local/share/omarchy-cluster/src"},
+  "rank0": "mac",
+  "path_mtu": 1024
+}
+```
+
+`node` is the name in `omarchy-cluster discover`. The Mac's `python` is the one with the user client entitlement (section 1
+above). `src` holds the checkout that the agent runs, with `libroce_shim.so` built on each end by
+`tools/build-roce-shim.sh`; `"shim"` names another place for it. `rank0` runs the last layers and answers requests.
+
+```sh
+python3 -m omarchy_cluster.melon_pair plan  pair.json --model <MODEL> --split 32,4   # print every command, run nothing
+python3 -m omarchy_cluster.melon_pair check pair.json                                # over ssh, changes no setting
+python3 -m omarchy_cluster.melon_pair serve pair.json --model <MODEL> --split 32,4   # check, then serve
+```
+
+- **`check` registers memory on both ends**, as a rank does. On 2026-12-23 the driver was listed as `activated enabled` and
+  refused that ([receipt](../receipts/2026-12-23-studio-spark-roce-melondma-0606/README.md)). It also looks at the driver,
+  the Linux port's address and MTU, and the pinned neighbour. It reports and repairs nothing. `serve` starts nothing when
+  one of these fails.
+- **The transport is `roce`, not `auto`.** With `auto` a link that does not come up means a model that runs over the LAN,
+  because the cable has no TCP interface while the driver has the card.
+- **For a larger path MTU set `"path_mtu": 4096`.** Both ranks and both ends of the bench then ask for it. The Linux port
+  needs an MTU of 4192 or more, and the driver 0.606.
+- `plan` also prints the `roce_bench` command for each end. Its report now has `path_mtu_used`, what the two ends agreed
+  on, and `tcp_path`, the route of the TCP arm.
+- Arguments after `--` go to `omarchy-cluster serve`.
+
+This was tested without the machines: the commands go through the parsers of `serve`, `rank` and `roce_bench`, and two
+ranks meet over a pretend device (`tests/test_melon_pair.py`). It has not run on the pair.
+
 ## What omarchy-cluster builds on top
 
 The cluster needs two things from the link: one-shot tensor handoffs for
@@ -265,6 +309,7 @@ and not what a wire carries. The keepalive test checks the socket options; a
 machine actually vanishing has not been tested.
 
 Environment switches: `--transport mlx-ring|auto|roce|tcp`,
+`OMARCHY_ROCE_MTU` for the path MTU a rank asks for (default 1024),
 `OMARCHY_ROCE_NATIVE=0` to opt out of the native primitive,
 `OMARCHY_TCP_PIPELINED=0` for rollback or matched A/B runs,
 `OMARCHY_ROCE_WIRES=1..4` (default 2) for the KV hop's wire count — the
