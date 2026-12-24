@@ -631,6 +631,12 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
     # Keep every unified-memory node available for prefill; only the final rank
     # must be eligible for decode.
     ranks = [n for n, f in nodes.items() if f.get("unified_memory", True)]
+    if max_stages is not None:
+        if type(max_stages) is not int or max_stages < 1:
+            return {"mode": "none", "reason": "stage count must be a positive integer"}
+        if max_stages > len(ranks):
+            return {"mode": "none", "reason": "no feasible plan: requested %d stages but only %d unified-memory nodes "
+                    "are available" % (max_stages, len(ranks))}
     no_decode = set(no_decode)
     if not any(n not in no_decode for n in ranks):
         return {"mode": "none", "reason": "no decode-eligible nodes"}
@@ -646,9 +652,10 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
     route_missing = False  # a candidate had the memory but a boundary had no pinned route
     if not decode_possible:
         counts = []
-    elif max_stages:
-        # exact request (e.g. --stages 2): use the requested stage count.
-        counts = [min(max_stages, len(ranks))]
+    elif max_stages is not None:
+        # Disk filtering can leave too few stages. Do not replace an exact
+        # request with a smaller plan; the memory-only pass diagnoses disk.
+        counts = [max_stages] if max_stages <= len(ranks) else []
     else:
         counts = list(range(1, len(ranks) + 1))  # whole on one node first; split only when none fits
     caps = {n: cap(n) for n in ranks}
@@ -749,13 +756,16 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(),
     Each stage streams from its own copy of its checkpoint files, so its layers are also capped by its model volume
     (`disk_layers`). A node that cannot hold one streamed layer is left out; `max_stages` keeps that many of the
     largest nodes and no plan when fewer can serve."""
+    if max_stages is not None and (type(max_stages) is not int or max_stages < 1):
+        return {"mode": "none", "reason": "stage count must be a positive integer"}
+
     def usable(n):
         return min(stream_layers(nodes[n]["memory_free_bytes"], info, ctx_tokens), disk_layers(nodes[n], info)) >= 1
     names = sorted((n for n, f in nodes.items() if f.get("unified_memory", True) and usable(n)),
                    key=lambda n: (n in no_decode,
                                   -(nodes[n].get("model_volume_read_bps") or DEFAULT_READ_BPS),
                                   -nodes[n]["memory_total_bytes"], n))
-    if max_stages:
+    if max_stages is not None:
         if len(names) < max_stages:
             return {"mode": "none", "reason": "no feasible plan: fewer than %d nodes can hold a streamed layer" % max_stages}
         names = names[:max_stages]

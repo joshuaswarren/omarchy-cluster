@@ -79,6 +79,24 @@ def test_any_cables_in_and_any_machine_off_the_plan_is_the_best_the_rest_allows(
             hold(nodes, links, lab_model(weights_gb), off=off)
 
 
+def test_an_exact_three_stage_request_does_not_shrink_after_a_laptop_goes_away():
+    nodes, links = fleet(RING, ("m5", "m2max"))
+    info = lab_model(150)  # the remaining two laptops can hold it, but a third was requested
+    assert planner.plan_placement(nodes, links, info, max_stages=2)["mode"] == "pipeline"
+    plan = planner.plan_placement(nodes, links, info, max_stages=3)
+    assert plan["mode"] == "none"
+    assert plan["reason"] == "no feasible plan: requested 3 stages but only 2 unified-memory nodes are available"
+
+
+@pytest.mark.parametrize("requested", [0, -1])
+def test_stage_counts_must_be_positive(requested):
+    nodes, links = fleet(RING, LAPTOPS)
+    info = lab_model(150)
+    for plan in (planner.plan_placement, planner.plan_stream):
+        assert plan(nodes, links, info, max_stages=requested) == {
+            "mode": "none", "reason": "stage count must be a positive integer"}
+
+
 def test_a_model_over_the_three_laptops_runs_at_the_lans_speed_while_they_are_in_a_row():
     """With three machines every pair is a hop of the ring, so the pair without a cable is always one of them."""
     nodes, links = fleet(ROW, LAPTOPS)

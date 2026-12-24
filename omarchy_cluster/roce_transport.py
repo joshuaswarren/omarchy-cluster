@@ -605,6 +605,7 @@ def load_shim(device_index=None):
 
 
 GID_SCAN_MAX = 128
+_IPV4_MAPPED_PREFIX = b"\x00" * 10 + b"\xff\xff"
 
 
 def resolve_gid_index(shim, local_ip=None, explicit=None, port=_PORT):
@@ -626,8 +627,11 @@ def resolve_gid_index(shim, local_ip=None, explicit=None, port=_PORT):
         gid = shim.gid(port, index)
         if gid is None:
             break
-        raw = bytes.fromhex(gid)
-        if raw[10:12] != b"\xff\xff":
+        try:
+            raw = bytes.fromhex(gid)
+        except (TypeError, ValueError):
+            continue
+        if len(raw) != 16 or not raw.startswith(_IPV4_MAPPED_PREFIX):
             continue
         if ip_bytes and list(raw[12:16]) == ip_bytes:
             last_matched = index

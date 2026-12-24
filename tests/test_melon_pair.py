@@ -274,6 +274,26 @@ def test_here_opens_registers_and_closes():
     assert result["ok"] and result["registered_bytes"] > 4 * 4096 and shim.closed
 
 
+def test_here_does_not_accept_an_ipv6_gid_with_the_right_ipv4_suffix():
+    shim = opened("169.254.0.1")
+    shim.gid_table = ["fe800000000000000000ffffa9fe0001"]
+    result = melon_pair.here("169.254.0.1", 4096, max_bytes=4096, shim_loader=lambda: shim)
+    assert not result["ok"] and "no RoCEv2 GID entry" in result["reason"]
+    assert shim.closed
+
+
+@pytest.mark.parametrize("delta", [-64, 64])
+def test_here_rejects_a_registration_that_cannot_connect_to_a_rank(delta):
+    class DifferentSize(roce_transport.FakeShim):
+        def register(self, size):
+            super().register(size + delta)
+
+    shim = opened("169.254.0.1", DifferentSize)
+    result = melon_pair.here("169.254.0.1", 4096, max_bytes=4096, shim_loader=lambda: shim)
+    assert not result["ok"] and "the rank needs exactly" in result["reason"]
+    assert shim.closed
+
+
 def test_here_closes_the_device_on_an_address_that_is_none():
     shim = opened("169.254.0.1")
     assert not melon_pair.here("studio", max_bytes=4096, shim_loader=lambda: shim)["ok"] and shim.closed

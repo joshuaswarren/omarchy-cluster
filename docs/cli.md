@@ -287,7 +287,7 @@ MLX pipeline flags:
 | `--rank-env NAME=VALUE` | environment variable for every rank (repeat) |
 | `--python-mac` / `--python-linux` | rank interpreter per OS |
 | `--rank-pythonpath PATH` | extra `PYTHONPATH` for ranks |
-| `--stages N` | ask the planner for N stages |
+| `--stages N` | require exactly N stages for automatic placement; report no plan rather than using fewer |
 | `--no-decode NAME` | never put the decode tail on this node (repeat) |
 | `--no-fit-check` | skip the 90 percent free-memory fit check |
 | `--gpu-turn MINUTES` | wrap Linux ranks in `~/bin/gpu-turn` (a site-specific GPU-queue wrapper, Linux nodes only) |
