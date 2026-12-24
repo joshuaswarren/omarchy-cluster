@@ -304,6 +304,28 @@ def test_serve_starts_nothing_on_a_pair_that_is_not_ready(pair_file, capsys):
     assert started == [melon_pair.serve_argv(pair(), "m", "32,4", extra=["--port", "9000"])]
 
 
+def test_the_exit_code_of_check_says_whether_the_pair_is_ready(pair_file, capsys):
+    assert melon_pair.main(["check", pair_file], ssh=machines()) == 0
+    assert melon_pair.main(["check", pair_file], ssh=machines(neighbour="[]")) == 1
+    assert "The pair is not ready." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("result, code, status", [
+    ({"ok": True, "gid_index": 3, "registered_bytes": 4096}, 0, melon_pair.OK), ({"ok": False, "reason": "no device"}, 1, melon_pair.FAIL)])
+def test_here_as_check_starts_it_over_ssh_prints_what_check_reads(monkeypatch, capsys, result, code, status):
+    """From the words of the remote command, by way of sys.argv, to the row in the report. The device is not opened."""
+    asked, alarms = [], []
+    monkeypatch.setattr(melon_pair, "here", lambda *a: asked.append(a) or result)
+    monkeypatch.setattr(melon_pair.signal, "alarm", alarms.append)
+    which = pair(path_mtu=4096)
+    command, read = next((c, r) for side, name, c, r in melon_pair._probes(which) if (side, name) == ("mac", "register"))
+    words = shlex.split(command)
+    monkeypatch.setattr("sys.argv", words[words.index("omarchy_cluster.melon_pair"):])
+    assert melon_pair.main() == code
+    assert asked == [("169.254.0.1", 4096)] and alarms == [melon_pair.REGISTER_TIMEOUT_S, 0]
+    assert read(which, capsys.readouterr().out)[0] == status
+
+
 def test_plan_runs_nothing_and_prints_all(pair_file, capsys):
     assert melon_pair.main(["plan", pair_file, "--model", "m", "--split", "32,4"], ssh=None, call=None) == 0
     out = capsys.readouterr().out
