@@ -253,6 +253,10 @@ def _self_test_inbound(port, py):
                 c.close()
             except socket.timeout:
                 pass
+            except OSError:
+                pass  # the self-test closes the listener when the probe is
+                      # done; an accept that loses that race just ends the
+                      # daemon thread instead of dying on a bad fd
 
         threading.Thread(target=_accept, daemon=True).start()
         try:

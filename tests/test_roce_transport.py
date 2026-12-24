@@ -123,9 +123,14 @@ def test_rocelink_completion_status_raises(tmp_path):
     tx_link.connect(rx_link.info)
     rx_link.connect(tx_link.info)
     abort = threading.Event()
-    th = threading.Thread(target=rx_link.recv_file,
-                          args=(str(tmp_path / "out.bin"), 30.0, abort),
-                          daemon=True)
+
+    def rx_run():
+        try:
+            rx_link.recv_file(str(tmp_path / "out.bin"), 30.0, abort)
+        except roce_transport.RoceUnavailable:
+            pass  # expected: the abort below ends the stalled hop
+
+    th = threading.Thread(target=rx_run, daemon=True)
     th.start()
     with pytest.raises(roce_transport.RoceUnavailable):
         tx_link.send_file(str(src), rx_link.info)
