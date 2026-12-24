@@ -38,8 +38,9 @@ def pair(**changes):
     return melon_pair.validate(raw)
 
 
-def address(ip="169.254.0.2", mtu=9000):
-    return json.dumps([{"ifname": "enp1s0f0np0", "mtu": mtu, "addr_info": [{"family": "inet", "local": ip, "prefixlen": 16}]}])
+def address(ip="169.254.0.2", mtu=9000, carrier=True):
+    return json.dumps([{"ifname": "enp1s0f0np0", "flags": ["BROADCAST", "MULTICAST", "UP", "LOWER_UP" if carrier else "NO-CARRIER"],
+                        "mtu": mtu, "addr_info": [{"family": "inet", "local": ip, "prefixlen": 16}]}])
 
 
 def neighbour(mac="02:00:00:00:00:0a", state="PERMANENT", ip="169.254.0.1"):
@@ -207,6 +208,7 @@ def test_a_driver_that_is_enabled_and_registers_nothing_fails():
     ({"driver": "0 extension(s)\n"}, "mac driver", "not listed"),
     ({"address": address(ip="169.254.9.9")}, "linux address", "enp1s0f0np0 has no address 169.254.0.2"),
     ({"address": (1, "", 'Device "enp1s0f0np0" does not exist.')}, "linux address", "does not exist"),
+    ({"address": address(carrier=False)}, "linux address", "enp1s0f0np0 has no link: is the cable in"),
     ({"neighbour": "[]"}, "linux neighbour", "sudo ip neigh replace 169.254.0.1 lladdr 02:00:00:00:00:0a dev enp1s0f0np0 nud permanent"),
     ({"neighbour": neighbour(state="STALE")}, "linux neighbour", "answers no ARP"),
     ({"neighbour": neighbour(mac="02:00:00:00:00:ff")}, "linux neighbour", "answers no ARP"),

@@ -5,9 +5,10 @@
   python -m omarchy_cluster.melon_pair serve PAIR.json --model M --split 32,4   # check, then `omarchy-cluster serve`
 
 `omarchy-cluster serve` starts and stops the ranks as for any other pair. This module gives it the environment that each
-end of this pair needs, and refuses to start on a link that cannot carry data. `check` changes no setting. It opens the
-RDMA device on both ends and registers the buffer a rank registers, because a MelonDMA driver can be listed as enabled
-and still refuse that (receipts/2026-12-23-studio-spark-roce-melondma-0606).
+end of this pair needs, and starts nothing when `check` finds a fault. `check` changes no setting. It opens the RDMA
+device on both ends and registers the buffer a rank registers, because a MelonDMA driver can be listed as enabled and
+still refuse that (receipts/2026-12-23-studio-spark-roce-melondma-0606). It does not connect the two ends or send data:
+the bench that `plan` prints does.
 
 PAIR.json (docs/m1-rdma.md has an example) names both ends. The control traffic goes over `lan_ip`: while MelonDMA has
 the card, the cable has no TCP interface. For the same reason the default transport is `roce` and not `auto`, which would
@@ -178,6 +179,8 @@ def _address(pair, out):
     mtu = max([link.get("mtu", 0) for link in links] or [0])
     if end["roce_ip"] not in ips:
         return FAIL, "%s has no address %s" % (end["iface"], end["roce_ip"])
+    if not any("LOWER_UP" in link.get("flags", []) for link in links):  # the address stays when the cable goes
+        return FAIL, "%s has no link: is the cable in, and does the driver on the Mac have the card?" % end["iface"]
     if mtu < pair["path_mtu"] + MTU_OVERHEAD:
         return FAIL, "%s has MTU %d; a path MTU of %d needs %d or more" % (
             end["iface"], mtu, pair["path_mtu"], pair["path_mtu"] + MTU_OVERHEAD)

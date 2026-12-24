@@ -218,8 +218,8 @@ python3 -m omarchy_cluster.melon_pair serve pair.json --model <MODEL> --split 32
 
 - **`check` registers memory on both ends**, as a rank does. On 2026-12-23 the driver was listed as `activated enabled` and
   refused that ([receipt](../receipts/2026-12-23-studio-spark-roce-melondma-0606/README.md)). It also looks at the driver,
-  the Linux port's address and MTU, and the pinned neighbour. It reports and repairs nothing. `serve` starts nothing when
-  one of these fails.
+  the Linux port's address, cable and MTU, and the pinned neighbour. It reports and repairs nothing. `serve` starts nothing
+  when one of these fails. `check` does not connect the two ends or send data over the cable; the bench that `plan` prints does.
 - **The transport is `roce`, not `auto`.** With `auto` a link that does not come up means a model that runs over the LAN,
   because the cable has no TCP interface while the driver has the card.
 - **For a larger path MTU set `"path_mtu": 4096`.** Both ranks and both ends of the bench then ask for it. The Linux port
@@ -229,7 +229,8 @@ python3 -m omarchy_cluster.melon_pair serve pair.json --model <MODEL> --split 32
 - Arguments after `--` go to `omarchy-cluster serve`.
 
 This was tested without the machines: the commands go through the parsers of `serve`, `rank` and `roce_bench`, and two
-ranks meet over a pretend device (`tests/test_melon_pair.py`). It has not run on the pair.
+ranks meet over a pretend device, also with a fault at either end or a link lost in a run (`tests/test_melon_pair.py`,
+`tests/test_melon_pair_fallback.py`). It has not run on the pair.
 
 ## What omarchy-cluster builds on top
 
