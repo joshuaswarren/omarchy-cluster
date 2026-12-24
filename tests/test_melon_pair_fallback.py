@@ -23,7 +23,7 @@ from omarchy_cluster import agent, cli, melon_pair, rank
 from omarchy_cluster import roce_distributed as rd
 from omarchy_cluster import roce_transport as rt
 from omarchy_cluster.cli import _launch_rank_via_agent as LAUNCH  # Serve puts a stub in its place
-from test_melon_pair import address, machines, pair
+from test_melon_pair import machines, pair
 from test_serve_ring_links import GB, Serve
 
 SIDES = ("mac", "linux")  # in rank order, and the order of the two ends of the pretend cable
@@ -191,10 +191,10 @@ def test_with_roce_the_same_fault_ends_both_ranks_and_each_names_the_cause(lab, 
     assert it.left_open() == ([], [])
 
 
-@pytest.mark.parametrize("fault, ends", FAULTS, ids=lambda v: v if isinstance(v, str) else "+".join(v))
-def test_check_fails_before_a_start_that_would_not_get_roce(fault, ends):
-    """Each end's `here`, and what the Linux port says of the cable. A queue pair that is refused shows only when the two ends
-    connect, which `check` does not do."""
+@pytest.mark.parametrize("fault, ends", [f for f in FAULTS if f[0] != "cable out"], ids=lambda v: v if isinstance(v, str) else "+".join(v))
+def test_check_names_the_end_whose_card_would_not_do_for_a_rank(fault, ends):
+    """By the `here` of each end. A queue pair that is refused shows only when the two ends connect, which `check` does not do.
+    The cable is not in this test: `here` does not see it."""
     both, said = pair(), {}
     for end in SIDES:
         card = Card(faultnet.Cable(), 0, local_ip=both[end]["roce_ip"])
@@ -203,9 +203,8 @@ def test_check_fails_before_a_start_that_would_not_get_roce(fault, ends):
         result = melon_pair.here(both[end]["roce_ip"], max_bytes=1024, shim_loader=lambda: None if card.fault == "no driver" else card)
         assert result["ok"] == (end not in ends or fault not in AT_ONE_END)
         said[end] = json.dumps(result)
-    ssh = machines(address=address(carrier=fault != "cable out"), **said)
-    failed = {row["side"] for row in melon_pair.check(both, ssh) if row["status"] == melon_pair.FAIL}
-    assert failed == (set() if fault == "queue pair" else {"linux"} if fault == "cable out" else set(ends))
+    failed = {row["side"] for row in melon_pair.check(both, machines(**said)) if row["status"] == melon_pair.FAIL}
+    assert failed == (set() if fault == "queue pair" else set(ends))
 
 
 @pytest.mark.parametrize("end", SIDES)

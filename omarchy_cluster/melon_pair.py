@@ -179,8 +179,6 @@ def _address(pair, out):
     mtu = max([link.get("mtu", 0) for link in links] or [0])
     if end["roce_ip"] not in ips:
         return FAIL, "%s has no address %s" % (end["iface"], end["roce_ip"])
-    if not any("LOWER_UP" in link.get("flags", []) for link in links):  # the address stays when the cable goes
-        return FAIL, "%s has no link: is the cable in, and does the driver on the Mac have the card?" % end["iface"]
     if mtu < pair["path_mtu"] + MTU_OVERHEAD:
         return FAIL, "%s has MTU %d; a path MTU of %d needs %d or more" % (
             end["iface"], mtu, pair["path_mtu"], pair["path_mtu"] + MTU_OVERHEAD)

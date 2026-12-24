@@ -218,13 +218,14 @@ python3 -m omarchy_cluster.melon_pair serve pair.json --model <MODEL> --split 32
 
 - **`check` registers memory on both ends**, as a rank does. On 2026-12-23 the driver was listed as `activated enabled` and
   refused that ([receipt](../receipts/2026-12-23-studio-spark-roce-melondma-0606/README.md)). It also looks at the driver,
-  the Linux port's address, cable and MTU, and the pinned neighbour. It reports and repairs nothing. `serve` starts nothing
-  when one of these fails. `check` does not connect the two ends or send data over the cable; the bench that `plan` prints does.
+  the Linux port's address and MTU, and the pinned neighbour. It reports and repairs nothing. `serve` starts nothing when
+  one of these fails.
 - **The transport is `roce`, not `auto`.** With `auto` a link that does not come up means a model that runs over the LAN,
   because the cable has no TCP interface while the driver has the card.
 - **For a larger path MTU set `"path_mtu": 4096`.** Both ranks and both ends of the bench then ask for it. The Linux port
   needs an MTU of 4192 or more, and the driver 0.606.
-- `plan` also prints the `roce_bench` command for each end. Its report now has `path_mtu_used`, what the two ends agreed
+- `plan` also prints the `roce_bench` command for each end. Run it once before the first model: `check` looks at each end
+  by itself, and does not connect the two or send data over the cable. The report of the bench now has `path_mtu_used`, what the two ends agreed
   on, and `tcp_path`, the route of the TCP arm.
 - Arguments after `--` go to `omarchy-cluster serve`.
 
