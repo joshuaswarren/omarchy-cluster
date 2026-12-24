@@ -1,0 +1,11 @@
+137:22:00:19.076456 MlxPCIDriver: Phase 2 control objects ready: pd=16 uar[32]
+138:22:00:19.076458 MlxPCIDriver: Phase 2 control objects ready: pd=16 uar[32]
+139:22:00:19.076704 MlxPCIDriver: QUERY_NIC_VPORT_CONTEXT: roce_en=0 node_guid=0xb8599f0300012215 port_guid=0xb8599f0300012215 sys_image_guid=0xb8599f0300012214
+140:22:00:19.076707 MlxPCIDriver: QUERY_NIC_VPORT_CONTEXT: roce_en=0 node_guid=0xb8599f0300012214 port_guid=0xb8599f0300012214 sys_image_guid=0xb8599f0300012214
+142:22:00:19.078735 MlxPCIDriver: SelfTest: port state=0
+144:22:00:19.079533 MlxPCIDriver: SelfTest: port state=1
+184:22:00:19.107368 MlxPCIDriver: QUERY_NIC_VPORT_CONTEXT: roce_en=1 node_guid=0xb8599f0300012214 port_guid=0xb8599f0300012214 sys_image_guid=0xb8599f0300012214
+185:22:00:19.107695 MlxPCIDriver: Phase 2 NOT READY: persistent dependency/readback gate failed
+186:22:00:19.108617 MlxPCIDriver: Start complete (build p0-p1-dma-lifetime-runtime-1) — device 0x1019, HCA init done, phase2=degraded fw_owned=3620 ambiguous=0 host=0 returned=0 accounting=ok
+206:22:00:19.129981 MlxPCIDriver: QUERY_NIC_VPORT_CONTEXT: roce_en=1 node_guid=0xb8599f0300012215 port_guid=0xb8599f0300012215 sys_image_guid=0xb8599f0300012214
+207:22:00:19.131315 MlxPCIDriver: Start complete (build p0-p1-dma-lifetime-runtime-1) — device 0x1019, HCA init done, phase2=ok fw_owned=4773 ambiguous=0 host=0 returned=0 accounting=ok
