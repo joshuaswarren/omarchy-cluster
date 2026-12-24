@@ -5,6 +5,7 @@ multi-wire f32 allreduce. All logic runs against FakeShim pairs - no
 verbs, no network."""
 import array
 import os
+import time
 import struct
 import sys
 import threading
@@ -370,3 +371,107 @@ def test_multiwire_allreduce_rejects_bad_split():
         roce_ring.multiwire_allreduce_f32([c0, c1], buf)
     with pytest.raises(ValueError):
         roce_ring.multiwire_allreduce_f32([], bytearray(16))
+
+
+def test_wiregroup_refuses_empty_duplicate_mixed_and_stop_and_wait_links():
+    """The group guards that keep the ring layout honest: no empty or
+    duplicated link list, one role across the wires, every link windowed."""
+    la, lb = _wire_pair_set(2)
+    with pytest.raises(ValueError):
+        roce_ring.WireGroup([])
+    with pytest.raises(ValueError):
+        roce_ring.WireGroup([la[0], la[0]])  # the same wire listed twice
+    with pytest.raises(ValueError):
+        roce_ring.WireGroup([la[0], lb[0]])  # sender and receiver mixed
+    sa, sb, stop_a, stop_b = _pair_links(ring=False)  # pre-ring build
+    with pytest.raises(roce_transport.RoceUnavailable):
+        roce_ring.WireGroup([stop_a])  # stop-and-wait cannot join a group
+
+
+def test_wiregroup_send_and_recv_refuse_the_wrong_role():
+    la, lb = _wire_pair_set(1)
+    with pytest.raises(roce_transport.RoceUnavailable):
+        roce_ring.WireGroup(lb).send_file("/dev/null")
+    with pytest.raises(roce_transport.RoceUnavailable):
+        roce_ring.WireGroup(la).recv_file("/tmp/never-written")
+
+
+def test_wiregroup_refuses_a_file_past_the_ring_seq_space(tmp_path):
+    src = _make_file(tmp_path, "small.bin", RING_PAYLOAD)  # only the size is read
+    la, _lb = _wire_pair_set(1)
+    real_getsize = roce_ring.os.path.getsize
+    roce_ring.os.path.getsize = lambda path: (1 << 31) * RING_PAYLOAD + 1
+    try:
+        with pytest.raises(roce_transport.RoceUnavailable):
+            roce_ring.WireGroup(la).send_file(src, 0.5)
+    finally:
+        roce_ring.os.path.getsize = real_getsize
+
+
+def test_an_empty_file_is_one_zero_length_frame(tmp_path):
+    """A zero-byte file must still cross the ring as one empty frame, so the
+    receiver's count is satisfied instead of hanging on a silent sender."""
+    src = _make_file(tmp_path, "empty.bin", 0)
+    dst = tmp_path / "out.bin"
+    la, lb = _wire_pair_set(1)
+    ga, gb = roce_ring.WireGroup(la), roce_ring.WireGroup(lb)
+    gb.arm()
+    rx = threading.Thread(target=gb.recv_file, args=(str(dst), 10.0))
+    rx.start()
+    assert ga.send_file(src, 10.0) == 0
+    rx.join(10.0)
+    assert dst.read_bytes() == b""
+
+
+def test_a_receiver_that_never_consumes_times_out_on_credits():
+    """Every wire's window fills while the receiver is silent: the sender
+    names the credit timeout instead of spinning forever."""
+    src_size = RING_PAYLOAD * (RING_WINDOW + 1)  # forces a window-full stall
+    import tempfile
+    with tempfile.NamedTemporaryFile() as f:
+        f.truncate(src_size)
+        f.flush()
+        la, _lb = _wire_pair_set(1)
+        with pytest.raises(roce_transport.RoceUnavailable, match="credit"):
+            roce_ring.WireGroup(la).send_file(f.name, 0.05)
+
+
+def test_unacked_frames_time_out_at_drain():
+    """All chunks posted but no acks coming: the drain names the ack timeout,
+    a different failure than the window filling mid-file."""
+    import tempfile
+    with tempfile.NamedTemporaryFile() as f:
+        f.truncate(1)  # one frame; the window never fills
+        f.flush()
+        la, _lb = _wire_pair_set(1)
+        with pytest.raises(roce_transport.RoceUnavailable, match="ack"):
+            roce_ring.WireGroup(la).send_file(f.name, 0.05)
+
+
+def test_recv_file_arms_links_that_were_not_armed(tmp_path):
+    """recv_arm() is an optimization, not a requirement: an un-armed
+    receiver arms its wires inside recv_file and the transfer completes."""
+    src = _make_file(tmp_path, "slot.bin", RING_PAYLOAD + 5)
+    dst = tmp_path / "out.bin"
+    la, lb = _wire_pair_set(2)
+    ga, gb = roce_ring.WireGroup(la), roce_ring.WireGroup(lb)
+    payload = open(src, "rb").read()
+    rx = threading.Thread(target=gb.recv_file, args=(str(dst), 30.0))
+    rx.start()
+    time.sleep(0.2)  # let _recv_begin clear the slot flags before posting
+    assert ga.send_file(src, 30.0) == len(payload)
+    rx.join(30.0)
+    assert dst.read_bytes() == payload
+
+
+def test_multiwire_allreduce_validates_the_buffer_before_the_wire():
+    """The f32 split refuses early and in order: no channels, a buffer that
+    does not split, a read-only one - and an empty buffer is returned as-is."""
+    pair = _channel_pair(4096)
+    with pytest.raises(ValueError):
+        roce_ring.multiwire_allreduce_f32([], b"")
+    with pytest.raises(ValueError):
+        roce_ring.multiwire_allreduce_f32([pair[0]], b"\x00\x00\x00")  # not f32-sized
+    with pytest.raises(TypeError):
+        roce_ring.multiwire_allreduce_f32([pair[0]], b"\x00\x00\x00\x00")  # read-only
+    assert roce_ring.multiwire_allreduce_f32([pair[0]], b"") == b""
