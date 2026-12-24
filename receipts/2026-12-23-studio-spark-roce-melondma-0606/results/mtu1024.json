@@ -1,0 +1,237 @@
+{
+  "roce": {
+    "16384": {
+      "bytes": 16384,
+      "iters": 100,
+      "uni_c2s": {
+        "p50_us": 19.81,
+        "p99_us": 22.64,
+        "gbps": 6.51,
+        "ok": true
+      },
+      "uni_s2c": {
+        "p50_us": 32.37,
+        "p99_us": 196.86,
+        "gbps": 3.13,
+        "ok": true
+      },
+      "bidir": {
+        "p50_us": 37.41,
+        "p99_us": 245.55,
+        "agg_gbps": 5.73,
+        "ok": true
+      },
+      "ring_allreduce_f32": {
+        "p50_us": 38.08,
+        "p99_us": 156.62,
+        "alg_gbps": 3.13,
+        "ok": true
+      }
+    },
+    "65536": {
+      "bytes": 65536,
+      "iters": 100,
+      "uni_c2s": {
+        "p50_us": 36.42,
+        "p99_us": 209.46,
+        "gbps": 12.46,
+        "ok": true
+      },
+      "uni_s2c": {
+        "p50_us": 66.34,
+        "p99_us": 218.29,
+        "gbps": 7.13,
+        "ok": true
+      },
+      "bidir": {
+        "p50_us": 78.4,
+        "p99_us": 86.8,
+        "agg_gbps": 13.3,
+        "ok": true
+      },
+      "ring_allreduce_f32": {
+        "p50_us": 93.02,
+        "p99_us": 119.86,
+        "alg_gbps": 5.44,
+        "ok": true
+      }
+    },
+    "1048576": {
+      "bytes": 1048576,
+      "iters": 32,
+      "uni_c2s": {
+        "p50_us": 393.39,
+        "p99_us": 437.28,
+        "gbps": 21.13,
+        "ok": true
+      },
+      "uni_s2c": {
+        "p50_us": 751.46,
+        "p99_us": 1348.85,
+        "gbps": 10.88,
+        "ok": true
+      },
+      "bidir": {
+        "p50_us": 984.85,
+        "p99_us": 1189.09,
+        "agg_gbps": 16.93,
+        "ok": true
+      },
+      "ring_allreduce_f32": {
+        "p50_us": 1056.1,
+        "p99_us": 1177.36,
+        "alg_gbps": 7.92,
+        "ok": true
+      }
+    },
+    "16777216": {
+      "bytes": 16777216,
+      "iters": 12,
+      "uni_c2s": {
+        "p50_us": 5961.6,
+        "p99_us": 6038.52,
+        "gbps": 22.53,
+        "ok": true
+      },
+      "uni_s2c": {
+        "p50_us": 12284.52,
+        "p99_us": 30573.23,
+        "gbps": 9.75,
+        "ok": true
+      },
+      "bidir": {
+        "p50_us": 16108.39,
+        "p99_us": 28464.72,
+        "agg_gbps": 15.78,
+        "ok": true
+      },
+      "ring_allreduce_f32": {
+        "p50_us": 15634.77,
+        "p99_us": 17658.29,
+        "alg_gbps": 8.61,
+        "ok": true
+      }
+    }
+  },
+  "tcp": {
+    "16384": {
+      "bytes": 16384,
+      "iters": 100,
+      "uni_c2s": {
+        "p50_us": 2066.45,
+        "p99_us": 2677.34,
+        "gbps": 0.06,
+        "ok": true
+      },
+      "uni_s2c": {
+        "p50_us": 2241.36,
+        "p99_us": 3125.81,
+        "gbps": 0.06,
+        "ok": true
+      },
+      "bidir": {
+        "p50_us": 1704.77,
+        "p99_us": 2882.24,
+        "agg_gbps": 0.15,
+        "ok": true
+      },
+      "ring_allreduce_f32": {
+        "p50_us": 1687.68,
+        "p99_us": 2198.18,
+        "alg_gbps": 0.08,
+        "ok": true
+      }
+    },
+    "65536": {
+      "bytes": 65536,
+      "iters": 100,
+      "uni_c2s": {
+        "p50_us": 6408.14,
+        "p99_us": 7198.19,
+        "gbps": 0.08,
+        "ok": true
+      },
+      "uni_s2c": {
+        "p50_us": 6122.89,
+        "p99_us": 6806.06,
+        "gbps": 0.08,
+        "ok": true
+      },
+      "bidir": {
+        "p50_us": 5962.57,
+        "p99_us": 7287.63,
+        "agg_gbps": 0.17,
+        "ok": true
+      },
+      "ring_allreduce_f32": {
+        "p50_us": 6392.54,
+        "p99_us": 7531.53,
+        "alg_gbps": 0.08,
+        "ok": true
+      }
+    },
+    "1048576": {
+      "bytes": 1048576,
+      "iters": 32,
+      "uni_c2s": {
+        "p50_us": 89915.18,
+        "p99_us": 90597.5,
+        "gbps": 0.09,
+        "ok": true
+      },
+      "uni_s2c": {
+        "p50_us": 89865.6,
+        "p99_us": 91189.58,
+        "gbps": 0.09,
+        "ok": true
+      },
+      "bidir": {
+        "p50_us": 91960.14,
+        "p99_us": 138858.34,
+        "agg_gbps": 0.16,
+        "ok": true
+      },
+      "ring_allreduce_f32": {
+        "p50_us": 91897.29,
+        "p99_us": 96296.68,
+        "alg_gbps": 0.09,
+        "ok": true
+      }
+    },
+    "16777216": {
+      "bytes": 16777216,
+      "iters": 12,
+      "uni_c2s": {
+        "p50_us": 1426770.9,
+        "p99_us": 1428939.03,
+        "gbps": 0.09,
+        "ok": true
+      },
+      "uni_s2c": {
+        "p50_us": 1426874.26,
+        "p99_us": 1427663.83,
+        "gbps": 0.09,
+        "ok": true
+      },
+      "bidir": {
+        "p50_us": 1464483.79,
+        "p99_us": 1612747.14,
+        "agg_gbps": 0.18,
+        "ok": true
+      },
+      "ring_allreduce_f32": {
+        "p50_us": 1463851.42,
+        "p99_us": 1465895.93,
+        "alg_gbps": 0.09,
+        "ok": true
+      }
+    }
+  },
+  "sizes": [
+    16384,
+    65536,
+    1048576,
+    16777216
+  ],
+  "path_mtu": 1024
+}

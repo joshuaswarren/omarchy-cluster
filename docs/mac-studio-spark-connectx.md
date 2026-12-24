@@ -109,6 +109,9 @@ Same hardware, 8 streams, 10 s, receiver rate, two runs each
 | 1500 | 11.79, 11.83 | 20.83, 20.84 |
 | 2034 | 12.12, 12.01 | 21.69, 21.68 |
 
+For RDMA on the same cable the MelonDMA driver takes the card, and this TCP link goes away until it gives the card back.
+What RoCEv2 measured there: [RDMA on M1 Macs](m1-rdma.md#melondma-0606-mac-studio-and-dgx-spark-2026-12-23).
+
 `networksetup -listvalidMTUrange en24` gives 1280 to 2034 for this card, so 9000 cannot be set on the Mac. The Spark
 port received 1.79 million pause frames from the Mac across these runs and sent none. We did not find what moved the rate into the Mac
 from 15 to 21 Gb/s since the first test.
