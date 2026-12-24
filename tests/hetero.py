@@ -1,8 +1,9 @@
 """A four-node cluster with every kind of link omarchy-cluster knows, for the
 tests. No hardware, and no network beyond loopback sockets.
 
-The model, by role. The speeds and times are the model's own numbers, set so
-that every pair has one best route; they are not measurements of any machine.
+The model, by role. The speeds, times and memory sizes are the model's own
+numbers, set so that every pair has one best route; they are not measurements
+of any machine (the lab's M5 Max has 128 GB: see test_fleet_placement.py).
 
   studio  macOS. LAN at 10 Gb/s, a 100GbE port cabled to spark with an RDMA
           interface on it, and IP over a Thunderbolt cable to m5. macOS has
