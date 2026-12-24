@@ -139,6 +139,21 @@ def test_order_ring_by_links_moves_nothing_when_the_chain_is_already_the_best_cy
     assert planner.ring_bottleneck(links, planner.order_by_links(["y", "x", "h"], links, anchor="h")) == 80.0
 
 
+def test_three_node_ring_resolves_each_bidirectional_pair_once(monkeypatch):
+    names = ["head", "a", "b"]
+    weights = planner.pair_weight
+    measured = []
+
+    def count(links, first, second):
+        measured.append(frozenset((first, second)))
+        return weights(links, first, second)
+
+    monkeypatch.setattr(planner, "pair_weight", count)
+    assert planner.order_ring_by_links(names, LINKS, anchor="head") == names
+    assert len(measured) == len(set(measured)) == 3
+    assert planner.order_ring_by_links(names, LINKS, anchor="head") == names
+    assert len(measured) == 6  # a later plan must re-resolve the current table
+
 def test_ring_bottleneck_counts_an_unmeasured_hop_as_zero():
     """A pair with no pinned route is 0 Gb/s, so an order that needs one ranks below every
     measured order."""
