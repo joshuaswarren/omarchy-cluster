@@ -38,8 +38,9 @@ def pair(**changes):
     return melon_pair.validate(raw)
 
 
-def address(ip="169.254.0.2", mtu=9000):
-    return json.dumps([{"ifname": "enp1s0f0np0", "mtu": mtu, "addr_info": [{"family": "inet", "local": ip, "prefixlen": 16}]}])
+def address(ip="169.254.0.2", mtu=9000, flags=("BROADCAST", "MULTICAST", "UP", "LOWER_UP")):
+    return json.dumps([{"ifname": "enp1s0f0np0", "flags": flags, "mtu": mtu,
+                        "addr_info": [{"family": "inet", "local": ip, "prefixlen": 16}]}])
 
 
 def neighbour(mac="02:00:00:00:00:0a", state="PERMANENT", ip="169.254.0.1"):
@@ -79,6 +80,22 @@ def failed(ssh, which=None):
     ({"mac__python": "~/Python"}, "mac.python: '~/Python' must be a full path"),
     ({"linux__melondma_lib": "/x"}, "linux.melondma_lib: unknown field"), ({"mac__ssh": "-oProxyCommand=x"}, "mac.ssh: expected text"),
     ({"mac__node": "spark"}, "node is 'spark' on both ends"), ({"linux__roce_ip": "169.254.0.1"}, "roce_ip is '169.254.0.1' on both ends"),
+    # JSON values that are no text or whole number: 4096.0 equals 4096, and roce_bench cannot parse it
+    ({"path_mtu": 4096.0}, "path_mtu must be one of"), ({"path_mtu": [1024]}, "path_mtu must be one of"),
+    ({"rank0": ["mac"]}, 'rank0 must be "mac" or "linux"'), ({"rank0": {}}, 'rank0 must be "mac" or "linux"'),
+    ({"mtu": 4096}, "the pair file wants"),  # not run at 1024 without a word
+    ({"mac__node": ""}, "mac.node: expected text"), ({"linux__iface": 5}, "linux.iface: expected text"),
+    # control traffic on the cable, which has no TCP interface while MelonDMA has the card
+    ({"mac__lan_ip": "169.254.0.1"}, "mac.lan_ip: '169.254.0.1' is on the RoCE cable"),
+    ({"linux__lan_ip": "169.254.0.1"}, "linux.lan_ip: '169.254.0.1' is on the RoCE cable"),
+    # addresses that no single machine can have
+    ({"mac__roce_ip": "0.0.0.0"}, "mac.roce_ip: '0.0.0.0' is not the address of one machine"),
+    ({"linux__lan_ip": "127.0.0.1"}, "linux.lan_ip: '127.0.0.1' is not the address of one machine"),
+    ({"linux__roce_ip": "224.0.0.1"}, "linux.roce_ip: '224.0.0.1' is not the address of one machine"),
+    ({"mac__roce_ip": "255.255.255.255"}, "mac.roce_ip: '255.255.255.255' is not the address of one machine"),
+    ({"mac__roce_mac": "00:00:00:00:00:00"}, "mac.roce_mac: '00:00:00:00:00:00' is not the address of one card"),
+    ({"linux__roce_mac": "FF:FF:FF:FF:FF:FF"}, "linux.roce_mac: 'ff:ff:ff:ff:ff:ff' is not the address of one card"),
+    ({"linux__roce_mac": "01:00:5e:00:00:01"}, "linux.roce_mac: '01:00:5e:00:00:01' is not the address of one card"),
 ])
 def test_a_pair_file_that_is_wrong_names_the_field(change, message):
     with pytest.raises(ValueError) as e:
@@ -207,11 +224,14 @@ def test_a_driver_that_is_enabled_and_registers_nothing_fails():
     ({"driver": "0 extension(s)\n"}, "mac driver", "not listed"),
     ({"address": address(ip="169.254.9.9")}, "linux address", "enp1s0f0np0 has no address 169.254.0.2"),
     ({"address": (1, "", 'Device "enp1s0f0np0" does not exist.')}, "linux address", "does not exist"),
+    ({"address": address(flags=["NO-CARRIER", "BROADCAST", "MULTICAST", "UP"])}, "linux address", "enp1s0f0np0 has no link"),
+    ({"address": address(flags=["BROADCAST", "MULTICAST"])}, "linux address", "enp1s0f0np0 has no link"),
     ({"neighbour": "[]"}, "linux neighbour", "sudo ip neigh replace 169.254.0.1 lladdr 02:00:00:00:00:0a dev enp1s0f0np0 nud permanent"),
     ({"neighbour": neighbour(state="STALE")}, "linux neighbour", "answers no ARP"),
     ({"neighbour": neighbour(mac="02:00:00:00:00:ff")}, "linux neighbour", "answers no ARP"),
     ({"neighbour": neighbour(ip="169.254.0.9")}, "linux neighbour", "answers no ARP"),
     ({"linux": (1, "", "/usr/bin/python3: No module named omarchy_cluster.melon_pair")}, "linux register", "/srv/cluster/src on spark has no melon_pair"),
+    ({"linux": (1, "", "ModuleNotFoundError: No module named 'numpy'")}, "linux register", "cannot be read: ModuleNotFoundError: No module named 'numpy'"),
     ({"mac": (142, "", "Alarm clock: 14")}, "mac register", "exited 142 with output that cannot be read: Alarm clock"),
     ({"mac": bootstrap.BootstrapError("ssh to me@studio timed out")}, "mac register", "timed out"),
 ])
@@ -226,6 +246,12 @@ def test_a_larger_path_mtu_needs_the_port_and_the_driver():
     found = failed(small, pair(path_mtu=4096))
     assert "has MTU 1500; a path MTU of 4096 needs 4192 or more" in found["linux address"]
     assert "0.554: a path MTU of 4096 needs 0.606 or later" in found["mac driver"]
+
+
+@pytest.mark.parametrize("path_mtu, least", [(1024, 1120), (4096, 4192)])
+def test_the_port_mtu_the_check_asks_for_is_the_least_that_passes(path_mtu, least):
+    assert failed(machines(address=address(mtu=least)), pair(path_mtu=path_mtu)) == {}
+    assert list(failed(machines(address=address(mtu=least - 1)), pair(path_mtu=path_mtu))) == ["linux address"]
 
 
 def opened(ip, kind=roce_transport.FakeShim):
@@ -276,6 +302,28 @@ def test_serve_starts_nothing_on_a_pair_that_is_not_ready(pair_file, capsys):
     assert started == [] and "fail  spark neighbour" in out.out and "Nothing was started" in out.err
     assert melon_pair.main(["serve", *options, "--", "--port", "9000"], ssh=machines(), call=lambda argv: started.append(argv) or 0) == 0
     assert started == [melon_pair.serve_argv(pair(), "m", "32,4", extra=["--port", "9000"])]
+
+
+def test_the_exit_code_of_check_says_whether_the_pair_is_ready(pair_file, capsys):
+    assert melon_pair.main(["check", pair_file], ssh=machines()) == 0
+    assert melon_pair.main(["check", pair_file], ssh=machines(neighbour="[]")) == 1
+    assert "The pair is not ready." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("result, code, status", [
+    ({"ok": True, "gid_index": 3, "registered_bytes": 4096}, 0, melon_pair.OK), ({"ok": False, "reason": "no device"}, 1, melon_pair.FAIL)])
+def test_here_as_check_starts_it_over_ssh_prints_what_check_reads(monkeypatch, capsys, result, code, status):
+    """From the words of the remote command, by way of sys.argv, to the row in the report. The device is not opened."""
+    asked, alarms = [], []
+    monkeypatch.setattr(melon_pair, "here", lambda *a: asked.append(a) or result)
+    monkeypatch.setattr(melon_pair.signal, "alarm", alarms.append)
+    which = pair(path_mtu=4096)
+    command, read = next((c, r) for side, name, c, r in melon_pair._probes(which) if (side, name) == ("mac", "register"))
+    words = shlex.split(command)
+    monkeypatch.setattr("sys.argv", words[words.index("omarchy_cluster.melon_pair"):])
+    assert melon_pair.main() == code
+    assert asked == [("169.254.0.1", 4096)] and alarms == [melon_pair.REGISTER_TIMEOUT_S, 0]
+    assert read(which, capsys.readouterr().out)[0] == status
 
 
 def test_plan_runs_nothing_and_prints_all(pair_file, capsys):

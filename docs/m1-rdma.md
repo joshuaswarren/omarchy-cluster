@@ -231,7 +231,7 @@ python3 -m omarchy_cluster.melon_pair serve pair.json --model <MODEL> --split 32
 
 - **`check` registers memory on both ends**, as a rank does. On 2026-12-23 the driver was listed as `activated enabled` and
   refused that ([receipt](../receipts/2026-12-23-studio-spark-roce-melondma-0606/README.md)). It also looks at the driver,
-  the Linux port's address and MTU, and the pinned neighbour. It reports and repairs nothing. `serve` starts nothing when
+  the Linux port's address, link and MTU, and the pinned neighbour. It reports and repairs nothing. `serve` starts nothing when
   one of these fails.
 - **The transport is `roce`, not `auto`.** With `auto` a link that does not come up means a model that runs over the LAN,
   because the cable has no TCP interface while the driver has the card.
