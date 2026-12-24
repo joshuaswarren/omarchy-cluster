@@ -54,11 +54,11 @@ def load_shim():
     return shim
 
 alarm = signal.alarm
-def soon(seconds):  # the time that is asked for is noted, and the test does not wait for it
+def limit(seconds):  # only a card that hangs gets one second: on a busy machine a healthy one can need more
     note(alarm=seconds)
-    return alarm(min(seconds, 1))
+    return alarm(1 if seconds and card.get("hangs") else seconds)
 
-roce_transport.load_shim, roce_transport.RoceTensorChannel, signal.alarm = load_shim, Channel, soon
+roce_transport.load_shim, roce_transport.RoceTensorChannel, signal.alarm = load_shim, Channel, limit
 '''
 
 
@@ -104,9 +104,11 @@ class Ends:
         return [line.split("/bin/", 1)[1] for line in text.splitlines()]
 
     def notes(self, side):
+        """{what: [each time it was noted]}"""
         out = {}
         for line in (self.root / side / "a checkout" / "notes.jsonl").read_text().splitlines():
-            out.update(json.loads(line))
+            for what, value in json.loads(line).items():
+                out.setdefault(what, []).append(value)
         return out
 
 
@@ -124,13 +126,13 @@ def test_each_end_can_run_what_the_check_sends(tmp_path):
     assert ends.calls("linux") == ["ip -j addr show dev enp1s0f0np0", "ip -j neigh show 169.254.0.1 dev enp1s0f0np0"]
     # each card was opened with its own end of the pair file, and asked for what a rank asks for
     mac, linux = ends.notes("mac"), ends.notes("linux")
-    assert mac["environ"] == {
+    assert mac["environ"] == [{
         "MELONDMA_LOCAL_IP": "169.254.0.1", "MELONDMA_LOCAL_MAC": "02:00:00:00:00:0a", "MELONDMA_REMOTE_MAC": "02:00:00:00:00:0b",
-        "DYLD_LIBRARY_PATH": str(tmp_path / "mac" / "driver build"), "OMARCHY_ROCE_SHIM": str(tmp_path / "mac" / "the shim.so")}
-    assert linux["environ"] == {"OMARCHY_ROCE_SHIM": str(tmp_path / "linux" / "the shim.so")}
-    assert mac["channel"] == {"max_bytes": 16 << 20, "path_mtu": 4096, "local_ip": "169.254.0.1"}
-    assert linux["channel"] == {"max_bytes": 16 << 20, "path_mtu": 4096, "local_ip": "169.254.0.2"}
-    assert mac["alarm"] == linux["alarm"] == 0  # the last call takes the limit off
+        "DYLD_LIBRARY_PATH": str(tmp_path / "mac" / "driver build"), "OMARCHY_ROCE_SHIM": str(tmp_path / "mac" / "the shim.so")}]
+    assert linux["environ"] == [{"OMARCHY_ROCE_SHIM": str(tmp_path / "linux" / "the shim.so")}]
+    assert mac["channel"] == [{"max_bytes": 16 << 20, "path_mtu": 4096, "local_ip": "169.254.0.1"}]
+    assert linux["channel"] == [{"max_bytes": 16 << 20, "path_mtu": 4096, "local_ip": "169.254.0.2"}]
+    assert mac["alarm"] == linux["alarm"] == [melon_pair.REGISTER_TIMEOUT_S, 0]  # a limit, taken off at the end
 
 
 @pytest.mark.parametrize("side", ["mac", "linux"])
@@ -155,7 +157,8 @@ def test_the_ranks_get_the_library_that_the_check_opened(tmp_path, monkeypatch):
     for rank, side in enumerate(("mac", "linux")):
         env = cli._rank_env(got[0], rank)
         assert env["OMARCHY_ROCE_SHIM"] == str(tmp_path / side / "the shim.so")
-        assert {name: env.get(name) for name in ends.notes(side)["environ"]} == ends.notes(side)["environ"]
+        (checked,) = ends.notes(side)["environ"]
+        assert {name: env.get(name) for name in checked} == checked
 
 
 # -- answers that are JSON and not the answer -------------------------------------------------------------------------------
