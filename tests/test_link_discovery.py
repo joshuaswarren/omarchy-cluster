@@ -745,5 +745,5 @@ def test_a_pair_of_nodes_gets_connected_but_no_ring_check():
              "rtt_tcp_ms": 0.2, "eligible_for_decode": True}
     links = {"generated": "by hand", "pairs": [
         {"a": "big", "b": "lap", "routes": [route], "pinned": probe.pin_pair([route])}]}
-    checks = ld._cluster_checks({"big": {"interfaces": []}, "lap": {"interfaces": []}}, links)
+    checks = ld._cluster_checks({"big": {"interfaces": []}, "lap": {"interfaces": []}}, links, [])
     assert [(c["check"], c["status"]) for c in checks] == [("connected", "ok")]
