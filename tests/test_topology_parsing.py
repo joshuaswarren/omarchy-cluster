@@ -192,3 +192,54 @@ class TestIbvPort:
         assert probe.parse_ibv_port("STATE: PORT_DOWN\\nactive_mtu: 4") is None
         got = probe.parse_ibv_port("STATE: PORT_ACTIVE\\nactive_mtu: 7")
         assert got == {"active": True, "path_mtu": None}
+
+
+class TestIbvPortEdges:
+    """Sharper corners of the devinfo parse: a port that reports no mtu line at all."""
+
+    def test_an_active_port_without_an_mtu_line_reports_active_with_no_mtu(self):
+        assert probe.parse_ibv_port("STATE: PORT_ACTIVE\nhca_id: mlx5_0") == {"active": True, "path_mtu": None}
+
+    def test_every_enum_value_maps_off_the_verbs_table(self):
+        for enum, mtu in ((1, 256), (2, 512), (3, 1024), (4, 2048), (5, 4096)):
+            assert probe.parse_ibv_port("STATE: PORT_ACTIVE\nactive_mtu: %d" % enum) == {
+                "active": True, "path_mtu": mtu}
+
+
+class TestMlxLat:
+    """mlx_lat output: the three figures, read whichever order the tool or prose writes them in."""
+
+    def test_the_tool_order_ops_first_reads_all_three(self):
+        got = probe.parse_mlx_lat_out("typical 12.5 usec\nops/s 91234.5\n78.4 Gbit/s")
+        assert got == {"latency_us": 12.5, "gbps": 78.4, "ops_s": 91234}
+
+    def test_the_prose_order_ops_last_reads_the_same(self):
+        got = probe.parse_mlx_lat_out("91234.5 ops/s (typical 12.5 usec), goodput 78.4 Gbit/s")
+        assert got == {"latency_us": 12.5, "gbps": 78.4, "ops_s": 91234}
+
+    def test_the_figures_are_independent_and_default_to_none(self):
+        assert probe.parse_mlx_lat_out("typical 3") == {"latency_us": 3.0, "gbps": None, "ops_s": None}
+        assert probe.parse_mlx_lat_out("only 60 Gbit/s here") == {"latency_us": None, "gbps": 60.0, "ops_s": None}
+        assert probe.parse_mlx_lat_out("") == {"latency_us": None, "gbps": None, "ops_s": None}
+        assert probe.parse_mlx_lat_out("nothing useful") == {"latency_us": None, "gbps": None, "ops_s": None}
+        assert probe.parse_mlx_lat_out(None) == {"latency_us": None, "gbps": None, "ops_s": None}
+
+    def test_ops_is_an_integer_count_despite_a_fractional_print(self):
+        assert probe.parse_mlx_lat_out("ops/s 91234.5")["ops_s"] == 91234
+
+
+class TestRoceRouteFacts:
+    """The merged live facts of a RoCE route: an inactive port proves nothing about the path."""
+
+    def test_an_inactive_port_yields_no_facts_at_all(self):
+        assert probe.roce_route_facts("STATE: PORT_DOWN\nactive_mtu: 4", "typical 1") == {}
+        assert probe.roce_route_facts("", "") == {}
+
+    def test_an_active_port_carries_roce_the_mtu_and_the_lat_figures(self):
+        got = probe.roce_route_facts("STATE: PORT_ACTIVE\nactive_mtu: 2048",
+                                     "typical 8.5 usec\nops/s 100\n60 Gbit/s")
+        assert got == {"roce": True, "latency_us": 8.5, "gbps": 60.0, "ops_s": 100, "path_mtu": 2048}
+
+    def test_an_active_port_with_an_unknown_mtu_keeps_the_lat_figures(self):
+        got = probe.roce_route_facts("STATE: PORT_ACTIVE\nactive_mtu: 7", "typical 2\n50 Gbit/s")
+        assert got == {"roce": True, "latency_us": 2.0, "gbps": 50.0, "ops_s": None, "path_mtu": None}
