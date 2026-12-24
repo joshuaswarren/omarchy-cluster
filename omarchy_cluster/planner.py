@@ -652,7 +652,7 @@ def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=
         # exact request (e.g. --stages 2): use the requested stage count.
         counts = [min(max_stages, len(ranks))]
     else:
-        counts = range(1, min(len(ranks), L) + 1)  # each rank needs a layer; try one first
+        counts = range(1, min(len(ranks), L or len(ranks)) + 1)  # each rank needs a layer; try one first
     caps = {n: cap(n) for n in ranks}
     for n_stages in counts:
         if n_stages == 1:
