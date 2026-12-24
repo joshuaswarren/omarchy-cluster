@@ -145,7 +145,7 @@ def here(local_ip, path_mtu=1024, max_bytes=RANK_BUFFER, shim_loader=roce_transp
         return {"ok": False, "reason": "libroce_shim is missing, or the RDMA device did not open"}
     try:
         channel = roce_transport.RoceTensorChannel(shim, max_bytes=max_bytes, path_mtu=path_mtu, local_ip=local_ip)
-    except (roce_transport.RoceUnavailable, OSError) as e:
+    except (roce_transport.RoceUnavailable, OSError, ValueError) as e:
         shim.close()
         return {"ok": False, "reason": "the device opened, but gave no registered buffer: %s" % e}
     gid = bytes.fromhex(channel.info["gid"])
@@ -187,7 +187,7 @@ def _address(pair, out):
 def _neighbour(pair, out):
     ip, want = pair["mac"]["roce_ip"], pair["mac"]["roce_mac"]
     rows = json.loads(out or "[]")
-    if any(row.get("lladdr", "").lower() == want and "PERMANENT" in row.get("state", []) for row in rows):
+    if any(row.get("dst") == ip and row.get("lladdr", "").lower() == want and "PERMANENT" in row.get("state", []) for row in rows):
         return OK, "%s is pinned to %s" % (ip, want)
     return FAIL, "the Mac answers no ARP: run `sudo ip neigh replace %s lladdr %s dev %s nud permanent`" % (
         ip, want, pair["linux"]["iface"])

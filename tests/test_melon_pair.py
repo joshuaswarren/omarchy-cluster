@@ -42,8 +42,8 @@ def address(ip="169.254.0.2", mtu=9000):
     return json.dumps([{"ifname": "enp1s0f0np0", "mtu": mtu, "addr_info": [{"family": "inet", "local": ip, "prefixlen": 16}]}])
 
 
-def neighbour(mac="02:00:00:00:00:0a", state="PERMANENT"):
-    return json.dumps([{"dst": "169.254.0.1", "lladdr": mac, "state": [state]}])
+def neighbour(mac="02:00:00:00:00:0a", state="PERMANENT", ip="169.254.0.1"):
+    return json.dumps([{"dst": ip, "lladdr": mac, "state": [state]}])
 
 
 def machines(**answers):
@@ -210,6 +210,7 @@ def test_a_driver_that_is_enabled_and_registers_nothing_fails():
     ({"neighbour": "[]"}, "linux neighbour", "sudo ip neigh replace 169.254.0.1 lladdr 02:00:00:00:00:0a dev enp1s0f0np0 nud permanent"),
     ({"neighbour": neighbour(state="STALE")}, "linux neighbour", "answers no ARP"),
     ({"neighbour": neighbour(mac="02:00:00:00:00:ff")}, "linux neighbour", "answers no ARP"),
+    ({"neighbour": neighbour(ip="169.254.0.9")}, "linux neighbour", "answers no ARP"),
     ({"linux": (1, "", "/usr/bin/python3: No module named omarchy_cluster.melon_pair")}, "linux register", "/srv/cluster/src on spark has no melon_pair"),
     ({"mac": (142, "", "Alarm clock: 14")}, "mac register", "exited 142 with output that cannot be read: Alarm clock"),
     ({"mac": bootstrap.BootstrapError("ssh to me@studio timed out")}, "mac register", "timed out"),
@@ -238,6 +239,11 @@ def test_here_opens_registers_and_closes():
     shim = opened("169.254.0.1")
     result = melon_pair.here("169.254.0.1", max_bytes=4096, shim_loader=lambda: shim)
     assert result["ok"] and result["registered_bytes"] > 4 * 4096 and shim.closed
+
+
+def test_here_closes_the_device_on_an_address_that_is_none():
+    shim = opened("169.254.0.1")
+    assert not melon_pair.here("studio", max_bytes=4096, shim_loader=lambda: shim)["ok"] and shim.closed
 
 
 def test_here_says_what_is_missing():
