@@ -113,7 +113,7 @@ the 14-inch M2 Max this way.
 clusters and says how far its choice is from the best one. It measures no
 machine and no link: a cluster is node facts and a links table drawn from a
 seed (3 to 7 machines of 16 to 192 GB; a shared 1, 2.5 or 10 GbE network; RoCE
-cables at path MTU 1024 or 4096; Thunderbolt cables; Wi-Fi; pairs with no route),
+cables at path MTU 1024 or 4096 (a link above 1024 needs MelonDMA 0.606 or later on the Mac end — `melon_pair check` refuses a larger MTU on an older driver); Thunderbolt cables; Wi-Fi; pairs with no route),
 and every figure is the planner's own arithmetic on those facts. Without `--time`
 the output is the same on every run and every machine. Five families: `lan`,
 `cabled`, `flapped` (the pinned route between the two largest nodes lost a
