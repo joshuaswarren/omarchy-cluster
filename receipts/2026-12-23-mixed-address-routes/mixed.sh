@@ -38,7 +38,7 @@ done
 ip netns exec mid sysctl -q -w net.ipv4.conf.tb1.rp_filter=2
 A=${ARP_IGNORE:-0}
 ip netns exec mid sysctl -q -w net.ipv4.conf.all.arp_ignore=$A net.ipv4.conf.tb0.arp_ignore=$A \
-  net.ipv4.conf.tb1.arp_ignore=$A
+  net.ipv4.conf.tb1.arp_ignore=$A || { echo "cannot set arp_ignore to '$A' on mid"; exit 9; }
 echo "mid arp_ignore $A"
 sleep 1
 echo "kernel $(uname -r)"

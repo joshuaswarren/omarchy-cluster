@@ -171,6 +171,21 @@ def test_a_pair_on_two_links_is_not_pinned_however_fast_it_measured(shared):
     assert mixed and probe.pin_pair(routes) is None
 
 
+@pytest.mark.parametrize("bad", ["", "not-an-ip", "10.20.10.999", None])
+@pytest.mark.parametrize("where", ["first", "last"])
+@pytest.mark.parametrize("node", ["big", "mid"])
+def test_an_address_that_cannot_be_read_hides_no_route_and_no_pair_on_two_links(shared, node, where, bad):
+    """One agent reports an address that is none, on an interface before or after its cable's. The pairs of every
+    other address are found and marked as without it."""
+    nodes = {n: shared.facts(n) for n in ("big", "mid")}
+    without = probe.candidate_routes(nodes["big"], nodes["mid"])
+    assert any(r.get("two_links") for r in without)
+    odd = {"name": "odd0", "ips": [{"ip": bad, "prefix": 24}]}
+    nodes[node]["interfaces"].insert(0 if where == "first" else len(nodes[node]["interfaces"]), odd)
+    routes = probe.candidate_routes(nodes["big"], nodes["mid"])
+    assert [r for r in routes if "odd0" not in (r["a_iface"], r["b_iface"])] == without
+
+
 def test_the_printed_table_says_which_address_pairs_are_on_two_links(shared):
     lines = [line for line in cli.links_table(shared.probe()).split("\n") if "two-links" in line]
     assert lines and all("NO-DECODE" in line and "PINNED" not in line for line in lines)

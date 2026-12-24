@@ -58,6 +58,14 @@ def _network_of(ifc, ip):
         return None
 
 
+def _in_network(ip, net):
+    """Whether this address is in the network. One that cannot be read is in none."""
+    try:
+        return ipaddress.ip_address(ip) in net
+    except ValueError:
+        return False
+
+
 def _on_two_links(ifa, ipa, a, ifb, ipb, b):
     """Whether this address pair goes out on a Thunderbolt cable and comes back on another link. One end is a
     cable's interface and the other is not, and that other node is on the cable's network itself, but under
@@ -68,9 +76,9 @@ def _on_two_links(ifa, ipa, a, ifb, ipb, b):
         return False
     cable, ip, other, theirs = (ifa, ipa, b, ipb) if ifa.get("thunderbolt") else (ifb, ipb, a, ipa)
     net = _network_of(cable, ip)
-    if net is None or ipaddress.ip_address(theirs) in net:
+    if net is None or _in_network(theirs, net):
         return False
-    return any(ipaddress.ip_address(addr) in net for _, addr in iface_ips(other))
+    return any(_in_network(addr, net) for _, addr in iface_ips(other))  # each by itself: a bad one hides no other
 
 
 def usable(route):
