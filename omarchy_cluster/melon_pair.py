@@ -181,7 +181,12 @@ def here(local_ip, path_mtu=1024, max_bytes=RANK_BUFFER, shim_loader=roce_transp
 
 
 def _version(text):
-    return tuple(int(part) for part in re.findall(r"\d+", text))
+    """Read a dotted release, optionally followed by a separate build number."""
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)+)(?: \(build ([0-9]+)\))?", text.strip())
+    if match is None:
+        return None
+    release, build = match.groups()
+    return tuple(int(part) for part in release.split(".")) + ((int(build),) if build else ())
 
 
 def _extension(pair, out):
@@ -190,8 +195,13 @@ def _extension(pair, out):
     if not live:
         listed = ", ".join("%s [%s]" % row for row in rows) or "not listed"
         return FAIL, "%s is not activated and enabled: %s" % (DEXT, listed)
-    if pair["path_mtu"] > 1024 and _version(live[0]) < MTU_VERSION:
-        return FAIL, "%s %s: a path MTU of %d needs 0.606 or later" % (DEXT, live[0], pair["path_mtu"])
+    if pair["path_mtu"] > 1024:
+        version = _version(live[0])
+        required = "a path MTU of %d needs 0.606 or later" % pair["path_mtu"]
+        if version is None:
+            return FAIL, "%s %r: cannot read the driver version; %s" % (DEXT, live[0], required)
+        if version < MTU_VERSION:
+            return FAIL, "%s %s: %s" % (DEXT, live[0], required)
     return OK, "%s %s" % (DEXT, live[0])
 
 

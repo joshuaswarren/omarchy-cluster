@@ -187,3 +187,19 @@ def test_ring_hops_and_bottleneck_agree(order):
     else:
         with pytest.raises(ValueError):
             planner.ring_bottleneck(links, order)
+
+
+@pytest.mark.parametrize(("keep_last", "anchor_at_end", "reason"), [
+    ("a", True, "different nodes last"),
+    ("head", False, "same node first and last"),
+])
+def test_three_node_ring_rejects_conflicting_pins(keep_last, anchor_at_end, reason):
+    with pytest.raises(ValueError, match=reason):
+        planner.order_ring_by_links(["head", "a", "b"], LINKS,
+                                    anchor="head", keep_last=keep_last, anchor_at_end=anchor_at_end)
+
+
+def test_three_node_ring_can_pin_the_same_last_node_twice():
+    order = planner.order_ring_by_links(["head", "a", "b"], LINKS,
+                                       anchor="head", keep_last="head", anchor_at_end=True)
+    assert order == ["a", "b", "head"]
