@@ -56,6 +56,15 @@ def test_decode_eligibility():
     assert probe.candidate_routes(node("a", [TS_A]), node("b", [TS_B]))[0]["media"] == "tailscale"
 
 
+@pytest.mark.parametrize("a_if, b_if", [(ETH_A, TS_B), (TS_A, ETH_B)], ids=["at b", "at a"])
+def test_a_route_with_tailscale_at_one_end_is_a_tailscale_route(a_if, b_if):
+    """Every pair of machines that both run it has such address pairs. Counted as wired, the tunnel could be pinned."""
+    r, = probe.candidate_routes(node("a", [a_if]), node("b", [b_if]))
+    assert (r["media"], r["eligible_for_decode"]) == ("tailscale", False)
+    wired = route(ETH_A, ETH_B, a2b=1.0, b2a=1.0)
+    assert probe.pin_pair([dict(r, gbps_a2b=5.0, gbps_b2a=5.0), wired]) == wired
+
+
 def test_pin_prefers_eligible_over_faster_wifi():
     routes = [
         route(ETH_A, ETH_B, a2b=1.0, b2a=1.0),
