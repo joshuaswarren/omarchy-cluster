@@ -1,0 +1,13 @@
+mid arp_ignore 1
+kernel 7.0.14-33-pve
+== one 169.254/16 on both of mid's cables, and a wired network
+M1  big -> mid's big-facing address, bound to big's wired one      OK   from 10.20.10.109: hello from 169.254.25.1
+M2  big -> mid's big-facing address, plain connect                 FAIL timed out
+M3  mid -> big's wired address, bound to mid's big-facing one      OK   from 169.254.25.1: hello from 10.20.10.109
+M4  mid -> big's wired address, plain connect                      OK   from 10.20.10.218: hello from 10.20.10.109
+M5  big -> mid's wired address, bound to big's cable one           FAIL timed out
+M6  mid -> big's cable address, bound to mid's wired one           FAIL [Errno 113] No route to host
+M7  lap -> mid's lap-facing address, bound to lap's wired one      OK   from 10.20.10.244: hello from 169.254.200.1
+M8  lap -> mid's lap-facing address, plain connect                 OK   from 169.254.30.1: hello from 169.254.200.1
+M9  big -> lap's cable address, bound to big's wired one           FAIL timed out
+M10 big -> lap's wired address, plain connect                      OK   from 10.20.10.109: hello from 10.20.10.244

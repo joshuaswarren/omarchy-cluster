@@ -403,6 +403,8 @@ def links_table(links):
             tags = ("  TB" if r.get("thunderbolt") else "")
             if r.get("other_cable"):
                 tags += "  other-cable"  # through a Thunderbolt interface that is cabled to another machine
+            if r.get("two_links"):
+                tags += "  two-links"  # out over a cable and back over the network
             if r.get("rdma_capable"):
                 tags += "  RDMA-verified" if r.get("roce_verify") == "verified" else "  RDMA"
             lines.append(" %s %-6s %s:%-15s -> %s:%-15s  %s/%s Gb/s  rtt %s  %s%s%s  %s" % (

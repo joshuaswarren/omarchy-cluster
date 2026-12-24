@@ -65,6 +65,18 @@ def test_macos_interfaces_flag_thunderbolt_ports_and_rdma_interfaces(monkeypatch
     assert got == {"en0": (False, False), "en6": (True, True), "bridge0": (True, False)}
 
 
+def test_macos_link_speed_is_read_however_apple_spells_the_medium(monkeypatch):
+    """The names are from xnu's bsd/net/if_media.h, where the older ones have "base" and the newer ones "Base"."""
+    spelled = {"100baseTX": 100, "1000baseT": 1000, "10Gbase-T": 10000, "40Gbase-CR4": 40000, "2500Base-T": 2500,
+               "5000Base-T": 5000, "25GBase-CR": 25000, "100GBase-CR4": 100000}
+    for medium, mbps in spelled.items():
+        for line in ("media: autoselect (%s <full-duplex>)" % medium, "media: %s <full-duplex>" % medium):
+            text = "en7: flags=8863<UP> mtu 1500\n\tinet 192.168.1.7 netmask 0xffffff00\n\t%s\n" % line
+            monkeypatch.setattr(facts, "_run", lambda cmd, timeout=6: {"ifconfig": text}.get(cmd[0], ""))
+            monkeypatch.setattr(facts, "mcdma", lambda: {"available": False, "devices": []})
+            assert [i["speed_mbps"] for i in facts._mac_interfaces()] == [mbps], line
+
+
 def test_macos_rdma_off_marks_no_interface(monkeypatch):
     monkeypatch.setattr(facts, "_run", lambda cmd, timeout=6: {"networksetup": NETWORKSETUP, "ifconfig": IFCONFIG}[cmd[0]])
     monkeypatch.setattr(facts, "mcdma", lambda: {"available": False, "devices": ["rdma_en6"]})

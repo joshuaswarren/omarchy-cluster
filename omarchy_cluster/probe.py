@@ -49,6 +49,44 @@ def _on_cable_to(ifc, bus, other_ids):
     return None if entry is None else entry["unique_id"] in other_ids
 
 
+def _network_of(ifc, ip):
+    """The network this address of the interface is in, or None when the agent gives no prefix (or 0) for it."""
+    prefix = next((a.get("prefix") for a in ifc.get("ips", []) if a.get("ip") == ip), None)
+    try:
+        return ipaddress.ip_network("%s/%d" % (ip, int(prefix)), strict=False) if prefix else None
+    except ValueError:
+        return None
+
+
+def _in_network(ip, net):
+    """Whether this address is in the network. One that cannot be read is in none."""
+    try:
+        return ipaddress.ip_address(ip) in net
+    except ValueError:
+        return False
+
+
+def _on_two_links(ifa, ipa, a, ifb, ipb, b):
+    """Whether this address pair goes out on a Thunderbolt cable and comes back on another link. One end is a
+    cable's interface and the other is not, and that other node is on the cable's network itself, but under
+    another address than this one: it sends what is for the cable's address over the cable, and the answers to
+    its own address come back over the network. A Mac's Thunderbolt Ethernet adapter reads as a Thunderbolt
+    interface too, and its peers hold the very address of the pair in its network: that is one link."""
+    if bool(ifa.get("thunderbolt")) == bool(ifb.get("thunderbolt")):
+        return False
+    cable, ip, other, theirs = (ifa, ipa, b, ipb) if ifa.get("thunderbolt") else (ifb, ipb, a, ipa)
+    net = _network_of(cable, ip)
+    if net is None or _in_network(theirs, net):
+        return False
+    return any(_in_network(addr, net) for _, addr in iface_ips(other))  # each by itself: a bad one hides no other
+
+
+def usable(route):
+    """False for an address pair the probe lists and marks as no link of its own between the two nodes: through
+    an interface cabled to some other machine ("other_cable"), or on two links at once ("two_links")."""
+    return not (route.get("other_cable") or route.get("two_links"))
+
+
 def candidate_routes(a, b):
     """Every (interface, interface) route between two nodes, deduped by IP pair.
 
@@ -58,7 +96,12 @@ def candidate_routes(a, b):
     interface sits on, a route counts as the pair's Thunderbolt link only on the interfaces of the cable that
     joins them. An address pair through an interface that sits on a cable to some other machine is marked
     "other_cable": it is not this pair's cable, whatever answers on it (the kernel may carry it over another
-    interface), so it is not eligible, not bandwidth-tested and never pinned."""
+    interface), so it is not eligible, not bandwidth-tested and never pinned.
+
+    An address pair of one node's cable and the other's network is marked "two_links" and left alone likewise
+    (see ``_on_two_links``). The probe binds its source address, so such a pair can answer it both ways where a
+    program that binds none, as an engine does, gets no connection
+    (receipts/2026-12-23-mixed-address-routes); and it goes when either link does."""
     from . import tbxdma_transport as tbx
     bus_a, bus_b = tbx.bus_of(a), tbx.bus_of(b)
     ids_a, ids_b = (bus_a or {}).get("local_uuids") or [], (bus_b or {}).get("local_uuids") or []
@@ -72,6 +115,7 @@ def candidate_routes(a, b):
             seen.add((ipa, ipb))
             on_b = _on_cable_to(ifb, bus_b, ids_a)
             elsewhere = on_a is False or on_b is False
+            two_links = _on_two_links(ifa, ipa, a, ifb, ipb, b)
             wireless = bool(ifa.get("wireless") or ifb.get("wireless"))
             ts = _is_tailscale(ipa) or _is_tailscale(ipb)
             roce = bool(ifa.get("rdma") and ifb.get("rdma"))
@@ -80,7 +124,7 @@ def candidate_routes(a, b):
                 "a_iface": ifa["name"], "a_ip": ipa,
                 "b_iface": ifb["name"], "b_ip": ipb,
                 "media": "tailscale" if ts else ("wifi" if wireless else "wired"),
-                "eligible_for_decode": not (wireless or ts or elsewhere),
+                "eligible_for_decode": not (wireless or ts or elsewhere or two_links),
                 "thunderbolt": bool(ifa.get("thunderbolt") and ifb.get("thunderbolt")) and not elsewhere,
                 "rdma_capable": roce,
                 "rtt_tcp_ms": None, "rtt_udp_ms": None,
@@ -89,6 +133,8 @@ def candidate_routes(a, b):
             }
             if elsewhere:
                 route["other_cable"] = True
+            if two_links:
+                route["two_links"] = True
             route["link_class"] = link_class(route)
             routes.append(route)
     return routes
@@ -455,7 +501,7 @@ def rank_routes(routes):
             measured_gbps(r),
             -(rtt if rtt is not None else 1e9),
         )
-    return sorted((r for r in routes if measured_gbps(r) > 0 and not r.get("other_cable")), key=key, reverse=True)
+    return sorted((r for r in routes if measured_gbps(r) > 0 and usable(r)), key=key, reverse=True)
 
 
 def pin_pair(routes):
@@ -497,8 +543,8 @@ def probe_all(nodes, seconds=3.0, names=None):
     """Probe every node pair; returns the links dict. Liveness for every route of every
     pair runs in parallel; bandwidth then runs one route at a time (parallel tests would
     share NICs and skew each other), on live decode-eligible routes only, or on the live
-    routes of a pair that has no eligible one; never on a route through an interface that
-    is cabled to some other machine ("other_cable")."""
+    routes of a pair that has no eligible one; never on a route that is no link of its own
+    between the two (``usable``)."""
     from concurrent.futures import ThreadPoolExecutor
     keys = sorted(names or nodes.keys())
     pairs, todo = [], []
@@ -524,7 +570,7 @@ def probe_all(nodes, seconds=3.0, names=None):
         up = {id(r) for r, ok in zip(todo, ex.map(live, todo)) if ok}
     for pair in pairs:
         alive = [r for r in pair["routes"] if id(r) in up]
-        for r in [r for r in alive if r["eligible_for_decode"]] or [r for r in alive if not r.get("other_cable")]:
+        for r in [r for r in alive if r["eligible_for_decode"]] or [r for r in alive if usable(r)]:
             try:
                 measure_bandwidth(r, nodes, seconds)
             except Exception as e:  # noqa: BLE001 - record and keep probing

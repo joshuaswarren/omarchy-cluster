@@ -282,7 +282,7 @@ def control_route(pair):
     measures Wi-Fi only for a pair with nothing better, and a pair with a
     cable has, so two laptops on Wi-Fi and a cable have no other measured
     route, and still have one that outlives the cable."""
-    off = [r for r in pair.get("routes", []) if not r.get("thunderbolt")]
+    off = [r for r in pair.get("routes", []) if not r.get("thunderbolt") and probe.usable(r)]
     measured = probe.rank_routes(off)
     if measured:
         return measured[0]
