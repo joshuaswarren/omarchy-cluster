@@ -110,6 +110,9 @@ def expert_shape(cfg):
     inter = int(tc.get("moe_intermediate_size") or tc.get("intermediate_size") or 0)
     params = _EXPERT_MATRICES.get(tc.get("model_type", cfg.get("model_type")), 3) * int(tc.get("hidden_size", 0)) * inter
     dense = int(tc.get("num_dense_blocks") or tc.get("first_k_dense_replace") or 0)
+    mlp_types = tc.get("mlp_layer_types")
+    if not dense and isinstance(mlp_types, list):
+        dense = sum(1 for t in mlp_types if t == "dense")  # hy_v4_flash tags every layer's FFN
     return experts, top_k, int(params * bits_per_weight(cfg) / 8), int(tc.get("num_hidden_layers", 0)) - dense
 
 
@@ -129,6 +132,18 @@ def _info(ref, path, cfg, weights):
         "kv_window": window_pattern(tc)[1],
         "weights_bytes": weights,
     }
+    mla_rank, rope_dim = int(tc.get("kv_lora_rank") or 0), int(tc.get("qk_rope_head_dim") or 0)
+    if mla_rank and rope_dim:
+        # MLA (hy_v4_flash, deepseek_v41): one kv_cmpr + k_pe latent vector per cached token on
+        # every attention layer, not per-head K/V planes. The sparse-attention indexer keeps its
+        # own small key cache on the deepseek_sparse_attention layers.
+        info["latent_kv"] = mla_rank + rope_dim
+        idx_heads, idx_dim = (int(tc.get("compressed_indexer_num_attention_heads") or 0),
+                              int(tc.get("compressed_indexer_head_dim") or 0))
+        types = tc.get("layer_types")
+        if idx_heads and idx_dim and isinstance(types, list) and len(types) == info["layers"]:
+            info["indexer_kv"] = idx_heads * idx_dim
+            info["kv_indexer_pattern"] = [t == "deepseek_sparse_attention" for t in types]
     shape = expert_shape(cfg)
     if shape:
         experts, top_k, expert_bytes, moe_layers = shape
@@ -274,8 +289,26 @@ def model_info_or_hub(model_ref, fetch=_hub_fetch):
         return info
 
 
+def _kv_per_layer_bytes(info):
+    """Per-cached-token bytes on each layer, or None for per-head K/V models. An MLA model
+    (`latent_kv`) charges its latent vector on every cache layer plus the indexer keys
+    (`indexer_kv`) on the layers `kv_indexer_pattern` flags."""
+    latent = info.get("latent_kv")
+    if not latent:
+        return None
+    layers = max(info["layers"], 1)
+    idx = info.get("kv_indexer_pattern") or [False] * layers
+    indexer = info.get("indexer_kv") or 0
+    return [(latent + (indexer if i < len(idx) and idx[i] else 0)) * BYTES_PER_KV_ELEMENT
+            for i in range(layers)]
+
+
 def kv_bytes_per_token(info):
     """Per-token KV bytes of the whole model: only the attention layers grow a cache."""
+    per_layer = _kv_per_layer_bytes(info)
+    if per_layer is not None:
+        pattern = info.get("kv_pattern") or [True] * len(per_layer)
+        return sum(per_layer[i] for i in range(len(per_layer)) if i < len(pattern) and pattern[i])
     return 2 * (info.get("kv_layers") or info["layers"]) * info["kv_heads"] * info["head_dim"] * BYTES_PER_KV_ELEMENT
 
 
@@ -298,12 +331,14 @@ def _kv_bytes(info, n, ctx_tokens):
     pattern = info.get("kv_pattern")
     if not (pattern and len(pattern) == info["layers"]):
         return n * kv_bytes_per_token(info) * ctx_tokens / layers
-    per_token = 2 * info["kv_heads"] * info["head_dim"] * BYTES_PER_KV_ELEMENT
     flags = info.get("kv_window_layers") or [False] * layers
     window = info.get("kv_window") or 0
     peak = window + PREFILL_STEP - 1  # RotatingKVCache._update_concat keeps up to max_size + S - 1 entries during a prefill chunk
     tokens = [(min(ctx_tokens, peak) if flags[i] else ctx_tokens) if pattern[i] else 0 for i in range(layers)]
-    return per_token * worst_attention_layers(tokens, n)
+    per_layer = _kv_per_layer_bytes(info)
+    if per_layer is not None:
+        return worst_attention_layers([per_layer[i] * tokens[i] for i in range(layers)], n)
+    return 2 * info["kv_heads"] * info["head_dim"] * BYTES_PER_KV_ELEMENT * worst_attention_layers(tokens, n)
 
 
 def max_layers(free_bytes, info, ctx_tokens=DEFAULT_CTX_TOKENS, weights_per_layer=None, reserve=0):
