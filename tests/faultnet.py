@@ -179,7 +179,8 @@ class Net:
         def bring_up(i, sock, node):
             try:
                 out[i] = rd._negotiate_hop(
-                    sock, i, transport=self.transport, parallel="pipeline", max_bytes=self.max_bytes[node],
+                    sock, i, transport=self.transport if isinstance(self.transport, str) else self.transport[node],
+                    parallel="pipeline", max_bytes=self.max_bytes[node],
                     path_mtu=self.mtu[node], gid_index=None, local_ip=None, timeout_s=timeout_s,
                     shim_loader=lambda: ports[i], pipelined=self.pipelined[node], wire_bf16=False, bcast=False,
                     hello_wait_s=30.0)
