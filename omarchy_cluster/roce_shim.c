@@ -143,6 +143,34 @@ int32_t roce_shim_open(int32_t index)
     return h;
 }
 
+/* Port state of RDMA device `index` without claiming a handle: the
+ * ibv_port_state value (IBV_PORT_ACTIVE = 4), -1 when there is no such
+ * device or it does not open, -2 when the port query fails. A dual-port
+ * card is two devices and only the cabled one is ACTIVE, so the Python
+ * side asks this before it opens "device 0". */
+int32_t roce_shim_port_state(int32_t index, int32_t port)
+{
+    int n = 0;
+    struct ibv_device **list = ibv_get_device_list(&n);
+    if (!list || index < 0 || index >= n) {
+        if (list)
+            ibv_free_device_list(list);
+        return -1;
+    }
+    struct ibv_device *dev = list[index];
+    ibv_free_device_list(list);
+    struct ibv_context *ctx = ibv_open_device(dev);
+    if (!ctx)
+        return -1;
+    struct ibv_port_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    int rc = ibv_query_port(ctx, (uint8_t)port, &attr);
+    ibv_close_device(ctx);
+    if (rc)
+        return -2;
+    return (int32_t)attr.state;
+}
+
 int32_t roce_shim_gid(int32_t h, int32_t port, int32_t index, char out[33])
 {
     struct shim_ctx *g = ctx_take(h);

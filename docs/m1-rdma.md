@@ -111,6 +111,19 @@ the firmware default matching 1024. A QP configured for 2048 or 4096 therefore
 emits frames the port does not carry. The fix is a small port-init change in
 the dext (program the port MTU and report it), not a constant.
 
+MelonDMA 0.607 no longer has this fault: on 2026-12-23 a Mac Studio to DGX Spark
+link ran every transfer size at path MTU 4096 with no retries
+(`receipts/2026-12-23-studio-spark-roce-ab/`). It was no faster than 1024 there.
+
+### 4. A two-port card is two devices, and only the cabled one works
+
+Each port of a ConnectX-5 Ex is its own RDMA device. The dext marks a port ready
+only if its link is up when the dext starts, and the port with no cable stays
+not-ready: `ibv_open_device` succeeds on it and every `ibv_reg_mr` then fails
+with `kIOReturnNotReady` (`0xe00002d8`). Which port is device 0 changes from
+boot to boot. `load_shim()` therefore opens the first device whose port is
+ACTIVE; `OMARCHY_ROCE_DEVICE=<index>` names one outright.
+
 ## Measured results
 
 All transfers below were payload-verified on both ends.

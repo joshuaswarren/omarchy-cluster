@@ -1,0 +1,5 @@
+joint engine on :8045 (prefill http://192.168.10.105:8052 -> decode http://127.0.0.1:8046, slot 0)
+librdma_shim: QP[2146304] direct SQ mapped size=4096 uar=33 bf=0x800 bf_buf=256 db=0x80
+librdma_shim: CQ[4242944] overcommitted: 128 queue entries complete into 64 CQEs (QP[2146304] added 128); it overflows if that many are outstanding at once
+librdma_shim: QP[2148352] direct SQ mapped size=4096 uar=34 bf=0x800 bf_buf=256 db=0x80
+librdma_shim: CQ[4244992] overcommitted: 128 queue entries complete into 64 CQEs (QP[2148352] added 128); it overflows if that many are outstanding at once

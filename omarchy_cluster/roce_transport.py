@@ -550,15 +550,53 @@ def load_shim_lib():
         return None
 
 
-def load_shim(device_index=0):
+_IBV_PORT_ACTIVE = 4
+_MAX_RDMA_DEVICES = 16
+
+
+def pick_device_index(lib, port=_PORT):
+    """The RDMA device a caller that named none should open.
+
+    OMARCHY_ROCE_DEVICE, when it is a non-negative integer, wins. Otherwise
+    the first device whose port is ACTIVE; 0 when none is, or when the shim
+    predates roce_shim_port_state. A dual-port card shows up as two devices
+    in an order the OS picks, and the port without a cable cannot carry a
+    registration: on the Mac Studio's ConnectX-5 Ex, opening it made every
+    register() fail with kIOReturnNotReady."""
+    raw = os.environ.get("OMARCHY_ROCE_DEVICE", "").strip()
+    if raw:
+        try:
+            forced = int(raw)
+        except ValueError:
+            forced = -1
+        if forced >= 0:
+            return forced
+    fn = getattr(lib, "roce_shim_port_state", None)
+    if fn is None:
+        return 0
+    fn.restype = ctypes.c_int32
+    fn.argtypes = [ctypes.c_int32, ctypes.c_int32]
+    for index in range(_MAX_RDMA_DEVICES):
+        state = fn(index, port)
+        if state == -1:         # past the last device
+            break
+        if state == _IBV_PORT_ACTIVE:
+            return index
+    return 0
+
+
+def load_shim(device_index=None):
     """A Shim with its device opened, or None. OMARCHY_ROCE_SHIM names an
     explicit path; otherwise the package default libroce_shim.so is used
     (build it with tools/build-roce-shim.sh). device_index picks the RDMA
-    device on multi-HCA hosts (the bench's --device-index)."""
+    device on multi-HCA hosts (the bench's --wire-devices); left as None it
+    is pick_device_index()'s choice, the first device with an ACTIVE port."""
     lib = load_shim_lib()
     if lib is None:
         return None
     try:
+        if device_index is None:
+            device_index = pick_device_index(lib)
         shim = Shim(lib)
         shim.open(index=device_index)
         return shim
@@ -1589,7 +1627,10 @@ def _hop_wires():
 def _open_hop_entries(count, route, loader):
     """(shim, receiver RoceLink) pairs for one hop, up to `count` wires.
     A loader that cannot open another distinct context (None, or the same
-    shim twice - one context hosts one QP) simply yields fewer wires."""
+    shim twice - one context hosts one QP) simply yields fewer wires, and so
+    does a context that opens but cannot carry a link once one wire is up:
+    under MelonDMA a second context has no RoCEv2 GID entry, and letting
+    that failure out sent every hop on the Mac Studio back to HTTP."""
     entries = []
     seen = set()
     try:
@@ -1602,6 +1643,11 @@ def _open_hop_entries(count, route, loader):
                 link = RoceLink(shim, "receiver", ring=True,
                                 path_mtu=route.get("path_mtu"),
                                 local_ip=route.get("local_ip"))
+            except RoceUnavailable:
+                shim.close()
+                if entries:
+                    break       # the wires already up carry the hop
+                raise
             except BaseException:
                 shim.close()
                 raise
