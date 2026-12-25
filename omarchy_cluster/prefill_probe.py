@@ -17,6 +17,7 @@ Offline the probe runs against the real gateway handler fronting a stub engine (
 
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
@@ -61,7 +62,14 @@ def _ask(gateway, prompt, token, timeout):
         prefill_ms = res["timings"]["prefill_ms"]
     except (KeyError, TypeError):
         raise ProbeError("the reply has no usage.prompt_tokens or timings.prefill_ms") from None
-    if not isinstance(prefill_ms, (int, float)) or prefill_ms <= 0 or not isinstance(tokens, int) or tokens < 1:
+    # nan <= 0 is False, so a NaN timing used to pass this guard and flow
+    # into the receipt as a bare NaN literal (json.dumps writes NaN, and
+    # json.loads reads it straight back); a bool is an int too, so a
+    # `true` prefill_ms became 0.001 s. A wall is a finite positive number
+    # or the engine reported no wall (the unit_score rule).
+    if not isinstance(prefill_ms, (int, float)) or isinstance(prefill_ms, bool) \
+            or not math.isfinite(prefill_ms) or prefill_ms <= 0 \
+            or not isinstance(tokens, int) or isinstance(tokens, bool) or tokens < 1:
         raise ProbeError(f"the engine reported no prefill wall (prefill_ms={prefill_ms!r}, prompt_tokens={tokens!r})")
     return tokens, prefill_ms / 1000.0
 
