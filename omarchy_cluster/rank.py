@@ -1278,7 +1278,10 @@ class Engine:
         self.ready = threading.Event()
         self.tok = None
         self.model = None
-        self._jobs = queue.SimpleQueue()  # (messages, max_tokens, timing, sampling, result queue); one worker keeps runs serial
+        self._sliced = None
+        self._prefill_env = None
+        self._tokenize_lock = threading.Lock()
+        self._jobs = queue.SimpleQueue()  # one worker owns all model work
         self._id = 0
         self._pending = None  # {"id", "prompt" token ids, "max_tokens", "timing"} for rank1
         self._published = self._fetched = None  # perf_counter of publish / rank1's first fetch
@@ -1298,6 +1301,11 @@ class Engine:
 
     def _boot(self):
         try:
+            from .micro_prefill import SlicedPrefill, config as prefill_config
+
+            layers, clone = prefill_config()
+            if layers is not None and self.world != 1:
+                raise ValueError("layer-sliced prefill is single-rank only")
             _configure_tp_gpu_env(self.dist_cfg)
             import mlx.core as mx
             # world 1: plain full-model load. mlx ring cannot self-connect and
@@ -1319,6 +1327,9 @@ class Engine:
                         hasattr(getattr(layer, "mlp", None), "switch_mlp") for layer in model.layers):
                     model.omarchy_streamed_layers = int(_stream_short_layers(inner, self.model_ref))
                 mx.eval(model.parameters())
+                if layers is not None:
+                    self._sliced = SlicedPrefill.load(model, layers, clone)
+                    self._status.update(prefill_layers=layers, prefill_clone=clone)
                 self.model, self.tok = model, tok
                 print("rank 0 replica load done: %s" % self.model_ref, flush=True)
             else:
@@ -1366,31 +1377,75 @@ class Engine:
         self._serve_jobs()
 
     def _serve_jobs(self):
-        """Consume _jobs forever: one worker thread keeps runs serial (stream jobs put
-        per-token chunk dicts into the same queue before the final result)."""
-        while True:
-            item = self._jobs.get()
+        """One model worker. Only opted-in, prepared local jobs can interleave."""
+        from .micro_prefill import fast_join, serve_pair
+
+        deferred = None  # do not put a non-joining head back behind later arrivals
+        while True:  # existing blocking server loop; no polling
+            item = deferred if deferred is not None else self._jobs.get()
+            deferred = None
             messages, max_tokens, timing, sampling, result, stream = item[:6]
             num_draft_tokens = item[6] if len(item) > 6 else None
             with self._status_lock:
-                self._status["running"] = 1  # the single worker: at most one job runs
+                self._status["running"] = 1
             try:
-                _apply_live_env()
+                env = _apply_live_env()
+                if self._sliced is not None and env != self._prefill_env:
+                    self._sliced.checkpoint = None
+                    self._prefill_env = env
+                if self._can_slice(item):
+                    def take_join():
+                        nonlocal deferred
+                        if deferred is not None:
+                            return None
+                        try:
+                            deferred = self._jobs.get_nowait()
+                        except queue.Empty:
+                            return None
+                        try:
+                            eligible = self._can_slice(deferred) and fast_join(len(deferred[7]))
+                        except Exception:  # noqa: BLE001 - report on this job's own turn
+                            eligible = False
+                        if not eligible:
+                            return None
+                        candidate, deferred = deferred, None
+                        return self._sliced_job(candidate)
+
+                    serve_pair(self._sliced_job(item), take_join)
+                    continue
                 if isinstance(messages, dict) and "score" in messages:
                     res = self._score(messages["score"])
                 else:
                     # on_text positionally: older _generate fakes take *args only
                     on_text = (lambda text: result.put({"chunk": text})) if stream else None
+                    kw = {}
                     if num_draft_tokens is not None:
-                        res = self._generate(messages, max_tokens, timing, sampling,
-                                             on_text, num_draft_tokens=num_draft_tokens)
-                    else:
-                        res = self._generate(messages, max_tokens, timing, sampling, on_text)
+                        kw["num_draft_tokens"] = num_draft_tokens
+                    if len(item) > 7:
+                        kw["prompt_tokens"] = item[7]
+                    res = self._generate(messages, max_tokens, timing, sampling, on_text, **kw)
             except Exception as e:  # noqa: BLE001
                 res = {"error": "%s: %s" % (type(e).__name__, e)}
-            with self._status_lock:
-                self._status["running"] = 0
+            finally:
+                with self._status_lock:
+                    self._status["running"] = 0
             result.put(res)
+
+    def _can_slice(self, item):
+        return (self._sliced is not None and len(item) > 7 and bool(item[7])
+                and item[1] > 0 and not item[2]
+                and _resolve_mtp_draft(self.model, item[6])[0] is None)
+
+    def _sliced_job(self, item):
+        _, max_tokens, _, sampling, result, stream, _, prompt = item
+        on_text = (lambda text: result.put({"chunk": text})) if stream else None
+        try:
+            res = yield from self._sliced.generate(prompt, max_tokens, self.tok, _sampler(sampling), on_text)
+            res.update(text_sha256=hashlib.sha256(res["text"].encode()).hexdigest(),
+                       transport="local", parallel="local")
+        except Exception as e:  # noqa: BLE001
+            res = {"error": "%s: %s" % (type(e).__name__, e)}
+        result.put(res)
 
     def _score(self, tokens):
         """Teacher-forced scoring: publish the token ids to the other ranks, run the same single forward, return the NLL list."""
@@ -1416,15 +1471,18 @@ class Engine:
         if self.model is None:
             raise RuntimeError("engine boot failed: %s" % self._error)
 
-    def _generate(self, messages, max_tokens=64, timing=False, sampling=None, on_text=None, num_draft_tokens=None):
+    def _prompt_tokens(self, messages):
+        if isinstance(messages, str):
+            return self.tok.encode(messages, add_special_tokens=False)
+        from .adapters import chat_template_kwargs
+        return self.tok.apply_chat_template(messages, add_generation_prompt=True,
+                                            **chat_template_kwargs(self.model))
+
+    def _generate(self, messages, max_tokens=64, timing=False, sampling=None, on_text=None,
+                  num_draft_tokens=None, prompt_tokens=None):
         """Run one completion. With on_text, each token's text is reported as it decodes
         (the streaming path); the returned dict is unchanged either way."""
-        if isinstance(messages, str):
-            prompt = self.tok.encode(messages, add_special_tokens=False)
-        else:
-            from .adapters import chat_template_kwargs
-            prompt = self.tok.apply_chat_template(messages, add_generation_prompt=True,
-                                                  **chat_template_kwargs(self.model))
+        prompt = self._prompt_tokens(messages) if prompt_tokens is None else prompt_tokens
         marks = [] if timing or self._watch else None
         comm_before = (self._group.stats.snapshot()
                        if getattr(self._group, "stats", None) is not None else None)
@@ -1535,7 +1593,17 @@ class Engine:
     def generate(self, messages, max_tokens=64, timing=False, sampling=None, stream=False, num_draft_tokens=None):
         self.wait_ready()
         result = queue.SimpleQueue()
-        self._jobs.put((messages, max_tokens, timing, sampling, result, stream, num_draft_tokens))
+        item = (messages, max_tokens, timing, sampling, result, stream, num_draft_tokens)
+        if self._sliced is not None:
+            # Never tokenize a queued, possibly very long request on the model
+            # worker while another slot is waiting for its next decode turn.
+            try:
+                with self._tokenize_lock:
+                    item += (list(self._prompt_tokens(messages)),)
+            except Exception as e:  # noqa: BLE001
+                res = {"error": "%s: %s" % (type(e).__name__, e)}
+                return iter((res,)) if stream else res
+        self._jobs.put(item)
         if not stream:
             return result.get()
 

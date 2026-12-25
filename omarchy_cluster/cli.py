@@ -756,6 +756,23 @@ def _apply_tuned_chunk(args):
     print("prefill chunk: %s on every rank (from %s)" % (value, args.prefill_chunk_from))
 
 
+def _validate_rank_features(args, world):
+    """Reject incompatible opt-ins before launching any rank."""
+    from . import micro_prefill, wire
+
+    envs = [_rank_env(args, rank) for rank in range(world)]
+    try:
+        codecs = [wire.wire_dtype(env) for env in envs]
+        if "q6" in codecs and any(codec != "q6" for codec in codecs):
+            raise ValueError("Q6 requires %s=q6 on every rank" % wire.WIRE_ENV)
+        for env in envs:
+            layers, _ = micro_prefill.config(env)
+            if layers is not None and world != 1:
+                raise ValueError("layer-sliced prefill is single-rank only")
+    except ValueError as exc:
+        sys.exit("--rank-env: %s" % exc)
+
+
 def cmd_serve(args):
     if getattr(args, "prefill_chunk_from", None):
         _apply_tuned_chunk(args)
@@ -783,6 +800,7 @@ def cmd_serve(args):
     if plan["mode"] == "none":
         sys.exit("no feasible plan")
     stages = plan["stages"]
+    _validate_rank_features(args, len(stages))
     if plan["mode"] == "stream" and not explicit:
         sys.exit("a stream plan needs its split: serve --rank-env MLX_OMARCHY_PIPELINE_PRUNE=1 --nodes %s --split %s"
                  % (",".join(s["node"] for s in stages), ",".join(str(n) for n in plan["split"])))
