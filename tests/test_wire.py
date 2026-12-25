@@ -205,5 +205,7 @@ def test_all_gather_happy_path_round_trips_each_rank_slice():
 
     out = wire.wrap("all_gather", op, "int8", mx)(x, 0)
     assert out.shape == (4, 4)
-    assert np.array_equal(np.asarray(out[:2]), x)
-    assert np.array_equal(np.asarray(out[2:]), np.roll(x, 1, axis=0))
+    # int8 codec loses a little precision: -1.0 round-trips as -0.99993896
+    np.testing.assert_allclose(np.asarray(out[:2]), x, atol=np.abs(x).max() / 60)
+    np.testing.assert_allclose(
+        np.asarray(out[2:]), np.roll(x, 1, axis=0), atol=np.abs(x).max() / 60)
