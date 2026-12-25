@@ -165,3 +165,19 @@ def test_fractional_token_counts_refuse_before_range():
     for prompt, chunk in ((10.5, 4), (100, 2.5), (0.9, 1)):
         with pytest.raises(ValueError):
             ps.chunk_sizes(prompt, chunk)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_non_finite_times_are_refused(bad):
+    # A NaN or infinite stage/cost used to slip the negative-time check
+    # (min() hides a NaN by position) and come out as a corrupt makespan,
+    # speedup, or tuned chunk. JSON stage reports can carry NaN literals.
+    with pytest.raises(ValueError, match="finite"):
+        ps.simulate([1.0, bad], prompt=64, chunk=32)
+    with pytest.raises(ValueError, match="finite"):
+        ps.simulate([1.0], prompt=64, chunk=32, hop_s=bad)
+
+
+def test_non_numeric_stage_time_is_a_clean_refusal():
+    with pytest.raises(ValueError, match="finite"):
+        ps.simulate([1.0, "fast"], prompt=64, chunk=32)
