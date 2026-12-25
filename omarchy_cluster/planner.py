@@ -347,9 +347,18 @@ def _kv_bytes(info, n, ctx_tokens):
     return 2 * info["kv_heads"] * info["head_dim"] * BYTES_PER_KV_ELEMENT * worst_attention_layers(tokens, n)
 
 
+_CONTEXT_ERROR = "context length must be a positive integer"
+
+
+def _valid_context(ctx_tokens):
+    return type(ctx_tokens) is int and ctx_tokens > 0
+
+
 def max_layers(free_bytes, info, ctx_tokens=DEFAULT_CTX_TOKENS, weights_per_layer=None, reserve=0):
     """Decoder layers (weights_per_layer, by default weights_bytes / layers, plus KV for ctx_tokens) that fit in 90 %
     of free_bytes less `reserve`."""
+    if not _valid_context(ctx_tokens):
+        raise ValueError(_CONTEXT_ERROR)
     layers = max(info["layers"], 1)
     per_weights = info["weights_bytes"] / layers if weights_per_layer is None else weights_per_layer
     budget = free_bytes * 0.9 - reserve
@@ -632,6 +641,9 @@ def stage_sets(ranks, caps, no_decode, n_stages):
 def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(), max_stages=None, _disk=True):
     """nodes: {name: facts}; links: links dict. Returns the plan dict. A node's layers are capped by its free memory and
     by the free space of its model volume (issue 81)."""
+    if not _valid_context(ctx_tokens):
+        return {"mode": "none", "reason": _CONTEXT_ERROR}
+
     def cap(n):
         memory = max_layers(nodes[n]["memory_free_bytes"], info, ctx_tokens)
         return min(memory, disk_layers(nodes[n], info)) if _disk else memory
@@ -774,6 +786,8 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(),
     Each stage streams from its own copy of its checkpoint files, so its layers are also capped by its model volume
     (`disk_layers`). A node that cannot hold one streamed layer is left out; with `max_stages` the planner tries
     preferred sets of that exact size until one can serve, within its ring search budget."""
+    if not _valid_context(ctx_tokens):
+        return {"mode": "none", "reason": _CONTEXT_ERROR}
     if max_stages is not None and (type(max_stages) is not int or max_stages < 1):
         return {"mode": "none", "reason": "stage count must be a positive integer"}
 

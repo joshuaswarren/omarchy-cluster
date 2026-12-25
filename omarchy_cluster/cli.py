@@ -1620,7 +1620,7 @@ def main(argv=None):
 
     p = sub.add_parser("place", help="choose pipeline nodes and check they hold the model")
     p.add_argument("model")
-    p.add_argument("--ctx", type=int, default=2048)
+    p.add_argument("--ctx", type=_at_least_one, default=2048)
     p.add_argument("--links", default=None)
     p.add_argument("--no-decode", action="append", default=[],
                    help="node name never used as a decode rank (e.g. a node shared with other GPU work)")
@@ -1707,7 +1707,7 @@ def main(argv=None):
                    help="edge-draft: tap hidden size (default 2304 -> ~23 KiB/token at five taps)")
     p.add_argument("--dflash-block-size", type=int, default=None,
                    help="edge-draft: speculative block including the verified root (default 8)")
-    p.add_argument("--ctx", type=int, default=2048)
+    p.add_argument("--ctx", type=_at_least_one, default=2048)
     p.add_argument("--links", default=None)
     p.add_argument("--no-decode", action="append", default=[])
     p.add_argument("--nodes", default=None, metavar="N1,N2",
