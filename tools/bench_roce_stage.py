@@ -37,9 +37,11 @@ from omarchy_cluster.roce_transport import (  # noqa: E402
 FLAG_OFF_FROM_END = 64
 
 
-def round_chunks(n_chunks, chunk_size, src_gap):
-    """Scattered sources: chunk i at src_gap * i so locality is defeated."""
-    return [(i * src_gap, chunk_size) for i in range(n_chunks)]
+def round_chunks(n_chunks, chunk_size, src_gap=None):
+    """Scattered sources: chunk i at src_gap * i so locality is defeated.
+    Default stride is twice the chunk: adjacent but non-overlapping."""
+    gap = chunk_size * 2 if src_gap is None else src_gap
+    return [(i * gap, chunk_size) for i in range(n_chunks)]
 
 
 def exchange(shim, role, ep_path, port, local_ip, sgid_index=None):
@@ -118,15 +120,18 @@ def main(argv=None):
     # refuse at the boundary with a word, not a StatisticsError traceback
     for name in ("chunks", "chunk_size", "rounds", "batch"):
         if getattr(args, name) < 1:
-            ap.error("--%s must be at least 1 (got %d)" % (name, getattr(args, name)))
+            ap.error("--%s must be at least 1 (got %d)" % (name.replace("_", "-"), getattr(args, name)))
     if args.warmup < 0:
         ap.error("--warmup must not be negative (got %d)" % args.warmup)
 
     n_chunks = args.chunks
     chunk = args.chunk_size
-    # an explicit 0 stride (chunks stacked at one offset) is a legal
-    # locality worst-case probe; a falsy-or would silently eat it
+    # a stride below the chunk size makes the chunks overlap - at 0 every
+    # chunk shares one source offset and the last fill wins, and the peer's
+    # scatter verify fails while the sender waits for the answer
     gap = args.src_gap if args.src_gap is not None else chunk * 2
+    if gap < chunk:
+        ap.error("--src-gap must be at least --chunk-size (got %d)" % gap)
     chunks = round_chunks(n_chunks, chunk, gap)
     scatter_span = n_chunks * gap + chunk
     staged_span = n_chunks * chunk

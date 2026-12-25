@@ -15,25 +15,35 @@ brs = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(brs)
 
 
-def test_explicit_zero_src_gap_is_honored_not_eaten_by_or():
-    # chunks stacked at one offset is a legal locality worst-case probe;
-    # `args.src_gap or chunk * 2` silently turned it into the default stride
-    assert brs.round_chunks(3, 4096, 0) == [(0, 4096), (0, 4096), (0, 4096)]
+def test_a_src_gap_below_the_chunk_size_is_refused(capsys):
+    # w71: chunks stacked at one offset is not a probe - every chunk shares
+    # one source offset, the last fill wins, and the peer verify fails while
+    # the sender waits. 0, 100 and -5 all overlap a 4096-byte chunk.
+    for bad in ("0", "100", "-5"):
+        with pytest.raises(SystemExit) as e:
+            brs.main(["send", "--src-gap", bad])
+        assert e.value.code == 2
+        assert "--src-gap" in capsys.readouterr().err
 
 
 def test_default_gap_is_chunk_size_times_two():
     assert brs.round_chunks(2, 4096, None) == [(0, 4096), (8192, 4096)]
 
 
-def test_argparse_refuses_nonpositive_counts():
+def test_argparse_refuses_nonpositive_counts(capsys):
+    # ap.error exits 2 and writes the words to stderr, not the exception text
     for opt in ("--chunks", "--chunk-size", "--rounds", "--batch"):
-        with pytest.raises(SystemExit, match="at least 1"):
+        with pytest.raises(SystemExit) as e:
             brs.main(["send", opt, "0"])
+        assert e.value.code == 2
+        assert "at least 1" in capsys.readouterr().err
 
 
-def test_warmup_refuses_negative():
-    with pytest.raises(SystemExit, match="not be negative"):
+def test_warmup_refuses_negative(capsys):
+    with pytest.raises(SystemExit) as e:
         brs.main(["send", "--warmup", "-1"])
+    assert e.value.code == 2
+    assert "not be negative" in capsys.readouterr().err
 
 
 def test_report_refuses_a_leg_that_measured_no_time():
