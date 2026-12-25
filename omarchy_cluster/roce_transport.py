@@ -1186,7 +1186,7 @@ class RoceLink:
                         continue
                     t_wait = time.monotonic()
                     head = self.shim.read(0, FRAME_HEAD.size)
-                    payload, _seq, frame_total = unframe_chunk(
+                    payload, seq, frame_total = unframe_chunk(
                         head + self.shim.read(FRAME_HEAD.size,
                                               struct.unpack_from("<Q", head)[0]))
                     if total is None:
@@ -1203,7 +1203,9 @@ class RoceLink:
                         raise ValueError(
                             "chunk %d declares a %d-chunk transfer; "
                             "the transfer opened with %d"
-                            % (_seq, frame_total, total))
+                            % (seq, frame_total, total))
+                    if seq != expect:
+                        raise ValueError("expected chunk %d, got chunk %d" % (expect, seq))
                     f.write(payload)
                     written += len(payload)
                     expect += 1
@@ -1256,7 +1258,7 @@ class RoceLink:
             return None
         self._w_wait_start = time.monotonic()
         head = self.shim.read(off, FRAME_HEAD.size)
-        payload, _seq, total = unframe_chunk(
+        payload, seq, total = unframe_chunk(
             head + self.shim.read(off + FRAME_HEAD.size,
                                   struct.unpack_from("<Q", head)[0]))
         if self._w_total is not None and total != self._w_total:
@@ -1267,7 +1269,11 @@ class RoceLink:
             raise ValueError(
                 "chunk %d declares a %d-chunk transfer; "
                 "the transfer opened with %d"
-                % (_seq, total, self._w_total))
+                % (seq, total, self._w_total))
+        # The commit flag identifies a wire-local slot; the frame must still
+        # carry the global chunk number assigned to that slot.
+        if seq != gseq:
+            raise ValueError("expected chunk %d, got chunk %d" % (gseq, seq))
         sink(payload, gseq)
         self._w_expect += 1
         self._w_total = total
