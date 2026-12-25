@@ -91,12 +91,24 @@ def _parse_verify_response(vres: Dict[str, Any], draft_tokens: List[int]) -> tup
     if raw_verified is None:
         verified = draft_tokens[:accepted]
     else:
-        verified = list(raw_verified)
-        if len(verified) != accepted:
+        # A reply is JSON from another process: only an array of token ids is one. A string or an object of the
+        # right length used to pass the length check as its characters or keys, and a list holding a string, null,
+        # a float or a bool passed as well; edge_generate renders every token with "%d" and catches only
+        # EdgeHubError, so those ended the request with a TypeError instead of a verify-phase error.
+        if not isinstance(raw_verified, list):
             raise EdgeHubError(
                 "verify",
-                "verified_tokens len %d != accepted %d" % (len(verified), accepted),
+                "verified_tokens must be a list of token ids, got %s" % type(raw_verified).__name__,
             )
+        if len(raw_verified) != accepted:
+            raise EdgeHubError(
+                "verify",
+                "verified_tokens len %d != accepted %d" % (len(raw_verified), accepted),
+            )
+        for i, tok in enumerate(raw_verified):
+            if not isinstance(tok, int) or isinstance(tok, bool):
+                raise EdgeHubError("verify", "verified_tokens[%d] is not a token id: %r" % (i, tok))
+        verified = list(raw_verified)
     return accepted, verified
 
 

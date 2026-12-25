@@ -41,6 +41,35 @@ On the Vulkan backend, runs on these nodes cover 2-bit and 4-bit models; 5-bit a
 6-bit MoE checkpoints have failed. Engine details:
 [docs/cli.md](docs/cli.md), placement: [docs/placement.md](docs/placement.md).
 
+### Opt-in sliced prefill and fast join
+
+For an unsharded hybrid Qwen rank (`--stages 1`), set
+`--rank-env OMARCHY_MLX_PREFILL_LAYERS=8` or `=16`. Non-speculative generation
+processes prompt blocks of up to 2048 tokens in slices of that many layers.
+One queued request with at most 512 **templated** prompt tokens can join the
+running request; each slot advances one slice or one decode step per turn.
+A longer queue head stays in FIFO order. This bounds the amount of model work
+between turns, not the wall-clock latency of a GPU kernel. Leave memory
+headroom for two live request caches. Requests using MTP or detailed timing
+stay on the serial path; to use the sliced path on an
+MTP-capable model, set `--rank-env OMARCHY_MTP_DRAFT_TOKENS=0`.
+
+For a trusted, single-tenant rank, also set
+`--rank-env OMARCHY_MLX_PREFILL_CLONE=1` to retain one completed prefix (up to
+512 tokens). A later request may fork that exact token prefix, including
+attention KV and Gated DeltaNet state, only when it still has at least one
+token left to process. Clone reuse changes where prefill is split and can
+change floating-point rounding. Both features are off by default.
+
+### Opt-in Q6 activation wire format
+
+Set `--rank-env MLX_OMARCHY_WIRE_DTYPE=q6` on **every** rank of an MLX
+pipeline. It packs each 32-value activation block into 26 bytes, including
+its scale, while preserving integer control traffic. This is lossy activation
+compression, not a 6-bit checkpoint or KV file format. Use
+`omarchy_cluster.wire.rdma_budget(shape, "q6", max_bytes)` to calculate payload
+bytes, chunk count and registered memory for a RoCE tensor slot capacity.
+
 ## What it does
 
 `discover` finds nodes over mDNS; `probe` measures every node pair, pins the

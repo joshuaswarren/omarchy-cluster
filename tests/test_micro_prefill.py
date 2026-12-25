@@ -1,0 +1,258 @@
+import queue
+import threading
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from omarchy_cluster import micro_prefill as mp, rank
+
+
+@pytest.mark.parametrize("mode,chosen", [("", None), ("off", None), ("8", 8), ("16", 16)])
+def test_configuration_is_opt_in(mode, chosen):
+    assert mp.config({mp.LAYERS_ENV: mode}) == (chosen, False)
+    if chosen:
+        assert mp.config({mp.LAYERS_ENV: mode, mp.CLONE_ENV: "1"}) == (chosen, True)
+
+
+@pytest.mark.parametrize("env", [{mp.LAYERS_ENV: "32"}, {mp.CLONE_ENV: "on"},
+                                 {mp.LAYERS_ENV: "8", mp.CLONE_ENV: "maybe"}])
+def test_configuration_fails_closed(env):
+    with pytest.raises(ValueError):
+        mp.config(env)
+
+
+def test_opt_in_rank_boot_refuses_a_collective_group(monkeypatch):
+    monkeypatch.setenv(mp.LAYERS_ENV, "8")
+    monkeypatch.delenv(mp.CLONE_ENV, raising=False)
+    worker = rank.Engine.__new__(rank.Engine)
+    worker.world = 2
+    worker.ready = threading.Event()
+    worker._dist_cleanup = lambda: None
+    worker._boot()
+    assert worker.ready.is_set()
+    assert "layer-sliced prefill is single-rank only" in worker._error
+
+
+@pytest.mark.parametrize("count,eligible", [(0, False), (1, True), (512, True), (513, False),
+                                            (True, False), (512.0, False)])
+def test_fast_join_inclusive_boundary(count, eligible):
+    assert mp.fast_join(count) is eligible
+
+
+def work(log, name, turns):
+    try:
+        for index in range(turns):
+            log.append((name, index))
+            yield
+    finally:
+        log.append((name, "closed"))
+
+
+def test_late_join_gets_one_quantum_between_primary_turns_and_only_one_is_admitted():
+    log, checks = [], []
+
+    def take_join():
+        checks.append(len(log))
+        return work(log, "join", 2) if len(checks) > 1 else None
+
+    mp.serve_pair(work(log, "long", 6), take_join)
+    assert checks == [1, 2]
+    assert log == [("long", 0), ("long", 1), ("join", 0), ("long", 2), ("join", 1),
+                   ("long", 3), ("join", "closed"), ("long", 4), ("long", 5), ("long", "closed")]
+
+
+def test_join_finishes_if_primary_ends_first():
+    log = []
+    mp.serve_pair(work(log, "primary", 1), lambda: work(log, "join", 3))
+    assert log == [("primary", 0), ("join", 0), ("primary", "closed"),
+                   ("join", 1), ("join", 2), ("join", "closed")]
+
+
+def test_aborted_primary_closes_the_join():
+    log = []
+
+    def fail():
+        yield
+        raise RuntimeError("backend")
+
+    with pytest.raises(RuntimeError, match="backend"):
+        mp.serve_pair(fail(), lambda: work(log, "join", 3))
+    assert log == [("join", 0), ("join", "closed")]
+
+
+class Cache:
+    meta_state = ()
+
+    def __init__(self):
+        self.state = 0
+
+    @classmethod
+    def from_state(cls, state, meta_state):
+        cache = cls()
+        cache.state = state
+        return cache
+
+    def __getitem__(self, i):
+        assert i == 0
+        return self
+
+
+class Tokenizer:
+    eos_token_ids = {3}
+
+    @property
+    def detokenizer(self):
+        class Detokenizer:
+            pending = ""
+
+            @property
+            def last_segment(self):
+                text, self.pending = self.pending, ""
+                return text
+
+            def add_token(self, token):
+                self.pending += str(token)
+
+            def finalize(self):
+                self.pending += "!"
+
+        return Detokenizer()
+
+
+def fake_backend(quantum, hyper=False):
+    calls, fences, masks = [], [], []
+
+    class Layer:
+        def __init__(self, index):
+            self.index = index
+            self.is_linear = index % 2 == 0
+            self.layer_type = "linear_attention" if self.is_linear else "full_attention"
+
+        def __call__(self, h, mask, cache, **kwargs):
+            if hyper:
+                assert h.shape[-1] == 2 and kwargs["ids"].shape == h.shape[:2]
+                assert kwargs["conv_mask"][:2] == ("conv", h.shape[1])
+            kind, tokens, offset = mask
+            assert tokens == h.shape[1] and offset == cache.state
+            calls.append((self.index, kind, tokens, offset))
+            cache.state += tokens
+            return h + 1
+
+    def build_mask(kind):
+        def mask(h, cache):
+            result = (kind, h.shape[1], cache.state)
+            masks.append(result)
+            return result
+        return mask
+
+    def embed(ids):
+        return ids[..., None]
+
+    def head(h):
+        next_id = h[..., 0] - 19 + 1  # each executed layer added one
+        return 3.0 * (np.arange(8) == next_id[..., None])
+
+    inner = SimpleNamespace(layers=tuple(map(Layer, range(19))), embed_tokens=embed,
+                            fa_idx=1, ssm_idx=0, norm=lambda h: h, hc=2,
+                            first_linear=0, first_attention=1, hyper_connection_mixer=lambda h: h)
+    args = SimpleNamespace(tie_word_embeddings=False)
+    model = SimpleNamespace(model=inner, model_type="qwen4_exp" if hyper else "qwen3_next",
+                            args=SimpleNamespace(text=args) if hyper else args, lm_head=head)
+    mx = SimpleNamespace(array=np.array, tile=np.tile, argmax=np.argmax,
+                         logsumexp=lambda x, axis, keepdims: np.log(np.exp(x).sum(axis=axis, keepdims=keepdims)),
+                         eval=lambda h, states: fences.append(tuple(states)), get_peak_memory=lambda: 0)
+    caches = lambda m: [Cache() for _ in m.model.layers] + ([Cache()] if hyper else [])
+    adapter = mp.SlicedPrefill(model, mx, caches, build_mask("attn"), build_mask("conv"), quantum)
+    return adapter, calls, fences, masks
+
+
+@pytest.mark.parametrize("quantum", [8, 16])
+@pytest.mark.parametrize("hyper", [False, True])
+def test_slices_bound_fenced_layers_and_keep_one_mask_per_pf2048_block(quantum, hyper):
+    adapter, calls, fences, masks = fake_backend(quantum, hyper)
+    caches = adapter.make_cache(adapter.model)
+    steps = adapter.prefill(list(range(2049)), caches)
+    assert next(steps) is None
+    assert len(calls) == quantum and fences == [(2048,) * quantum]
+    assert next(steps) is None
+    assert len(calls) == min(2 * quantum, 19)
+    assert masks == [("attn", 2048, 0), ("conv", 2048, 0)]
+    list(steps)
+    assert max(map(len, fences)) == quantum
+    assert [count for _, _, count, _ in calls] == [2048] * 19 + [1] * 19
+    assert [c.state for c in caches[:19]] == [2049] * 19
+    assert masks[-2:] == [("attn", 1, 2048), ("conv", 1, 2048)]
+    if hyper:
+        assert caches[-1].state == 0  # the MTP tail is untouched
+
+
+@pytest.mark.parametrize("hyper", [False, True])
+def test_generation_slices_the_entire_prompt_and_preserves_streaming(hyper):
+    adapter, calls, _, _ = fake_backend(8, hyper)
+    emitted = []
+    job = adapter.generate([4, 5, 1], 5, Tokenizer(), None, emitted.append)
+    for _ in range(3):
+        assert next(job) is None
+    assert len(calls) == 19 and all(c[2] == 3 for c in calls)
+    assert next(job) is None  # token 2
+    with pytest.raises(StopIteration) as done:
+        next(job)  # EOS 3
+    assert done.value.value["completion_tokens"] == 2
+    assert done.value.value["prompt_tokens"] == 3
+    assert done.value.value["finish_reason"] == "stop"
+    assert all(c[2] == 1 for c in calls[19:])
+    assert emitted == ["2", "!"]  # fake finalizer flushes a final piece
+    assert done.value.value["text"] == "2!"
+
+
+def test_cross_slot_hit_skips_only_the_checkpoint_prefix():
+    def finish(job):
+        for _ in range(16):
+            try:
+                next(job)
+            except StopIteration as done:
+                return done.value
+        pytest.fail("job did not finish")
+
+    adapter, calls, _, _ = fake_backend(8)
+    adapter.clone = True
+    first = finish(adapter.generate([4, 5, 1], 1, Tokenizer(), None, None))
+    assert first["cloned_prompt_tokens"] == 0
+    assert first["finish_reason"] == "length"
+    assert first["completion_tokens"] == 1
+    assert adapter.checkpoint.tokens == (4, 5)
+    calls.clear()
+    warm = finish(adapter.generate([4, 5, 2], 1, Tokenizer(), None, None))
+    assert warm["cloned_prompt_tokens"] == 2
+    assert warm["finish_reason"] == "stop"
+    assert all(tokens == 1 and offset == 2 for _, _, tokens, offset in calls)
+    assert len(calls) == 19
+
+    calls.clear()
+    miss = finish(adapter.generate([4, 6, 2], 1, Tokenizer(), None, None))
+    assert miss["cloned_prompt_tokens"] == 0
+    assert len(calls) == 38
+
+
+@pytest.mark.parametrize("count,overlaps", [(512, True), (513, False)])
+def test_worker_only_joins_eligible_head_and_keeps_deferred_fifo(monkeypatch, count, overlaps):
+    class Queue(queue.SimpleQueue):
+        def get(self):
+            return super().get_nowait()  # stop the existing server loop once all jobs finish
+
+    worker = rank.Engine.__new__(rank.Engine)
+    worker._jobs, worker._status, worker._status_lock = Queue(), {}, threading.Lock()
+    worker._sliced, worker._prefill_env, worker.model = SimpleNamespace(checkpoint=None), None, None
+    monkeypatch.setattr(rank, "_apply_live_env", lambda: {})
+    monkeypatch.setattr(rank, "_resolve_mtp_draft", lambda *_: (None, 0))
+    log = []
+    worker._sliced_job = lambda item: work(log, item[0], 2)
+    for name, length in [("long", 2048), ("head", count), ("later", 4)]:
+        worker._jobs.put((name, 4, False, None, None, False, None, [0] * length))
+    with pytest.raises(queue.Empty):
+        worker._serve_jobs()
+    assert log[:3] == ([("long", 0), ("head", 0), ("long", 1)] if overlaps else
+                       [("long", 0), ("long", 1), ("long", "closed")])
+    assert [name for name, step in log if step == 0] == ["long", "head", "later"]
+    assert worker._status["running"] == 0

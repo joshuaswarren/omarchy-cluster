@@ -1415,6 +1415,15 @@ def _align64(n):
     return (n + 63) & ~63
 
 
+def tensor_mr_layout(max_bytes):
+    """Completion flag offset, slot stride and total registered bytes per peer."""
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer")
+    flag_rel = _align64(max_bytes)
+    slot_stride = flag_rel + 64
+    return flag_rel, slot_stride, 4 * slot_stride + 64
+
+
 class RoceTensorChannel:
     """Persistent in-memory RoCEv2 tensor & ring-allreduce channel over Shim
     (Linux libibverbs / macOS MelonDMA) or FakeShim.
@@ -1436,18 +1445,14 @@ class RoceTensorChannel:
 
     def __init__(self, shim, max_bytes=16 << 20, path_mtu=1024,
                  gid_index=None, local_ip=None):
-        if max_bytes <= 0:
-            raise ValueError("max_bytes must be positive")
         self.shim = shim
-        self.max_bytes = int(max_bytes)
+        self.max_bytes = max_bytes
         # Keep each slot's 8-byte completion flag strictly outside [0, max_bytes)
         # so variable-size payloads can never alias a prior transfer's payload.
-        self.flag_rel = _align64(self.max_bytes)
-        self.slot_stride = self.flag_rel + 64
+        self.flag_rel, self.slot_stride, self.buf_len = tensor_mr_layout(max_bytes)
         self.tx_slots = (0, self.slot_stride)
         self.rx_slots = (2 * self.slot_stride, 3 * self.slot_stride)
         self.ack_off = 4 * self.slot_stride
-        self.buf_len = self.ack_off + 64
         self.connected = False
         self._seq = 0
 

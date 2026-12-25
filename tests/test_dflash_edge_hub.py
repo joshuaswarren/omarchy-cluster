@@ -342,3 +342,27 @@ def test_edge_health_and_status(edge_hub_pair):
             st = json.loads(r.read())
         assert "tap_layers" in st
         assert st["tap_layers"] == list(spec.DEFAULT_TAP_LAYERS)
+
+
+@pytest.mark.parametrize("verified", ["ab", {"a": 1, "b": 2}, 5, [1, "x"], [1, None], [1, 1.5], [1, True]])
+def test_parse_verify_response_refuses_tokens_that_are_not_ids(verified):
+    with pytest.raises(deh.EdgeHubError) as exc:
+        deh._parse_verify_response({"accepted": 2, "verified_tokens": verified}, [7, 8, 9])
+    assert exc.value.phase == "verify"
+    assert "verified_tokens" in str(exc.value)
+
+
+def test_parse_verify_response_keeps_a_list_of_ids():
+    assert deh._parse_verify_response({"accepted": 2, "verified_tokens": [7, 8]}, [7, 8, 9]) == (2, [7, 8])
+    assert deh._parse_verify_response({"accepted": 2}, [7, 8, 9]) == (2, [7, 8])
+
+
+def test_edge_generate_refuses_verified_tokens_that_are_not_ids(edge_hub_pair):
+    hub_url, _, edge_cfg = edge_hub_pair
+    cfg = dict(edge_cfg)
+    cfg["hub_verify_url"] = hub_url
+    with patch.object(deh, "_post", return_value={"accepted": 2, "verified_tokens": "ab"}):
+        res = deh.edge_generate(cfg, {"prompt": "x", "max_tokens": 4, "block_size": 4})
+    assert "verified_tokens" in res["error"]
+    assert res["telemetry"]["errors"][0]["phase"] == "verify"
+    assert res["telemetry"]["draft_blocks"] == 1
