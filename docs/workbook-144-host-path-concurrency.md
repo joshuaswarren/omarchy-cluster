@@ -69,7 +69,9 @@ Gateway wiring: off by default. `OMARCHY_ADAPTIVE_CONCURRENCY=1` (or
 `--adaptive-concurrency`) attaches an `AdaptiveConcurrency` whose `set_limit` is
 `Slots.resize` and whose observations come from completions: `queued` is the
 waiters parked at the `Slots` gate, `inflight` the units in flight including the
-completing one, `generated` the engine's `completion_tokens`. When attached it
+completing one, `generated` the engine's `completion_tokens`. The controller's
+clock runs only while a request is admitted, so a pause between requests does not
+count as lost throughput. When attached it
 replaces the fixed `--concurrency-floor-tokps` gate over the same `Slots` pool.
 `GET /metrics` exports `omarchy_gateway_concurrency_*` gauges (limit, turnover,
 climbing, step, queued_share, elasticity, base/best throughput).
