@@ -178,6 +178,36 @@ def test_non_finite_times_are_refused(bad):
         ps.simulate([1.0], prompt=64, chunk=32, hop_s=bad)
 
 
+def test_pipeline_helpers_refuse_an_empty_stage_report():
+    # an empty report used to die at `ordered[0]` with a bare IndexError
+    with pytest.raises(ValueError, match="at least one stage report row"):
+        ps.pipeline_estimate([], 32)
+    with pytest.raises(ValueError, match="at least one stage report row"):
+        ps.pipeline_autotune([], [(32, 1.0)])
+
+
+def test_pipeline_helpers_refuse_a_row_missing_its_keys():
+    # a row without rank/prefill_s/prompt used to crash inside the sort or the field walk
+    with pytest.raises(ValueError, match="needs at least rank, prefill_s and prompt"):
+        ps.pipeline_estimate([{"rank": 0, "prefill_s": 1.0}], 32)
+
+
+def test_pipeline_helpers_refuse_a_repeated_rank_instead_of_counting_the_stage_twice():
+    # a duplicated rank row silently inflated the ring by one stage
+    rows = [{"rank": 1, "prefill_s": 5.0, "prompt": 1024},
+            {"rank": 0, "prefill_s": 5.0, "prompt": 1024},
+            {"rank": 0, "prefill_s": 5.0, "prompt": 1024}]
+    with pytest.raises(ValueError, match="repeats rank 0"):
+        ps.pipeline_estimate(rows, 32)
+
+
+def test_pipeline_helpers_still_read_rows_in_any_rank_order():
+    rows = [{"rank": 1, "prefill_s": 5.0, "prompt": 1024},
+            {"rank": 0, "prefill_s": 5.0, "prompt": 1024}]
+    r = ps.pipeline_estimate(rows, 32)
+    assert r["chunks"] == 32 and r["speedup"] > 1.0
+
+
 def test_non_numeric_stage_time_is_a_clean_refusal():
     with pytest.raises(ValueError, match="finite"):
         ps.simulate([1.0, "fast"], prompt=64, chunk=32)

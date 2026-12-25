@@ -224,9 +224,28 @@ def autotune(stage_s, prompt, observations, chunks=None, min_speedup=MIN_SPEEDUP
     return {"fit": fit, "best": best}
 
 
+def _ordered_stages(stages):
+    """Bench stage reports in ring order (highest rank first) or a named refusal. An empty report used to crash
+    (`ordered[0]`), a row missing its keys crashed inside the sort or the field walk, and a repeated rank silently
+    modelled the same stage twice -- a ring models each stage once."""
+    if not stages:
+        raise ValueError("need at least one stage report row")
+    seen = set()
+    for s in stages:
+        if not isinstance(s, dict) or not {"rank", "prefill_s", "prompt"} <= set(s):
+            raise ValueError("each stage report needs at least rank, prefill_s and prompt, got %r" % (s,))
+        rank = s["rank"]
+        if not isinstance(rank, int) or isinstance(rank, bool) or rank < 0:
+            raise ValueError("stage report rank %r is not a whole rank number" % (rank,))
+        if rank in seen:
+            raise ValueError("stage report repeats rank %r: a ring models each stage once" % (rank,))
+        seen.add(rank)
+    return sorted(stages, key=lambda s: s["rank"], reverse=True)
+
+
 def pipeline_autotune(stages, observations, hop_ms=0.0):
     """`autotune` on bench stage reports of one split (any order), the way pipeline_estimate reads them."""
-    ordered = sorted(stages, key=lambda s: s["rank"], reverse=True)
+    ordered = _ordered_stages(stages)
     return autotune([s["prefill_s"] for s in ordered], ordered[0]["prompt"], observations, hop_s=hop_ms / 1000.0,
                     closing_hop_s=hop_ms / 1000.0)
 
@@ -236,7 +255,7 @@ def pipeline_estimate(stages, chunk, hop_ms=0.0, chunk_overhead_ms=0.0):
     each the time of one forward of `prompt` tokens. The ring runs the highest rank first. A chunk's activations
     cross each boundary once (hop_ms) and the last stage's output returns to rank 0 once; the hop is a latency, so
     the estimate is a lower bound for the same reason bench.combine's prefill hop is."""
-    ordered = sorted(stages, key=lambda s: s["rank"], reverse=True)
+    ordered = _ordered_stages(stages)
     r = compare([s["prefill_s"] for s in ordered], ordered[0]["prompt"], chunk, hop_s=hop_ms / 1000.0,
                 chunk_overhead_s=chunk_overhead_ms / 1000.0, closing_hop_s=hop_ms / 1000.0)
     return {"chunk": chunk, "chunks": r["chunked"]["chunks"], "prefill_s": r["chunked"]["makespan_s"],
