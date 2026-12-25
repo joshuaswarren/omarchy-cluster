@@ -276,7 +276,9 @@ def _with_map(info, index):
                            and experts.expert_index(wm)))
     if out["stream"] and info.get("path") and info.get("experts") and info.get("expert_bytes"):
         measured = _measured_expert_bytes(info["path"], wm, info["experts"])
-        if measured:
+        # a zero mean (expert tensors indexed but carrying no bytes) is no
+        # per-expert size: keep the quant estimate or resident_experts divides by it
+        if measured and measured[0] > 0:
             mean_bytes, n_layers = measured
             if n_layers == info["moe_layers"]:
                 out["expert_bytes"] = mean_bytes

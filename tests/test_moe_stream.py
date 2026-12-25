@@ -307,6 +307,16 @@ def test_zero_expert_bytes_means_every_expert_is_resident_not_a_crash():
     assert planner.stream_bytes_per_token(1 * MB, info["layers"], info) == 0.0
 
 
+def test_a_zero_measured_expert_mean_keeps_the_formula_bytes(tmp_path, monkeypatch):
+    # expert tensors indexed but carrying no measured bytes give a zero mean: it is
+    # no per-expert size to budget against, so the quant estimate stays
+    wm = {"model.layers.0.mlp.switch_mlp.gate_proj.weight": "a.safetensors"}
+    info = dict(tiny_info(), path=str(tmp_path), weight_map=wm)
+    monkeypatch.setattr(planner, "_measured_expert_bytes", lambda *a: (0.0, info["moe_layers"]))
+    out = planner._with_map(info, {"weight_map": wm})
+    assert out["expert_bytes"] == 10 * MB
+
+
 @pytest.mark.parametrize("field,bad", [("moe_intermediate_size", 0), ("moe_intermediate_size", -3),
                                        ("hidden_size", 0), ("hidden_size", -5)])
 def test_a_broken_expert_config_is_refused_by_name(field, bad):
