@@ -181,3 +181,10 @@ def test_non_finite_times_are_refused(bad):
 def test_non_numeric_stage_time_is_a_clean_refusal():
     with pytest.raises(ValueError, match="finite"):
         ps.simulate([1.0, "fast"], prompt=64, chunk=32)
+
+
+def test_all_zero_stage_times_are_a_refusal_not_a_zero_division():
+    # zero is finite and non-negative, so simulate schedules all-zero stages
+    # happily and both makespans come out 0.0: compare then divided 0/0 raw
+    with pytest.raises(ValueError, match="zero makespan"):
+        ps.compare((0.0, 0.0), 16)
