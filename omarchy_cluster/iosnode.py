@@ -29,6 +29,7 @@ RPC_CMD_GET_DEVICE_MEMORY = 11
 RPC_CMD_HELLO = 14
 RPC_CMD_DEVICE_COUNT = 15
 RPC_CONN_CAPS_SIZE = 24
+RPC_FRAME_MAX = 1 << 20  # a wire peer declares any frame size; real rpc replies are a few dozen bytes
 
 
 def pm3_cmd(pm3):
@@ -45,11 +46,18 @@ def list_devices(pm3="pymobiledevice3", timeout=15):
 
 def parse_usbmux_list(text):
     """USB-connected iOS devices from `pymobiledevice3 usbmux list` JSON."""
+    try:
+        listing = json.loads(text or "[]")
+    except ValueError:
+        listing = []
     devices = []
-    for d in json.loads(text or "[]"):
-        if d.get("ConnectionType", "USB") != "USB":
+    for d in listing if isinstance(listing, list) else ():
+        if not isinstance(d, dict) or d.get("ConnectionType", "USB") != "USB":
             continue
-        devices.append({"udid": d["UniqueDeviceID"], "name": d.get("DeviceName", ""),
+        udid = d.get("UniqueDeviceID")
+        if not isinstance(udid, str) or not udid:
+            continue
+        devices.append({"udid": udid, "name": d.get("DeviceName", ""),
                         "product": d.get("ProductType", ""),
                         "ios": d.get("ProductVersion", "")})
     return devices
@@ -90,6 +98,16 @@ def _recv_exact(sock, n):
     return buf
 
 
+def _recv_frame(sock):
+    """One size-prefixed reply frame; the declared size is bounded and the frame must
+    hold the bytes its readers unpack (a short or absurd frame is a refusal, not a
+    ValueError or a long stall on a peer that declared 2**64 bytes)."""
+    size = struct.unpack("<Q", _recv_exact(sock, 8))[0]
+    if size > RPC_FRAME_MAX:
+        raise ConnectionError("rpc-server declared a %d-byte frame" % size)
+    return _recv_exact(sock, size)
+
+
 def rpc_hello(host="127.0.0.1", port=RPC_PORT, timeout=5.0):
     """HELLO, DEVICE_COUNT, then GET_DEVICE_MEMORY for device 0. Returns {"version":
     "M.m.p", "devices": n, "rtt_ms": x, "free_bytes": f, "total_bytes": t}: free and total
@@ -99,19 +117,24 @@ def rpc_hello(host="127.0.0.1", port=RPC_PORT, timeout=5.0):
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         s.sendall(bytes([RPC_CMD_HELLO]) + struct.pack("<Q", RPC_CONN_CAPS_SIZE)
                   + bytes(RPC_CONN_CAPS_SIZE))
-        size = struct.unpack("<Q", _recv_exact(s, 8))[0]
-        major, minor, patch = _recv_exact(s, size)[:3]
+        hello = _recv_frame(s)
+        if len(hello) < 3:
+            raise ConnectionError("rpc-server HELLO of %d bytes, no version triplet" % len(hello))
+        major, minor, patch = hello[:3]
         t = time.perf_counter()
         s.sendall(bytes([RPC_CMD_DEVICE_COUNT]) + struct.pack("<Q", 0))
-        size = struct.unpack("<Q", _recv_exact(s, 8))[0]
-        (count,) = struct.unpack("<I", _recv_exact(s, size)[:4])
+        count_frame = _recv_frame(s)
+        if len(count_frame) < 4:
+            raise ConnectionError("rpc-server DEVICE_COUNT of %d bytes, no count" % len(count_frame))
+        (count,) = struct.unpack("<I", count_frame[:4])
         rtt_ms = (time.perf_counter() - t) * 1e3
         res = {"version": "%d.%d.%d" % (major, minor, patch), "devices": count,
                "rtt_ms": round(rtt_ms, 3)}
         try:
             s.sendall(bytes([RPC_CMD_GET_DEVICE_MEMORY]) + struct.pack("<Q", 4) + struct.pack("<I", 0))
-            size = struct.unpack("<Q", _recv_exact(s, 8))[0]
-            res["free_bytes"], res["total_bytes"] = struct.unpack("<QQ", _recv_exact(s, size)[:16])
+            mem = _recv_frame(s)
+            if len(mem) >= 16:
+                res["free_bytes"], res["total_bytes"] = struct.unpack("<QQ", mem[:16])
         except (OSError, struct.error):
             pass
     return res
