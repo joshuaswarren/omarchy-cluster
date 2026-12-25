@@ -481,6 +481,8 @@ def pipeline_makespan(fetch_s, compute_s, migrate_s=None, buffers=2):
             if not isinstance(t, (int, float)) or not math.isfinite(t) or t < 0:
                 raise ValueError(
                     "layer %d %s time %r is not a finite, non-negative seconds" % (i, name, t))
+    if buffers < 1:
+        raise ValueError("need at least one prefetch buffer, got %r" % (buffers,))
     fetch_done, migrate_done = [0.0] * n, [0.0] * n
     link, stream = 0.0, 0.0
     started = 0

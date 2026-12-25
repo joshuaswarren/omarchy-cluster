@@ -17,6 +17,7 @@ Two concerns the RoCEv2 KV hop has on the wire:
 """
 
 import hashlib
+import math
 
 STAGE_BATCH = 16
 NEUTRAL_LATENCY_US = 250.0
@@ -82,8 +83,16 @@ def route_head_group(head_group, peers, latencies):
     best = None
     best_score = -1.0
     for peer in peers:
-        latency = latencies.get(peer, NEUTRAL_LATENCY_US)
-        score = _weight(head_group, peer) / max(float(latency), 1.0)
+        try:
+            us = float(latencies.get(peer))
+        except (TypeError, ValueError):
+            us = float("nan")
+        # A peer that is missing, unmeasured (None) or holding a bogus
+        # (non-finite or negative) latency routes at the neutral weight:
+        # bad data must not crash the pick or win every group.
+        score = _weight(head_group, peer) / (
+            max(us, 1.0)
+            if math.isfinite(us) and us >= 0 else NEUTRAL_LATENCY_US)
         if score > best_score:
             best_score = score
             best = peer
