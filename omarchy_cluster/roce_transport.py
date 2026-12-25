@@ -1244,6 +1244,15 @@ class RoceLink:
         payload, _seq, total = unframe_chunk(
             head + self.shim.read(off + FRAME_HEAD.size,
                                   struct.unpack_from("<Q", head)[0]))
+        # One transfer declares one chunk count: the sender computes `total`
+        # once and stamps it on every frame, and nothing in the head is under
+        # the payload crc. A later frame naming a SMALLER total would end the
+        # receive early and hand back the partial file as success; a larger
+        # one would stall it to the deadline. Either is not this transfer.
+        if self._w_total is not None and total != self._w_total:
+            raise ValueError(
+                "chunk declares a %d-chunk transfer inside a %d-chunk one"
+                % (total, self._w_total))
         sink(payload, gseq)
         self._w_expect += 1
         self._w_total = total

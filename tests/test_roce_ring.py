@@ -426,6 +426,43 @@ def test_wiregroup_recv_refuses_a_frame_outside_the_transfer(tmp_path):
             gb.recv_file(str(tmp_path / "out.bin"), 30.0)
 
 
+def test_wiregroup_recv_refuses_a_total_change_mid_transfer(tmp_path):
+    """Every frame of one transfer declares the same chunk count (the sender
+    computes it once), and the head is not under the payload crc. A CRC-valid
+    frame naming a SMALLER total than the frames before it used to overwrite
+    _w_total, end recv_file early and return the partial file as success;
+    a larger one stalled the wire to its deadline. The receive must refuse
+    either direction of mid-transfer drift."""
+    _la, lb = _wire_pair_set(1)
+    gb = roce_ring.WireGroup(lb)
+    for link in lb:
+        link._recv_begin()
+        link._w_armed = True
+    # a real first frame of a 3-chunk transfer, then a second slot whose head
+    # shrinks the transfer to 1 chunk: the old code swallowed it and exited
+    # the loop with one payload on disk.
+    lb[0].shim.write_local(0, roce_transport.frame_chunk(b"chunk0", 0, 3))
+    lb[0].shim.write_local(lb[0]._w_flag_off(0), struct.pack("<I", 1))
+    lb[0].shim.write_local(
+        roce_transport.RING_SLOT_BYTES,
+        roce_transport.frame_chunk(b"shrunk", 0, 1))
+    lb[0].shim.write_local(lb[0]._w_flag_off(1), struct.pack("<I", 2))
+    with pytest.raises(ValueError, match="transfer"):
+        gb.recv_file(str(tmp_path / "out.bin"), 30.0)
+    # a larger-total drift is refused the same way
+    for link in lb:
+        link._recv_begin()
+        link._w_armed = True
+    lb[0].shim.write_local(0, roce_transport.frame_chunk(b"chunk0", 0, 2))
+    lb[0].shim.write_local(lb[0]._w_flag_off(0), struct.pack("<I", 1))
+    lb[0].shim.write_local(
+        roce_transport.RING_SLOT_BYTES,
+        roce_transport.frame_chunk(b"grown", 1, 5))
+    lb[0].shim.write_local(lb[0]._w_flag_off(1), struct.pack("<I", 2))
+    with pytest.raises(ValueError, match="transfer"):
+        gb.recv_file(str(tmp_path / "out.bin"), 30.0)
+
+
 def test_an_empty_file_is_one_zero_length_frame(tmp_path):
     """A zero-byte file must still cross the ring as one empty frame, so the
     receiver's count is satisfied instead of hanging on a silent sender."""
