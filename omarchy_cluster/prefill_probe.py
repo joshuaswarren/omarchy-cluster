@@ -169,7 +169,7 @@ def compare(off, chunked):
     if off["chunk"] != "off":
         raise ValueError(f"the first receipt must be a one-pass run (chunk off), got chunk {off['chunk']!r}")
     size = chunked["chunk"]
-    if type(size) is not int or size >= chunked["prompt_tokens"]:
+    if type(size) is not int or size < 1 or size >= chunked["prompt_tokens"]:
         raise ValueError(f"the second receipt must be a chunked run below the prompt, got chunk {size!r}")
     if off["prompt_tokens"] != chunked["prompt_tokens"]:
         raise ValueError(f"the runs timed different prompts ({off['prompt_tokens']} and {chunked['prompt_tokens']} "
