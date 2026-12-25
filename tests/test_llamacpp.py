@@ -270,6 +270,84 @@ def test_rpc_hello_speaks_the_rpc_handshake():
     assert got["mem"] == bytes([iosnode.RPC_CMD_GET_DEVICE_MEMORY]) + struct.pack("<QI", 4, 0)
 
 
+def _rpc_script(replies):
+    """Run a fake rpc-server that sends each reply frame in order; returns (port, join)."""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+
+    def serve():
+        conn, _ = srv.accept()
+        with conn:
+            for sent, reply in replies:
+                conn.recv(sent)
+                conn.sendall(reply)
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    return srv, t
+
+
+def test_rpc_hello_refuses_a_short_hello_frame():
+    """A HELLO frame of 2 bytes used to die on ValueError unpacking the version triplet."""
+    srv, t = _rpc_script([(1 + 8 + iosnode.RPC_CONN_CAPS_SIZE,
+                           struct.pack("<Q", 2) + bytes(2))])
+    try:
+        with pytest.raises(ConnectionError, match="HELLO"):
+            iosnode.rpc_hello("127.0.0.1", srv.getsockname()[1])
+    finally:
+        t.join(2)
+        srv.close()
+
+
+def test_rpc_hello_refuses_a_short_count_frame():
+    srv, t = _rpc_script([(1 + 8 + iosnode.RPC_CONN_CAPS_SIZE,
+                           struct.pack("<Q", 3) + bytes([7, 0, 0])),
+                          (9, struct.pack("<Q", 1) + bytes(1))])
+    try:
+        with pytest.raises(ConnectionError, match="DEVICE_COUNT"):
+            iosnode.rpc_hello("127.0.0.1", srv.getsockname()[1])
+    finally:
+        t.join(2)
+        srv.close()
+
+
+def test_rpc_hello_refuses_an_absurd_frame_size():
+    """A peer declaring 2**63 bytes used to stall the whole socket timeout inside recv."""
+    srv, t = _rpc_script([(1 + 8 + iosnode.RPC_CONN_CAPS_SIZE,
+                           struct.pack("<Q", 1 << 63))])
+    try:
+        with pytest.raises(ConnectionError, match="frame"):
+            iosnode.rpc_hello("127.0.0.1", srv.getsockname()[1])
+    finally:
+        t.join(2)
+        srv.close()
+
+
+def test_rpc_hello_tolerates_a_short_memory_frame():
+    srv, t = _rpc_script([(1 + 8 + iosnode.RPC_CONN_CAPS_SIZE,
+                           struct.pack("<Q", 3) + bytes([7, 0, 0])),
+                          (9, struct.pack("<Q", 4) + struct.pack("<I", 2)),
+                          (13, struct.pack("<Q", 8) + bytes(8))])
+    try:
+        res = iosnode.rpc_hello("127.0.0.1", srv.getsockname()[1])
+    finally:
+        t.join(2)
+        srv.close()
+    assert res["devices"] == 2
+    assert "free_bytes" not in res
+
+
+def test_parse_usbmux_list_skips_malformed_entries():
+    assert iosnode.parse_usbmux_list("{broken json") == []
+    assert iosnode.parse_usbmux_list('{"DeviceList": 1}') == []
+    text = json.dumps([{"UniqueDeviceID": "UDID-OK", "ConnectionType": "USB"},
+                       {"ConnectionType": "USB"},               # no UDID
+                       {"UniqueDeviceID": 42},                  # non-string UDID
+                       "not-a-dict"])
+    assert [d["udid"] for d in iosnode.parse_usbmux_list(text)] == ["UDID-OK"]
+
+
 def write_gguf(path, meta, tensors):
     """GGUF v3 file with the given (key, vtype, raw) metadata and (name, bytes) tensors."""
     out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(meta))
