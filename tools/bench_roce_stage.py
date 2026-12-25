@@ -69,6 +69,31 @@ def exchange(shim, role, ep_path, port, local_ip, sgid_index=None):
     raise SystemExit("peer endpoint never appeared: %s" % peer_path)
 
 
+def report(scatter_t, staged_t, n_chunks, chunk, batch, n_posts_staged):
+    """The bench's three report lines, from per-leg wall-clock times. A leg
+    with no recorded rounds, or whose median elapsed time is zero (a shim
+    that does not advance the clock), measures nothing: the bench refuses
+    rather than print an infinite rate or a 0.0x speedup."""
+    if not scatter_t or not staged_t:
+        raise SystemExit("bench_roce_stage: a leg recorded no rounds to "
+                         "report on (warmup ate every round?)")
+    med_s = statistics.median(scatter_t)
+    med_g = statistics.median(staged_t)
+    if not med_s or not med_g:
+        raise SystemExit("bench_roce_stage: a leg reported no elapsed time "
+                         "(zero median): the harness measured nothing")
+    gbps_s = n_chunks * chunk / (med_s * 1e9)
+    gbps_g = n_chunks * chunk / (med_g * 1e9)
+    return [
+        "scatter-gather: median %.3f ms | %.2f GB/s | %d posts"
+        % (med_s * 1e3, gbps_s, n_chunks),
+        "staged(B=%d):     median %.3f ms | %.2f GB/s | %d posts"
+        % (batch, med_g * 1e3, gbps_g, n_posts_staged),
+        "staged speedup: %.2fx | post reduction %d -> %d"
+        % (med_s / med_g, n_chunks, n_posts_staged),
+    ]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="bench_roce_stage")
     ap.add_argument("role", choices=["peer", "send"])
@@ -87,11 +112,21 @@ def main(argv=None):
     ap.add_argument("--mtu-enum", type=int, default=3, help="3 = MTU 1024")
     ap.add_argument("--sgid-index", type=int, default=None,
                     help="explicit source GID index (link-local loopback)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+
+    # zero or negative counts make the legs empty or the report meaningless:
+    # refuse at the boundary with a word, not a StatisticsError traceback
+    for name in ("chunks", "chunk_size", "rounds", "batch"):
+        if getattr(args, name) < 1:
+            ap.error("--%s must be at least 1 (got %d)" % (name, getattr(args, name)))
+    if args.warmup < 0:
+        ap.error("--warmup must not be negative (got %d)" % args.warmup)
 
     n_chunks = args.chunks
     chunk = args.chunk_size
-    gap = args.src_gap or chunk * 2
+    # an explicit 0 stride (chunks stacked at one offset) is a legal
+    # locality worst-case probe; a falsy-or would silently eat it
+    gap = args.src_gap if args.src_gap is not None else chunk * 2
     chunks = round_chunks(n_chunks, chunk, gap)
     scatter_span = n_chunks * gap + chunk
     staged_span = n_chunks * chunk
@@ -185,17 +220,9 @@ def main(argv=None):
     shim.wait_u64(flag_off, 4, timeout_us=30_000_000)
     print("peer verified both layouts lossless")
 
-    n_posts_staged = len(stage_batches(chunks, batch=args.batch))
-    med_s = statistics.median(scatter_t) * 1e3
-    med_g = statistics.median(staged_t) * 1e3
-    gbps_s = n_chunks * chunk / (statistics.median(scatter_t) * 1e9)
-    gbps_g = n_chunks * chunk / (statistics.median(staged_t) * 1e9)
-    print("scatter-gather: median %.3f ms | %.2f GB/s | %d posts"
-          % (med_s, gbps_s, n_chunks))
-    print("staged(B=%d):     median %.3f ms | %.2f GB/s | %d posts"
-          % (args.batch, med_g, gbps_g, n_posts_staged))
-    print("staged speedup: %.2fx | post reduction %d -> %d"
-          % (med_s / med_g if med_g else 0, n_chunks, n_posts_staged))
+    for line in report(scatter_t, staged_t, n_chunks, chunk, args.batch,
+                       len(stage_batches(chunks, batch=args.batch))):
+        print(line)
 
 
 if __name__ == "__main__":
