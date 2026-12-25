@@ -333,3 +333,30 @@ def test_sink_elapsed_starts_at_the_connection_not_at_listen():
     received, elapsed = out["r"]
     assert received == 1 << 20
     assert elapsed < 0.5
+
+
+def test_candidate_routes_skips_malformed_fact_shapes():
+    # Facts arrive over the wire: entries of the wrong shape are left out,
+    # not crashed on — one malformed node must not kill the whole probe.
+    a = {"name": "a", "interfaces": [ETH_A, "junk", {"name": "x", "ips": [
+        {"ip": "10.9.9.9"}, 7, {"no_ip": True}]}]}
+    routes = probe.candidate_routes(a, node("b", [ETH_B]))
+    assert {r["a_ip"] for r in routes} == {"10.10.2.1", "10.9.9.9"}
+    assert probe.candidate_routes("not facts", node("b", [ETH_B])) == []
+
+
+def test_candidate_routes_unreadable_prefix_is_no_network():
+    # A JSON prefix that is no number (arrays/objects parse) is an unreadable
+    # network, not a TypeError in int() mid-probe.
+    cable = {"name": "tb0", "thunderbolt": True,
+             "ips": [{"ip": "169.254.1.1", "prefix": [24]}]}
+    routes = probe.candidate_routes(node("a", [cable]), node("b", [ifc("eth0", "192.168.1.5")]))
+    assert len(routes) == 1 and routes[0]["a_ip"] == "169.254.1.1"
+
+
+def test_candidate_routes_without_names_still_routes():
+    a = {"interfaces": [{"ips": [{"ip": "10.10.2.1", "prefix": 24}]}]}
+    b = {"interfaces": [{"ips": [{"ip": "10.10.2.2", "prefix": 24}]}]}
+    routes = probe.candidate_routes(a, b)
+    assert len(routes) == 1
+    assert routes[0]["a_node"] is None and routes[0]["a_iface"] is None
