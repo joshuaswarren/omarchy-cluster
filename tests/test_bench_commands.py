@@ -4,7 +4,7 @@ No machine is involved; every number and line here is written by hand."""
 
 import pytest
 
-from omarchy_cluster import melon_pair, roce_bench
+from omarchy_cluster import melon_pair, roce_bench, roce_transport
 
 
 def studio_spark(**over):
@@ -74,3 +74,95 @@ class TestBenchSummary:
     def test_percentile_of_nothing_is_zero(self):
         assert roce_bench._pct([], 0.5) == 0.0
         assert roce_bench._pct(None, 0.99) == 0.0
+
+
+class TestTcpChannelGuards:
+    """The TCP baseline channel's own validators: the same contract as the
+    RoCE channel, refused in words before any byte moves."""
+
+    @staticmethod
+    def _tcp_pair():
+        import socket as _socket
+        srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        a = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        a.connect(srv.getsockname())
+        b, _ = srv.accept()
+        srv.close()
+        return a, b
+
+    @classmethod
+    def _channel(cls):
+        a, b = cls._tcp_pair()
+        return roce_bench.TcpTensorChannel(a), b
+
+    def test_allreduce_refuses_a_rank_that_is_neither_zero_nor_one(self):
+        ch, _peer = self._channel()
+        for bad in (-1, 2, "0"):
+            with pytest.raises(ValueError, match="rank 0 or 1"):
+                ch._allreduce_typed(b"\x00" * 8, bad, roce_transport.DTYPE_F32, 4, "f32 allreduce")
+
+    def test_allreduce_refuses_readonly_and_non_contiguous_buffers(self):
+        ch, _peer = self._channel()
+        with pytest.raises(TypeError, match="writable"):
+            ch._allreduce_typed(b"\x00" * 8, 0, roce_transport.DTYPE_F32, 4, "f32 allreduce")
+        view = memoryview(bytearray(16))[::2]  # strided: not C-contiguous
+        with pytest.raises(ValueError, match="C-contiguous"):
+            ch._allreduce_typed(view, 0, roce_transport.DTYPE_F32, 4, "f32 allreduce")
+
+    def test_allreduce_refuses_a_length_that_is_not_an_even_element_count(self):
+        ch, _peer = self._channel()
+        with pytest.raises(ValueError, match="multiple of 8 bytes"):
+            ch._allreduce_typed(bytearray(12), 0, roce_transport.DTYPE_F32, 4, "f32 allreduce")
+        with pytest.raises(ValueError, match="multiple of 4 bytes"):
+            ch._allreduce_typed(bytearray(6), 1, roce_transport.DTYPE_BF16, 2, "bf16 allreduce")
+
+    def test_a_zero_length_allreduce_returns_without_touching_the_wire(self):
+        ch, _peer = self._channel()
+        assert ch._allreduce_typed(bytearray(), 0, roce_transport.DTYPE_F32, 4, "f32 allreduce") is None
+
+
+class TestControlLine:
+    """The JSON control line between the bench's two ends: one line, then a
+    loud error when the peer hangs up mid-line."""
+
+    @staticmethod
+    def _pair():
+        return TestTcpChannelGuards._tcp_pair()
+
+    def test_json_lines_round_trip_one_object_per_line(self):
+        a, b = self._pair()
+        roce_bench._send_json_line(a, {"infos": [1, 2]})
+        assert roce_bench._recv_json_line(b) == {"infos": [1, 2]}
+        roce_bench._send_json_line(a, {"size": 5, "sha256": "ab" * 32})
+        assert roce_bench._recv_json_line(b) == {"size": 5, "sha256": "ab" * 32}
+
+    def test_a_peer_that_closes_mid_line_ends_the_read_with_eof(self):
+        a, b = self._pair()
+        a.sendall(b'{"size": 5')  # no newline, then hang up
+        a.close()
+        with pytest.raises(ConnectionError, match="EOF reading control line"):
+            roce_bench._recv_json_line(b)
+
+    def test_a_peer_that_closes_mid_payload_ends_the_read_as_closed(self):
+        a, b = self._pair()
+        a.close()
+        with pytest.raises(ConnectionError, match="peer closed"):
+            roce_bench._recv_exact(b, bytearray(8))
+
+
+class TestKeepalive:
+    """watch_peer turns on TCP keepalive, so a vanished machine ends a wait
+    instead of holding a blocked recv for ever."""
+
+    def test_the_channel_socket_keeps_alive_with_kernel_probes(self):
+        import socket as _socket
+        a, _b = TestTcpChannelGuards._tcp_pair()
+        ch = roce_bench.TcpTensorChannel(a)
+        # Linux reads the flag back as 1, macOS as its own nonzero encoding.
+        assert a.getsockopt(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE) != 0
+        # macOS calls the idle-time option TCP_KEEPALIVE, like watch_peer does.
+        idle_opt = getattr(_socket, "TCP_KEEPIDLE", getattr(_socket, "TCP_KEEPALIVE", None))
+        if idle_opt is not None:
+            assert a.getsockopt(_socket.IPPROTO_TCP, idle_opt) == 15

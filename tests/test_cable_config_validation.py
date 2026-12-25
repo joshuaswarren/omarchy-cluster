@@ -48,6 +48,10 @@ class TestSharedMtu:
         assert size_of[roce_transport.shared_mtu_enum(300, 2048)] == 256
         # Nothing expressible fits a sub-256 announcement: the smallest enum wins.
         assert size_of[roce_transport.shared_mtu_enum(255, 512)] == 256
+        # Two ends that both announce a non-enum size now agree on the
+        # largest listed one, where the old lookup fell back to 1024.
+        assert size_of[roce_transport.shared_mtu_enum(9000, 9000)] == 4096
+        assert size_of[roce_transport.shared_mtu_enum(3000, 3000)] == 2048
         # Enum entries and the sizes above them are unchanged.
         assert size_of[roce_transport.shared_mtu_enum(1500, 4096)] == 1024
         assert size_of[roce_transport.shared_mtu_enum(9000, 2048)] == 2048
