@@ -100,9 +100,11 @@ def _pos_num(q, key, default):
     routed experts at zero bytes and let placement pick plans that cannot
     hold the weights."""
     v = q.get(key, default)
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or not math.isfinite(v) or v <= 0:
         raise ValueError(
-            "quantization %s must be a positive number, got %r" % (key, v))
+            "quantization %s must be a positive finite number, got %r"
+            % (key, v))
     return v
 
 

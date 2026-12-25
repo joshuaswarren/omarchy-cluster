@@ -69,5 +69,20 @@ def test_expert_shape_surfaces_the_refusal():
 def test_expert_shape_prices_valid_mx_config():
     experts, top_k, expert_bytes, moe_layers = expert_shape(
         _cfg({"mode": "mxfp4"}))
-    assert (experts, top_k, moe_layers) == (8, 2, 0)
+    assert (experts, top_k, moe_layers) == (8, 2, 4)
     assert expert_bytes > 0
+
+
+def test_nan_bits_refused():
+    with pytest.raises(ValueError, match=r"\bbits\b"):
+        bits_per_weight(_cfg({"bits": float("nan"), "group_size": 32}))
+
+
+def test_infinite_bits_refused():
+    with pytest.raises(ValueError, match=r"\bbits\b"):
+        bits_per_weight(_cfg({"bits": float("inf"), "group_size": 32}))
+
+
+def test_infinite_group_size_refused():
+    with pytest.raises(ValueError, match="group_size"):
+        bits_per_weight(_cfg({"mode": "mxfp4", "group_size": float("inf")}))
