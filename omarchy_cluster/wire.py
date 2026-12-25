@@ -42,7 +42,7 @@ def wire_dtype(env=None):
     """The negotiated codec, from the env every rank shares via --rank-env.
     Refuses a value no rank could honour the same way rather than silently
     splitting the wire format."""
-    val = (env or os.environ).get(WIRE_ENV, "fp32").strip().lower()
+    val = (env if env is not None else os.environ).get(WIRE_ENV, "fp32").strip().lower()
     if val == "":
         return "fp32"
     if val not in WIRE_MODES:

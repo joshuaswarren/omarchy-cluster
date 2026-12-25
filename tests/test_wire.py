@@ -50,6 +50,16 @@ def test_dtype_default_and_env():
         assert wire.wire_dtype({wire.WIRE_ENV: mode.upper()}) == mode
 
 
+def test_dtype_explicit_env_ignores_process_env(monkeypatch):
+    # an explicit env mapping is the whole negotiation input: a caller
+    # passing {} must not silently read the process env (a rank shell that
+    # exports WIRE_DTYPE would split the "empty env" contract).
+    monkeypatch.setenv(wire.WIRE_ENV, "bf16")
+    assert wire.wire_dtype({}) == "fp32"
+    assert wire.wire_dtype({wire.WIRE_ENV: "int8"}) == "int8"
+    assert wire.wire_dtype() == "bf16"  # env=None still reads the process env
+
+
 def test_dtype_refuses_unknown():
     for bad in ("fp16", "int4", " fp8x"):
         with pytest.raises(ValueError, match=wire.WIRE_ENV):
