@@ -44,6 +44,12 @@ class Ring:
                  "finish_reason": "length"}
         if self.mode == "no-prefill":
             reply["prefill_ms"] = 0.0  # what an engine with no timing reports (llama.cpp's missing prompt_ms)
+        if self.mode == "nan-prefill":
+            # a corrupted engine timing: json.dumps writes the bare NaN literal,
+            # and the probe's json.loads reads it straight back as a float nan
+            reply["prefill_ms"] = float("nan")
+        if self.mode == "bool-prefill":
+            reply["prefill_ms"] = True  # a bool is an int: the old guard took it as 0.001 s
         return 200, reply
 
 
