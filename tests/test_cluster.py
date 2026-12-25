@@ -409,7 +409,11 @@ def test_one_bad_node_does_not_hide_a_good_one(discovery_env, tmp_path):
 def test_a_non_numeric_speed_is_not_ranked(discovery_env, tmp_path):
     discover, answers = discovery_env
     (tmp_path / "hosts").write_text("peer=127.0.0.1:8027\n")
-    answers[8027] = {"interfaces": [{"name": "en0", "speed_mbps": "fast",
-                                     "ips": [{"ip": "127.0.0.1", "prefix": 8}]}]}
-    node = discover.discover_nodes(hostfile=discover.HOSTFILE)["peer"]
-    assert node["ip"] == "127.0.0.1" and node["facts"] is not None
+    # "fast" is not a number; Infinity parses in JSON but is no link speed either,
+    # and neither is a negative or a whole number past the float range
+    for bad in ("fast", float("inf"), -float("inf"), float("nan"), -5, 10**400):
+        answers[8027] = {"interfaces": [{"name": "en0", "speed_mbps": bad,
+                                         "ips": [{"ip": "127.0.0.1", "prefix": 8}]}]}
+        node = discover.discover_nodes(hostfile=discover.HOSTFILE)["peer"]
+        assert node["ip"] == "127.0.0.1" and node["facts"] is not None, bad
+        assert discover._speed_of({"speed_mbps": bad}) == 0, bad

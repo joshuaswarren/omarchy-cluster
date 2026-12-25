@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import platform
 import re
@@ -160,7 +161,13 @@ def _interfaces(facts):
 
 def _speed_of(ifc):
     s = ifc.get("speed_mbps")
-    return s if isinstance(s, (int, float)) and not isinstance(s, bool) and s == s else 0
+    if isinstance(s, bool) or not isinstance(s, (int, float)):
+        return 0
+    try:
+        good = math.isfinite(s) and s > 0
+    except OverflowError:
+        good = False
+    return s if good else 0
 
 
 def merge_discovered(found, overrides):
