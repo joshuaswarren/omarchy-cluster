@@ -845,6 +845,54 @@ def test_recv_file_clears_a_stale_flag_tail():
     os.remove(dst)
 
 
+def test_recv_file_refuses_a_total_that_changes_mid_transfer(tmp_path):
+    """Every frame of a transfer declares the same total, and the header
+    sits outside the payload CRC - a frame announcing a different total
+    than the one that opened the transfer is not a frame of this transfer.
+    Refusing it matters on a non-final chunk: a shrunken total would
+    otherwise end the receive loop early, the truncated file landing as
+    success while the sender waits out its ack deadline for the chunks
+    that never came."""
+    tx, rx = _pair_links()
+    dst = tmp_path / "out.bin"
+    tx_link = roce_transport.RoceLink(tx, "sender",
+                                      local_ip="169.254.162.106")
+    rx_link = roce_transport.RoceLink(rx, "receiver",
+                                      local_ip="169.254.162.106")
+    tx_link.connect(rx_link.info)
+    rx_link.connect(tx_link.info)
+    errs = []
+
+    def rx_run():
+        try:
+            rx_link.recv_file(str(dst), 10.0)
+        except ValueError as e:
+            errs.append(e)
+
+    rx_th = threading.Thread(target=rx_run, daemon=True)
+    rx_th.start()
+    # a sender posts each chunk's frame, then its commit flag; the flag
+    # rewrite loops until the receiver's ack shows the chunk consumed (the
+    # receiver's entry clear can land under the first post)
+    for idx, total in ((0, 3), (1, 2)):
+        rx.write_local(0, roce_transport.frame_chunk(
+            b"chunk-%d" % idx, idx, total))
+        deadline = time.monotonic() + 5.0
+        while not errs:
+            rx.write_local(rx_link.flag_off,
+                           struct.pack("<I", idx + roce_transport.COMMIT_STEP))
+            consumed = struct.unpack(
+                "<I", rx.wire[rx_link.ack_off:rx_link.ack_off + 4])[0]
+            if consumed == idx + 1:
+                break
+            if time.monotonic() > deadline:
+                raise AssertionError("chunk %d was never consumed" % idx)
+            time.sleep(0.005)
+    rx_th.join(10.0)
+    assert errs and "transfer" in str(errs[0])
+    assert not dst.exists()
+
+
 class _FakePinnedSock:
     """Stands in for the TLS socket: getpeercert returns the configured
     fingerprint input so the pin comparison is checked directly."""
