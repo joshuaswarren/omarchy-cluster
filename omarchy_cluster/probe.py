@@ -490,8 +490,8 @@ def _iperf_round(s_ip, s_port, r_ip, r_port, bind, dst, seconds, route, fwd):
         errs.append("iperf: rates %r are not finite measurements" % (rates,))
     else:
         route[fwd] = None
-        if errs:
-            route.setdefault("errors", []).extend(errs)
+    if errs:
+        route.setdefault("errors", []).extend(errs)
 
 
 def _builtin_round(s_ip, s_port, r_ip, r_port, bind, dst, seconds, route, fwd):

@@ -215,8 +215,9 @@ def _verify_pair(monkeypatch, ab_over, ba_over):
     real = exchange
 
     def counting(*a, **k):
+        result = real(*a, **k)
         real.calls += 1
-        return real(*a, **k)
+        return result
 
     monkeypatch.setattr(probe, "_kv_request", lambda *a, **k: None)
     monkeypatch.setattr(probe, "_roce_exchange", counting)
