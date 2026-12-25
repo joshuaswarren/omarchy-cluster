@@ -1186,9 +1186,24 @@ class RoceLink:
                         continue
                     t_wait = time.monotonic()
                     head = self.shim.read(0, FRAME_HEAD.size)
-                    payload, _seq, total = unframe_chunk(
+                    payload, _seq, frame_total = unframe_chunk(
                         head + self.shim.read(FRAME_HEAD.size,
                                               struct.unpack_from("<Q", head)[0]))
+                    if total is None:
+                        total = frame_total
+                    elif frame_total != total:
+                        # The header words sit outside the payload CRC, so a
+                        # frame can declare a different total than the frame
+                        # that opened the transfer. A shrunken total would
+                        # otherwise end this loop early and hand back the
+                        # truncated file as success while the sender waits
+                        # out its ack deadline for the chunks that never
+                        # came. A sender frames every chunk of a transfer
+                        # with the same total, so refuse the frame.
+                        raise ValueError(
+                            "chunk %d declares a %d-chunk transfer; "
+                            "the transfer opened with %d"
+                            % (_seq, frame_total, total))
                     f.write(payload)
                     written += len(payload)
                     expect += 1
@@ -1244,15 +1259,15 @@ class RoceLink:
         payload, _seq, total = unframe_chunk(
             head + self.shim.read(off + FRAME_HEAD.size,
                                   struct.unpack_from("<Q", head)[0]))
-        # One transfer declares one chunk count: the sender computes `total`
-        # once and stamps it on every frame, and nothing in the head is under
-        # the payload crc. A later frame naming a SMALLER total would end the
-        # receive early and hand back the partial file as success; a larger
-        # one would stall it to the deadline. Either is not this transfer.
         if self._w_total is not None and total != self._w_total:
+            # As in recv_file: the header is outside the payload CRC, and a
+            # shrunken total would shrink this wire's chunk count in
+            # WireGroup._recv_into and end the receive early - the truncated
+            # file handed back as success.
             raise ValueError(
-                "chunk declares a %d-chunk transfer inside a %d-chunk one"
-                % (total, self._w_total))
+                "chunk %d declares a %d-chunk transfer; "
+                "the transfer opened with %d"
+                % (_seq, total, self._w_total))
         sink(payload, gseq)
         self._w_expect += 1
         self._w_total = total

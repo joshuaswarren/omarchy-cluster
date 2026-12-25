@@ -141,6 +141,19 @@ class WireGroup:
                 # owns count range(k, total, wires)
                 total = next((l._w_total for l in self.links
                               if l._w_total is not None), None)
+                # the wires must agree on it too: _recv_step pins each wire
+                # against its own first frame, but a wire that consistently
+                # declares a different total than its peers still satisfies
+                # that check. The sender stamps one total on every frame of
+                # every wire; a disagreement is not this transfer, and taking
+                # the first wire's count could end the receive early with the
+                # file short of what the sender framed.
+                if len({l._w_total for l in self.links
+                        if l._w_total is not None}) > 1:
+                    raise ValueError(
+                        "wires declare different transfer chunk counts: %s"
+                        % sorted(l._w_total for l in self.links
+                                 if l._w_total is not None))
                 counts = self._chunk_count(total) if total is not None \
                     else None
                 for k, link in enumerate(self.links):
