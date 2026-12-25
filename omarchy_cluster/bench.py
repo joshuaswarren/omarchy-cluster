@@ -12,6 +12,7 @@ read time, is a stress figure, not the rate real text gets.
 """
 import os
 import json
+import math
 import statistics
 import time
 
@@ -35,6 +36,28 @@ def combine(stages, hop_ms=0.0, chunk=None, chunk_overhead_ms=0.0, observed=None
     if len(splits) != 1 or not next(iter(splits)):
         raise ValueError("stage reports must come from one model split (bench --model --split), got %s" % splits)
     split = next(iter(splits))
+    # The reports are JSON: a corrupted one carries NaN or a negative time
+    # past every check above, then sums into a pipeline estimate that reads
+    # as measured. The sums also divide, so a pipeline of zero-time stages
+    # must refuse before 1.0/decode rather than crash on it. And a report
+    # missing a key must refuse here, before the dereferences below.
+    for i, s in enumerate(stages):
+        for k in ("rank", "layers", "prompt", "decode", "prefill_s", "decode_s_per_token",
+                  "decode_read_s_per_token"):
+            if k not in s:
+                raise ValueError("stage report %d has no %r" % (i, k))
+        if type(s["rank"]) is not int:
+            raise ValueError("stage report %d: rank %r is not an integer" % (i, s["rank"]))
+        for k in ("layers", "prompt", "decode"):
+            if type(s[k]) is not int or s[k] < 1:
+                raise ValueError("stage report %d: %s %r is not a positive count" % (i, k, s[k]))
+        for k in ("prefill_s", "decode_s_per_token", "decode_read_s_per_token"):
+            if not isinstance(s[k], (int, float)) or isinstance(s[k], bool) \
+                    or not math.isfinite(s[k]) or s[k] < 0:
+                raise ValueError("stage report %d: %s %r is not a finite, non-negative time" % (i, k, s[k]))
+    if not isinstance(hop_ms, (int, float)) or isinstance(hop_ms, bool) \
+            or not math.isfinite(hop_ms) or hop_ms < 0:
+        raise ValueError("hop_ms %r is not a finite, non-negative latency" % (hop_ms,))
     if sorted(s["rank"] for s in stages) != list(range(len(split))):
         raise ValueError("need one report for each rank 0..%d of split %s, got ranks %s"
                          % (len(split) - 1, list(split), sorted(s["rank"] for s in stages)))
@@ -44,6 +67,9 @@ def combine(stages, hop_ms=0.0, chunk=None, chunk_overhead_ms=0.0, observed=None
     hops = (len(stages) - 1) * EXCHANGES_PER_BOUNDARY * hop_ms / 1000.0
     prefill = sum(s["prefill_s"] for s in stages) + hops
     decode = sum(s["decode_s_per_token"] for s in stages) + hops
+    if prefill <= 0 or decode <= 0:
+        raise ValueError("stage times sum to prefill %r s, decode %r s: a zero-time pipeline has no rate"
+                         % (prefill, decode))
     slowest = max(stages, key=lambda s: s["decode_s_per_token"])
     out = {"stages": len(stages), "split": list(split), "layers": sum(s["layers"] for s in stages),
            "prompt": stages[0]["prompt"], "hop_ms": hop_ms, "prefill_s": prefill,
