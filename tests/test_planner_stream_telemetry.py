@@ -7,6 +7,7 @@ part of 100 MB, so the marginal streamed bytes per extra layer are real.
 expert_hit_rate in these tests is the ORTHOGONAL I/O-cache hit rate (page cache /
 device read cache on top of residency), not the residency rate."""
 import itertools
+import math
 
 import pytest
 
@@ -167,3 +168,36 @@ def test_plan_placement_pipeline_orders_stages_for_the_ring():
                for perm in itertools.permutations(order[:-1]))
     hops = planner.ring_hops(LINKS, order)
     assert min(hops) == best == 20.0 and sum(hops) == 140.0
+
+
+
+def test_plan_stream_treats_a_bogus_read_rate_as_unmeasured():
+    # model_volume_read_bps is remote telemetry: a node reporting a negative,
+    # non-numeric or non-finite rate used to feed it into the split's divide
+    # and the stage receipt's stream_ms_per_token - a negative rate made the
+    # broken rank look infinitely fast, a NaN made it unschedulable. Either is
+    # treated like the missing-report default, so studio's honest 3 GB/s
+    # still wins the decode tail.
+    for bogus in (-4 * 10**9, float("nan"), float("inf"), "fast"):
+        nodes = {**NODES, "spark": {**NODES["spark"], "model_volume_read_bps": bogus}}
+        plan = planner.plan_stream(nodes, LINKS, _info())
+        assert plan["mode"] == "stream"
+        spark = next(s for s in plan["stages"] if s["node"] == "spark")
+        assert math.isfinite(spark["stream_ms_per_token"])
+        assert spark["stream_ms_per_token"] >= 0
+        assert plan["decode_tail"] == "studio"
+
+
+def test_plan_stream_treats_bogus_layer_and_hit_telemetry_as_unmeasured():
+    # stream_ms_per_layer and expert_hit_rate are the same remote telemetry:
+    # a negative layer cost or a NaN hit rate used to poison step_ms the same
+    # way — `or 0.0` keeps nan and min(max(nan, 0), 1) keeps nan, so the
+    # broken rank's step never compared honestly.
+    for key in ("stream_ms_per_layer", "expert_hit_rate"):
+        for bogus in (-3.0, float("nan"), float("inf"), "hot"):
+            nodes = {**NODES, "spark": {**NODES["spark"], key: bogus}}
+            plan = planner.plan_stream(nodes, LINKS, _info())
+            assert plan["mode"] == "stream", (key, bogus)
+            for stage in plan["stages"]:
+                assert math.isfinite(stage["stream_ms_per_token"])
+                assert stage["stream_ms_per_token"] >= 0

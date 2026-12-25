@@ -92,6 +92,27 @@ _MX_FORMATS = {"mxfp4": (4, 32), "mxfp8": (8, 32), "nvfp4": (4, 16)}
 DEFAULT_READ_BPS = 2e9  # a node's model-volume read rate when its facts do not report one
 
 
+def _nonneg(value):
+    """Remote telemetry as a non-negative number; missing or bogus reads 0.0,
+    the value these callers already use for a node that never reported."""
+    return (value if isinstance(value, (int, float)) and math.isfinite(value)
+            and value >= 0 else 0.0)
+
+
+def _pos_rate(value):
+    """A reported read rate as a usable positive number; a missing or bogus
+    report is the unmeasured default, never a negative or infinite speed."""
+    return (value if isinstance(value, (int, float)) and math.isfinite(value)
+            and value > 0 else DEFAULT_READ_BPS)
+
+
+def _read_bps(facts):
+    """A node's reported model-volume read rate. It is remote telemetry, so a
+    report that is missing or not a usable positive number (negative,
+    non-numeric, non-finite) counts as unmeasured, not as a speed."""
+    return _pos_rate(facts.get("model_volume_read_bps"))
+
+
 def _pos_num(q, key, default):
     """``q[key]`` as a positive number, else raise naming the field.
 
@@ -460,10 +481,14 @@ def choose_stream_split(layer_ms, free, caps, read_bps, info, ctx_tokens=DEFAULT
     size, n_layers = len(layer_ms), info["layers"]
     if n_layers < size or min(caps) < 1 or sum(caps) < n_layers:
         return None
+    # All three measurements are remote telemetry: a bogus report is
+    # unmeasured, never a negative cost, an infinite speed or a NaN verdict.
+    layer_ms = [_nonneg(v) for v in layer_ms]
+    read_bps = [_pos_rate(b) for b in read_bps]
 
     def step_ms(r, n):
-        hit = hit_rates[r] if hit_rates and r < len(hit_rates) and hit_rates[r] is not None else 0.0
-        hit = min(max(hit, 0.0), 1.0)
+        hit = hit_rates[r] if hit_rates and r < len(hit_rates) else None
+        hit = min(_nonneg(hit), 1.0)
         return (n * layer_ms[r]
                 + 1000 * stream_bytes_per_token(free[r], n, info, ctx_tokens) * (1.0 - hit) / read_bps[r])
 
@@ -824,7 +849,7 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(),
         return min(stream_layers(nodes[n]["memory_free_bytes"], info, ctx_tokens), disk_layers(nodes[n], info)) >= 1
     names = sorted((n for n, f in nodes.items() if f.get("unified_memory", True) and usable(n)),
                    key=lambda n: (n in no_decode,
-                                  -(nodes[n].get("model_volume_read_bps") or DEFAULT_READ_BPS),
+                                  -_read_bps(nodes[n]),
                                   -nodes[n]["memory_total_bytes"], n))
     if max_stages is not None and len(names) < max_stages:
         return {"mode": "none", "reason": "no feasible plan: fewer than %d nodes can hold a streamed layer" % max_stages}
@@ -873,10 +898,15 @@ def _plan_stream_ranks(nodes, links, info, ctx_tokens, no_decode, names, *, exac
     short = [n for n, c in zip(names, caps) if c < 1]  # the head or the embedding left it no room for a layer
     if short and not exact and len(names) - len(short) >= 2:
         return plan_stream({n: f for n, f in nodes.items() if n not in short}, links, info, ctx_tokens, no_decode)
-    read_bps = [nodes[n].get("model_volume_read_bps") or DEFAULT_READ_BPS for n in names]
+    # `or DEFAULT` only covers a missing or zero rate. A node that reports a
+    # negative, non-numeric or non-finite model_volume_read_bps fed it straight
+    # into choose_stream_split's divide and the stage receipt's
+    # stream_ms_per_token: a negative rate made the broken rank look infinitely
+    # fast (the greedy split loaded it), a NaN made it unschedulable.
+    read_bps = [_read_bps(nodes[n]) for n in names]
     # real telemetry replaces the uniform-routing assumption: measured ms per
     # streamed layer and the live expert hit rate, when the nodes carry them
-    layer_ms = [nodes[n].get("stream_ms_per_layer") or 0.0 for n in names]
+    layer_ms = [_nonneg(nodes[n].get("stream_ms_per_layer")) for n in names]
     hit_rates = [nodes[n].get("expert_hit_rate") for n in names]
     # no ms/layer is measured yet: the split minimises the expert reads
     split = choose_stream_split(layer_ms, free, caps, read_bps, info, ctx_tokens,
