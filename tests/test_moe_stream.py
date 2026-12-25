@@ -6,6 +6,8 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import pytest
+
 from omarchy_cluster import planner
 
 GB = 10 ** 9
@@ -303,3 +305,15 @@ def test_zero_expert_bytes_means_every_expert_is_resident_not_a_crash():
     held = info["moe_layers"] * info["experts"]
     assert planner.resident_experts(1 * MB, info["layers"], info) == held
     assert planner.stream_bytes_per_token(1 * MB, info["layers"], info) == 0.0
+
+
+@pytest.mark.parametrize("field,bad", [("moe_intermediate_size", 0), ("moe_intermediate_size", -3),
+                                       ("hidden_size", 0), ("hidden_size", -5)])
+def test_a_broken_expert_config_is_refused_by_name(field, bad):
+    # moe_intermediate_size or hidden_size of 0 or less is a broken config, not a free
+    # expert: refusing it stops the plan where the size is computed
+    cfg = {"num_hidden_layers": 4, "hidden_size": 64, "num_experts": 8,
+           "num_experts_per_tok": 2, "moe_intermediate_size": 32}
+    cfg[field] = bad
+    with pytest.raises(ValueError, match=field):
+        planner.expert_shape(cfg)

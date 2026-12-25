@@ -112,7 +112,16 @@ def expert_shape(cfg):
     if experts < 2 or top_k < 1:
         return None
     inter = int(tc.get("moe_intermediate_size") or tc.get("intermediate_size") or 0)
-    params = _EXPERT_MATRICES.get(tc.get("model_type", cfg.get("model_type")), 3) * int(tc.get("hidden_size", 0)) * inter
+    hidden = int(tc.get("hidden_size") or 0)
+    # A model with routed experts has a real FFN: a size of 0 or less is a broken config, not
+    # a free expert - refuse it by name instead of letting every expert read as resident
+    if inter <= 0:
+        raise ValueError(
+            "moe_intermediate_size/intermediate_size must be a positive integer, got %r"
+            % (tc.get("moe_intermediate_size") or tc.get("intermediate_size")))
+    if hidden <= 0:
+        raise ValueError("hidden_size must be a positive integer, got %r" % tc.get("hidden_size"))
+    params = _EXPERT_MATRICES.get(tc.get("model_type", cfg.get("model_type")), 3) * hidden * inter
     dense = int(tc.get("num_dense_blocks") or tc.get("first_k_dense_replace") or 0)
     mlp_types = tc.get("mlp_layer_types")
     if not dense and isinstance(mlp_types, list):
