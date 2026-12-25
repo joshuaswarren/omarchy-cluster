@@ -33,6 +33,21 @@ def serve_args(model, **kw):
     return argparse.Namespace(**base)
 
 
+def test_preflight_requires_identical_q6_settings():
+    args = serve_args("demo", rank_env=["MLX_OMARCHY_WIRE_DTYPE=q6"])
+    cli._validate_rank_features(args, 2)
+    args.rank_env.append("1:MLX_OMARCHY_WIRE_DTYPE=bf16")
+    with pytest.raises(SystemExit, match="Q6 requires .* on every rank"):
+        cli._validate_rank_features(args, 2)
+
+
+def test_preflight_disallows_sliced_prefill_on_any_ring_rank():
+    args = serve_args("demo", rank_env=["OMARCHY_MLX_PREFILL_LAYERS=16"])
+    cli._validate_rank_features(args, 1)
+    with pytest.raises(SystemExit, match="single-rank only"):
+        cli._validate_rank_features(args, 2)
+
+
 @pytest.fixture
 def cluster(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
