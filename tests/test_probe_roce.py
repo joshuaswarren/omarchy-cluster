@@ -199,3 +199,66 @@ def test_measure_route_degrades_on_malformed_tool_output(monkeypatch):
                         roce_probe=lambda r: (DEVINFO, "ops/s 1.2.3"))
     assert route["latency_us"] is None
     assert route["path_mtu"] == 1024
+
+
+def _verify_pair(monkeypatch, ab_over, ba_over):
+    """Drive verify_roce with faked exchanges; returns the mutated route."""
+    import hashlib
+    payload = bytes((i * 37 + 19) & 0xFF for i in range(probe.VERIFY_BYTES))
+    want = hashlib.sha256(payload).hexdigest()
+
+    def exchange(*_a, **_k):
+        base = {"bytes": probe.VERIFY_BYTES, "sha256": want,
+                "path_mtu": 1024, "ack_us": 12.0}
+        return base | (ab_over if not exchange.calls else ba_over)
+    exchange.calls = 0
+    real = exchange
+
+    def counting(*a, **k):
+        result = real(*a, **k)
+        real.calls += 1
+        return result
+
+    monkeypatch.setattr(probe, "_kv_request", lambda *a, **k: None)
+    monkeypatch.setattr(probe, "_roce_exchange", counting)
+    route = {"a_node": "studio", "b_node": "spark", "a_ip": "169.254.0.1",
+             "b_ip": "169.254.0.2", "rdma_capable": True}
+    nodes = {"studio": _node("studio", True), "spark": _node("spark", True)}
+    probe.verify_roce(route, nodes)
+    return route
+
+
+def test_verify_roce_records_a_nan_latency_as_failed_not_verified(monkeypatch):
+    # json.loads accepts NaN literals: the old None-only check let a NaN hop
+    # through and max(NaN, x) wrote it into a route stamped roce_verify
+    # "verified" - a link nobody timed, recorded as timed
+    route = _verify_pair(monkeypatch, {"latency_us": float("nan")}, {"latency_us": 9.0})
+    assert route["roce_verify"].startswith("failed:")
+    assert route["latency_us"] is None
+
+
+def test_verify_roce_drops_a_nan_ack_but_keeps_the_finite_one(monkeypatch):
+    route = _verify_pair(monkeypatch, {"latency_us": 6.0, "ack_us": float("nan")},
+                         {"latency_us": 9.0, "ack_us": 14.0})
+    assert route["roce_verify"] == "verified"
+    assert route["latency_us"] == 9.0
+    assert route["roce_ack_us"] == 14.0
+
+
+def test_iperf_round_nan_rates_record_none_not_nan(monkeypatch):
+    route = {}
+    monkeypatch.setattr(probe, "post", lambda *_a, **_k: {"ok": True, "gbps_sent": float("nan"),
+                                                          "gbps_received": 9.4})
+    probe._iperf_round("10.0.0.1", 1, "10.0.0.2", 2, "10.0.0.1", "10.0.0.2",
+                       3.0, route, "gbps_a2b")
+    assert route["gbps_a2b"] is None
+    assert any("not finite" in e for e in route.get("errors", []))
+
+
+def test_iperf_round_finite_rates_still_record_the_bottleneck(monkeypatch):
+    route = {}
+    monkeypatch.setattr(probe, "post", lambda *_a, **_k: {"ok": True, "gbps_sent": 9.4,
+                                                          "gbps_received": 12.0})
+    probe._iperf_round("10.0.0.1", 1, "10.0.0.2", 2, "10.0.0.1", "10.0.0.2",
+                       3.0, route, "gbps_a2b")
+    assert route["gbps_a2b"] == 9.4
