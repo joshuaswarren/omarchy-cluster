@@ -463,25 +463,44 @@ def test_wiregroup_recv_refuses_a_total_change_mid_transfer(tmp_path):
         gb.recv_file(str(tmp_path / "out.bin"), 30.0)
 
 
-def test_wiregroup_recv_refuses_wires_that_disagree_on_total(tmp_path):
-    """The per-wire pin in _recv_step keeps each wire consistent with its own
-    earlier frames - but two wires can disagree with EACH OTHER while both
-    stay self-consistent: wire 0's frames all declare a 4-chunk transfer
-    while wire 1's all declare 8. The group derives the file's chunk counts
-    from the first wire that spoke, so the disagreeing wire's share would be
-    short-counted and a truncated file pass as complete. Either order must
-    be refused."""
+def test_wiregroup_recv_refuses_a_last_frame_disagreeing_on_total(tmp_path):
+    """The group's agreement check runs at the top of each receive round, but
+    the loop exits inside the same round that consumed the last needed
+    chunk: a disagreeing frame that arrives only after its peers pinned the
+    total - and completes the receive under that total - is never compared.
+    Wire 1's only chunk declaring an 8-chunk transfer inside wire 0's
+    2-chunk one is consumed, the completion check passes, and the truncated
+    file is renamed into place. The receive must refuse it."""
     _la, lb = _wire_pair_set(2)
     gb = roce_ring.WireGroup(lb)
     for link in lb:
         link._recv_begin()
         link._w_armed = True
-    lb[0].shim.write_local(0, roce_transport.frame_chunk(b"w0", 0, 4))
+    lb[0].shim.write_local(0, roce_transport.frame_chunk(b"w0", 0, 2))
     lb[0].shim.write_local(lb[0]._w_flag_off(0), struct.pack("<I", 1))
+    errs = []
+
+    def recv():
+        try:
+            gb.recv_file(str(tmp_path / "out.bin"), 30.0)
+        except ValueError as e:
+            errs.append(e)
+
+    t = threading.Thread(target=recv)
+    t.start()
+    for _ in range(20000):
+        if lb[0]._w_expect:
+            break  # wire 0's frame pinned the transfer's chunk count
+        time.sleep(0.0005)
+    assert lb[0]._w_expect == 1
+    # only now does wire 1's sole chunk land - declaring a different total,
+    # and it is the last chunk the group is waiting on
     lb[1].shim.write_local(0, roce_transport.frame_chunk(b"w1", 1, 8))
     lb[1].shim.write_local(lb[1]._w_flag_off(0), struct.pack("<I", 1))
-    with pytest.raises(ValueError, match="transfer"):
-        gb.recv_file(str(tmp_path / "out.bin"), 30.0)
+    t.join(30)
+    assert not t.is_alive()
+    assert len(errs) == 1 and "transfer" in str(errs[0])
+    assert not (tmp_path / "out.bin").exists()
 
 
 def test_an_empty_file_is_one_zero_length_frame(tmp_path):
