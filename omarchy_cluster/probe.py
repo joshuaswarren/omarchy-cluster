@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -189,17 +190,27 @@ def parse_mlx_lat_out(lat_out):
     print order is "ops/s" first with no comma, prose writes it the other
     way - neither order nor separator is assumed. A field whose number is
     not in that shape stays None: these facts are optional, a malformed
-    line is no reason to refuse the whole measurement."""
+    line is no reason to refuse the whole measurement. The strict _NUM
+    shape still admits an absurdly long digit run that float() overflows
+    to inf, so each value passes the same finite gate."""
+    def _number(text):
+        try:
+            value = float(text)
+        except ValueError:
+            return None
+        return value if math.isfinite(value) else None
+
     out = {"latency_us": None, "gbps": None, "ops_s": None}
     m = re.search(r"typical\s+" + _NUM, lat_out or "")
     if m:
-        out["latency_us"] = float(m.group(1))
+        out["latency_us"] = _number(m.group(1))
     m = re.search(_NUM + r"\s*Gbit/s", lat_out or "")
     if m:
-        out["gbps"] = float(m.group(1))
+        out["gbps"] = _number(m.group(1))
     m = re.search(r"ops/s\s+" + _NUM + "|" + _NUM + r"\s*ops/s", lat_out or "")
     if m:
-        out["ops_s"] = int(float(m.group(1) or m.group(2)))
+        value = _number(m.group(1) or m.group(2))
+        out["ops_s"] = int(value) if value is not None else None
     return out
 
 
