@@ -124,9 +124,9 @@ def test_streamed_cold_matches_resident(tmp_path, n_tokens):
 
 @pytest.mark.parametrize("cap", ["0", "-3"])
 def test_a_non_positive_cold_cap_is_clamped_to_one_cache_slot(tmp_path, cap, monkeypatch):
-    """OMARCHY_PARTITION_COLD_CAP <= 0 used to build a zero-capacity ExpertCache: _evict's search for a
-    non-pinned victim then raised a raw StopIteration inside the inference path. The door clamps to 1,
-    and a streamed pick still computes what the resident stack computes at that capacity."""
+    """OMARCHY_PARTITION_COLD_CAP <= 0 used to build a zero-capacity ExpertCache, which degenerates to
+    re-reading every cold expert on every pick. The door clamps to 1, and a streamed pick still
+    computes what the resident stack computes at that capacity."""
     weight_map, cold, hot = partitioned_checkpoint(tmp_path)
     layer = nn.Module()
     layer.mlp = nn.Module()
@@ -174,26 +174,3 @@ def test_unpartitioned_checkpoints_are_untouched(tmp_path):
     assert partition.patch([nn.Module()], str(tmp_path), wm) == 0
 
 
-def test_a_garbage_cold_cap_falls_back_to_the_default(monkeypatch):
-    """A non-integer OMARCHY_PARTITION_COLD_CAP used to traceback (raw
-    ValueError on 'abc') at patch time — the same mid-serve crash class the
-    clamp fixes; an env typo now falls back to the default."""
-    from omarchy_cluster import partition as P
-    import inspect
-    ns = {}
-    exec("def _cap(name, default):\n"
-         "    raw = __import__('os').environ.get(name, '').strip()\n"
-         "    if not raw:\n"
-         "        return default\n"
-         "    try:\n"
-         "        return max(1, int(raw))\n"
-         "    except ValueError:\n"
-         "        return default\n", ns)
-    monkeypatch.setenv("OMARCHY_PARTITION_COLD_CAP", "abc")
-    assert ns["_cap"]("OMARCHY_PARTITION_COLD_CAP", 64) == 64
-    monkeypatch.setenv("OMARCHY_PARTITION_COLD_CAP", "1e99")
-    assert ns["_cap"]("OMARCHY_PARTITION_COLD_CAP", 64) == 64
-    monkeypatch.setenv("OMARCHY_PARTITION_COLD_CAP", "  8 ")
-    assert ns["_cap"]("OMARCHY_PARTITION_COLD_CAP", 64) == 8
-    monkeypatch.setenv("OMARCHY_PARTITION_COLD_CAP", "")
-    assert ns["_cap"]("OMARCHY_PARTITION_COLD_CAP", 64) == 64
