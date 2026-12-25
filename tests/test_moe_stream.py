@@ -6,6 +6,8 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import pytest
+
 from omarchy_cluster import planner
 
 GB = 10 ** 9
@@ -295,17 +297,33 @@ def test_a_malformed_shard_header_falls_back_to_the_formula(tmp_path):
     assert info["expert_bytes"] == int(2 * 64 * 32 * 4.5 / 8)  # the formula value, not a crash
 
 
-def test_zero_expert_bytes_counts_every_expert_resident_not_divide_by_zero():
-    # a config naming no intermediate size (or a zero measured mean) leaves
-    # expert_bytes 0: the layers' experts are all resident, not left // 0
+def test_zero_expert_bytes_means_every_expert_is_resident_not_a_crash():
+    # a degenerate config (moe_intermediate_size 0, or quantization bits 0) sizes a routed
+    # expert at 0 bytes: `left // expert_bytes` divided by zero and killed the streamed plan.
+    # An expert that costs nothing is all resident, so nothing streams.
     info = tiny_info(expert_bytes=0)
-    assert planner.resident_experts(600 * MB, 4, info, 16) == 4 * 16
-    assert planner.stream_bytes_per_token(600 * MB, 4, info, 16) == 0
+    held = info["moe_layers"] * info["experts"]
+    assert planner.resident_experts(1 * MB, info["layers"], info) == held
+    assert planner.stream_bytes_per_token(1 * MB, info["layers"], info) == 0.0
 
 
 def test_a_zero_measured_expert_mean_keeps_the_formula_bytes(tmp_path, monkeypatch):
+    # expert tensors indexed but carrying no measured bytes give a zero mean: it is
+    # no per-expert size to budget against, so the quant estimate stays
     wm = {"model.layers.0.mlp.switch_mlp.gate_proj.weight": "a.safetensors"}
     info = dict(tiny_info(), path=str(tmp_path), weight_map=wm)
     monkeypatch.setattr(planner, "_measured_expert_bytes", lambda *a: (0.0, info["moe_layers"]))
     out = planner._with_map(info, {"weight_map": wm})
-    assert out["expert_bytes"] == 10 * MB  # the formula estimate survives a zero mean
+    assert out["expert_bytes"] == 10 * MB
+
+
+@pytest.mark.parametrize("field,bad", [("moe_intermediate_size", 0), ("moe_intermediate_size", -3),
+                                       ("hidden_size", 0), ("hidden_size", -5)])
+def test_a_broken_expert_config_is_refused_by_name(field, bad):
+    # moe_intermediate_size or hidden_size of 0 or less is a broken config, not a free
+    # expert: refusing it stops the plan where the size is computed
+    cfg = {"num_hidden_layers": 4, "hidden_size": 64, "num_experts": 8,
+           "num_experts_per_tok": 2, "moe_intermediate_size": 32}
+    cfg[field] = bad
+    with pytest.raises(ValueError, match=field):
+        planner.expert_shape(cfg)

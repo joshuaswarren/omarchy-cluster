@@ -144,6 +144,29 @@ def test_the_benchmark_table_is_deterministic_and_pins_the_default_chunk():
     assert rows[32]["makespan_s"] < rows[a["prompt"]]["makespan_s"]
 
 
+def test_nonfinite_stage_times_are_refused_not_skipped():
+    # A NaN or inf stage time slips a min() < 0 check; NaN then disappears
+    # inside max(free[s], ready), silently dropping the stage's cost from
+    # the makespan - a corrupt bench report would pick a chunk on a
+    # plausibly-low estimate. Refuse like any other bad time.
+    for bad in (float("nan"), float("inf")):
+        stages = [5.0, bad, 6.0]
+        with pytest.raises(ValueError):
+            ps.simulate(stages, 1024, 32)
+        with pytest.raises(ValueError):
+            ps.fit_chunk_overhead(stages, 1024, [(32, 1.0)])
+    with pytest.raises(ValueError):
+        ps.simulate([1.0], 100, 32, hop_s=float("nan"))
+
+
+def test_fractional_token_counts_refuse_before_range():
+    # prompt=10.5 used to reach range() and die on TypeError; the module
+    # refuses malformed inputs with ValueError.
+    for prompt, chunk in ((10.5, 4), (100, 2.5), (0.9, 1)):
+        with pytest.raises(ValueError):
+            ps.chunk_sizes(prompt, chunk)
+
+
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
 def test_non_finite_times_are_refused(bad):
     # A NaN or infinite stage/cost used to slip the negative-time check
