@@ -178,15 +178,21 @@ def parse_ibv_port(devinfo_out):
     return {"active": True, "path_mtu": mtu}
 
 
+# A number the tool could print: digits with at most one decimal point, and
+# not the head of a longer dotted run - "1.2.3" must match nothing rather
+# than raise in float() or parse a wrong "1.2".
+_NUM = r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?)(?![0-9.])"
+
+
 def parse_mlx_lat_out(lat_out):
     """mlx_lat output -> {"latency_us", "gbps", "ops_s"} from its latency and
     goodput lines. The two numbers are matched independently: the tool's own
     print order is "ops/s" first with no comma, prose writes it the other
-    way - neither order nor separator is assumed. A matched span that is not
-    a number degrades to None like #345 says: `[0-9.]+` also matches a
-    dot-only or multi-dot span ("typical ...", "5.5.5"), which float()
-    refuses, and a garbled line must not crash route discovery the way
-    #342 stopped malformed agent facts from doing."""
+    way - neither order nor separator is assumed. A field whose number is
+    not in that shape stays None: these facts are optional, a malformed
+    line is no reason to refuse the whole measurement. The strict _NUM
+    shape still admits an absurdly long digit run that float() overflows
+    to inf, so each value passes the same finite gate."""
     def _number(text):
         try:
             value = float(text)
@@ -195,13 +201,13 @@ def parse_mlx_lat_out(lat_out):
         return value if math.isfinite(value) else None
 
     out = {"latency_us": None, "gbps": None, "ops_s": None}
-    m = re.search(r"typical\s+([0-9.]+)", lat_out or "")
+    m = re.search(r"typical\s+" + _NUM, lat_out or "")
     if m:
         out["latency_us"] = _number(m.group(1))
-    m = re.search(r"([0-9.]+)\s*Gbit/s", lat_out or "")
+    m = re.search(_NUM + r"\s*Gbit/s", lat_out or "")
     if m:
         out["gbps"] = _number(m.group(1))
-    m = re.search(r"ops/s\s+([0-9.]+)|([0-9.]+)\s*ops/s", lat_out or "")
+    m = re.search(r"ops/s\s+" + _NUM + "|" + _NUM + r"\s*ops/s", lat_out or "")
     if m:
         value = _number(m.group(1) or m.group(2))
         out["ops_s"] = int(value) if value is not None else None
