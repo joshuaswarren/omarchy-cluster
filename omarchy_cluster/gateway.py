@@ -211,7 +211,7 @@ class Gateway(BaseHTTPRequestHandler):
             cls._measured.append((admitted, finish, tokens))
             if cls.adaptive is not None:
                 inflight = max(1, int(inflight if inflight is not None
-                                      else getattr(cls.slots, "held", 0) + 1))
+                                      else getattr(cls.slots, "held", 0)))
                 queued = getattr(cls.slots, "waiting", 0)
                 cls.adaptive.record_completion(tokens, inflight)
                 cls.adaptive.observe(queued=queued, inflight=inflight, generated=tokens,
@@ -432,6 +432,13 @@ class Gateway(BaseHTTPRequestHandler):
             return self._json(502, {"error": "engine: %s" % e})
         except Exception as e:  # noqa: BLE001
             return self._json(502, {"error": "engine: %s" % e})
+        else:
+            if not res.get("client_error") and "error" not in res:
+                # Like streaming, record while we still hold the permit.
+                # Releasing first could admit a replacement at the old
+                # limit and count both it and this completion in turnover.
+                self._record_rate(admitted, res["completion_tokens"],
+                                  inflight=getattr(slots, "held", 0))
         finally:
             with self._count_lock:
                 Gateway._running -= 1
@@ -440,8 +447,6 @@ class Gateway(BaseHTTPRequestHandler):
             return self._json(400, {"error": res["error"]})
         if "error" in res:
             return self._json(502, {"error": "engine: %s" % res["error"]})
-        self._record_rate(admitted, res["completion_tokens"],
-                          inflight=getattr(self.slots, "held", 0) + 1)
         now = int(time.time())
         common = {
             "id": "chatcmpl-omarchy-%d" % now,

@@ -279,7 +279,7 @@ class AdaptiveConcurrency:
 
     def record_completion(self, tokens: int, inflight: int) -> None:
         """One completed request: advances the turnover clock by ``1/inflight``. ``inflight`` counts units in flight
-        including the completing one (the caller releases its permit before calling, so pass post-release + 1)."""
+        including the completing one; sample the admission pool before its permit is released."""
         inflight = max(1, int(inflight))
         self.turnover += 1.0 / inflight
         # Error markers consumed no engine capacity: growing on them floods the engines once the environment recovers
