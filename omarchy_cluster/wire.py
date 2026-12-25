@@ -149,8 +149,17 @@ def wrap(name, op, dtype, mx):
         def gather(x, *a, **k):
             w = pack(x, dtype, mx)
             g = op(w, *a, **k)
-            slices = [unpack(g[i * w.shape[0]:(i + 1) * w.shape[0]], x, dtype, mx)
-                      for i in range(g.shape[0] // w.shape[0])]
+            per = w.shape[0]
+            if per == 0 or not g.shape[0] or g.shape[0] % per:
+                # every rank contributes exactly one packed buffer: a gather
+                # whose rows are not a whole number of them (or empty) means a
+                # peer spoke a different format, and slicing off the remainder
+                # would hand the ring a silently short batch of activations
+                raise ValueError(
+                    f"gathered {g.shape[0]} rows is not a whole number of "
+                    f"{per}-row packed buffers")
+            slices = [unpack(g[i * per:(i + 1) * per], x, dtype, mx)
+                      for i in range(g.shape[0] // per)]
             return mx.concatenate(slices, axis=0)
         return gather
 

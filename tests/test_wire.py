@@ -155,3 +155,55 @@ def test_wrap_fp32_is_passthrough():
     op = lambda x, *a, **k: x  # noqa: E731
     assert wire.wrap("send", op, "fp32", mx) is op
     assert wire.wrap("all_gather", op, "fp32", mx) is op
+
+
+def test_all_gather_refuses_a_row_count_that_is_not_whole_ranks():
+    x = np.linspace(-1.0, 1.0, 2 * 4, dtype=np.float32).reshape(2, 4)
+    w = wire.pack(x, "int8", mx)
+
+    def op(buf, *_a, **_k):
+        # a peer that spoke a different format: rows are not a multiple of
+        # one rank's packed buffer, and the old wrapper dropped the remainder
+        extra = np.concatenate([buf, buf[: buf.shape[0] - 1]], axis=0)
+        return mx.concatenate([buf, extra], axis=0)
+
+    with pytest.raises(ValueError, match="not a whole number of 2-row packed buffers"):
+        wire.wrap("all_gather", op, "int8", mx)(x, 0)
+
+
+def test_all_gather_refuses_an_empty_gather():
+    x = np.zeros((2, 4), np.float32)
+
+    def op(_buf, *_a, **_k):
+        return mx.zeros((0, 18), mx.uint8)
+
+    with pytest.raises(ValueError, match="gathered 0 rows"):
+        wire.wrap("all_gather", op, "int8", mx)(x, 0)
+
+
+def test_all_gather_refuses_a_zero_row_own_buffer(monkeypatch):
+    # an empty batch would pack to zero rows (the real pack refuses it even
+    # earlier on a zero-size max), so inject the packed buffer to reach the
+    # wrapper's own guard: it cannot slice ranks out of a gather at all,
+    # and g_rows // 0 used to be a ZeroDivisionError instead of a word
+    monkeypatch.setattr(wire, "pack", lambda *_a, **_k: mx.zeros((0, 18), mx.uint8))
+    x = np.zeros((0, 4), np.float32)
+
+    def op(_buf, *_a, **_k):
+        return mx.zeros((4, 18), mx.uint8)
+
+    with pytest.raises(ValueError, match="not a whole number of 0-row"):
+        wire.wrap("all_gather", op, "int8", mx)(x, 0)
+
+
+def test_all_gather_happy_path_round_trips_each_rank_slice():
+    x = np.linspace(-1.0, 1.0, 2 * 4, dtype=np.float32).reshape(2, 4)
+
+    def op(buf, *_a, **_k):
+        # stand-in for two ranks: this rank's buffer then a shifted one
+        return mx.concatenate([buf, np.roll(buf, 1, axis=0)], axis=0)
+
+    out = wire.wrap("all_gather", op, "int8", mx)(x, 0)
+    assert out.shape == (4, 4)
+    assert np.array_equal(np.asarray(out[:2]), x)
+    assert np.array_equal(np.asarray(out[2:]), np.roll(x, 1, axis=0))
