@@ -873,7 +873,14 @@ def _plan_stream_ranks(nodes, links, info, ctx_tokens, no_decode, names, *, exac
     short = [n for n, c in zip(names, caps) if c < 1]  # the head or the embedding left it no room for a layer
     if short and not exact and len(names) - len(short) >= 2:
         return plan_stream({n: f for n, f in nodes.items() if n not in short}, links, info, ctx_tokens, no_decode)
-    read_bps = [nodes[n].get("model_volume_read_bps") or DEFAULT_READ_BPS for n in names]
+    # `or DEFAULT` only covers a missing or zero rate. A node that reports a
+    # negative, non-numeric or non-finite model_volume_read_bps fed it straight
+    # into choose_stream_split's divide and the stage receipt's
+    # stream_ms_per_token: a negative rate made the broken rank look infinitely
+    # fast (the greedy split loaded it), a NaN made it unschedulable.
+    read_bps = [bps if isinstance(bps := nodes[n].get("model_volume_read_bps"), (int, float))
+                and math.isfinite(bps) and bps > 0 else DEFAULT_READ_BPS
+                for n in names]
     # real telemetry replaces the uniform-routing assumption: measured ms per
     # streamed layer and the live expert hit rate, when the nodes carry them
     layer_ms = [nodes[n].get("stream_ms_per_layer") or 0.0 for n in names]
