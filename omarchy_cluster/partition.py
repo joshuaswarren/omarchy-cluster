@@ -153,7 +153,9 @@ def patch(layers, model_dir, weight_map, quantization=None, stream_cold=None):
     import numpy as np
     if stream_cold is None:
         stream_cold = bool(os.environ.get("OMARCHY_PARTITION_STREAM_COLD", "").strip())
-    cold_cap = int(os.environ.get("OMARCHY_PARTITION_COLD_CAP", "64") or 64)
+    # a non-positive cap builds a zero-capacity ExpertCache: _evict's search
+    # for a non-pinned victim then raises StopIteration mid-serve
+    cold_cap = max(1, int(os.environ.get("OMARCHY_PARTITION_COLD_CAP", "64") or 64))
     cold_chunk = max(1, int(os.environ.get("OMARCHY_PARTITION_COLD_CHUNK", "16") or 16))
     cls = _partitioned_linear_class()
     shards = _Shards(model_dir, weight_map)
