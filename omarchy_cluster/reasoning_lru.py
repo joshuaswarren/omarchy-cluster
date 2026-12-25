@@ -52,28 +52,31 @@ class ReasoningLRU:
         self._evictions = 0
 
     def __len__(self) -> int:
-        return len(self._data)
+        with self._lock:
+            return len(self._data)
+
+    def _get_locked(self, message_id: str) -> str | None:
+        """Read and refresh recency with self._lock held."""
+        value = self._data.get(message_id)
+        if value is not None:
+            self._data.move_to_end(message_id)
+        return value
 
     def get(self, message_id: str) -> str | None:
         if not message_id:
             return None
-        if message_id not in self._data:
-            return None
-        self._data.move_to_end(message_id)
-        return self._data[message_id]
+        with self._lock:
+            return self._get_locked(message_id)
 
     def put(self, message_id: str, reasoning: str) -> None:
         if not message_id or not isinstance(reasoning, str):
             return
-        self._data[message_id] = reasoning
-        self._data.move_to_end(message_id)
-        evicted = 0
-        while len(self._data) > self.max_entries:
-            self._data.popitem(last=False)
-            evicted += 1
-        if evicted:
-            with self._lock:
-                self._evictions += evicted
+        with self._lock:
+            self._data[message_id] = reasoning
+            self._data.move_to_end(message_id)
+            while len(self._data) > self.max_entries:
+                self._data.popitem(last=False)
+                self._evictions += 1
 
     def ingest_messages(self, messages: list[dict[str, Any]]) -> int:
         stored = 0
@@ -99,25 +102,22 @@ class ReasoningLRU:
                 continue
             cur = msg.get(REASONING_KEY)
             missing = not isinstance(cur, str) or not cur
-            if mid in self._data:
-                with self._lock:
-                    self._cache_hits += 1
-                cached = self.get(mid)
-            else:
-                with self._lock:
+            with self._lock:
+                cached = self._get_locked(mid)
+                if cached is None:
                     self._cache_misses += 1
                     if missing:
                         self._zero_reasoning_decay += 1
-                cached = None
-            if cached is None:
-                continue
-            if only_if_missing and isinstance(cur, str) and cur:
+                    continue
+                self._cache_hits += 1
+            if only_if_missing and not missing:
                 continue
             if cur != cached:
                 msg[REASONING_KEY] = cached
+                tokens = _token_estimate(cached)
                 with self._lock:
                     self._prefix_cache_hits += 1
-                    self._restored_reasoning_tokens += _token_estimate(cached)
+                    self._restored_reasoning_tokens += tokens
                 filled += 1
         return filled
 

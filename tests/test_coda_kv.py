@@ -532,6 +532,28 @@ def test_pipeline_rejects_mismatched_lists():
         pipeline_makespan([1.0], [1.0, 2.0])
 
 
+def test_pipeline_rejects_non_finite_or_negative_layer_times():
+    # a NaN fetch is swallowed by max(stream, fetch_done): the layer's fetch costs
+    # nothing, the makespan comes out plausible while serial says NaN. A negative
+    # fetch can even put the span above serial, which a pipeline cannot do.
+    for f, c, m in (
+        ([1.0, float("nan"), 1.0], [2.0] * 3, None),
+        ([1.0, -5.0, 1.0], [2.0] * 3, None),
+        ([1.0] * 3, [2.0, float("inf"), 2.0], None),
+        ([1.0] * 3, [2.0] * 3, [0.0, float("nan"), 0.0]),
+    ):
+        with pytest.raises(ValueError):
+            pipeline_makespan(f, c, m)
+
+
+@pytest.mark.parametrize("buffers", [0, -2])
+def test_pipeline_rejects_no_prefetch_buffer(buffers):
+    # buffers=0 never starts a fetch: fetch_done stays 0 and the makespan
+    # silently drops the whole link time.
+    with pytest.raises(ValueError):
+        pipeline_makespan([1.0], [1.0], buffers=buffers)
+
+
 # -- random workload: the books always balance -------------------------------
 
 @pytest.mark.parametrize("seed", range(40))

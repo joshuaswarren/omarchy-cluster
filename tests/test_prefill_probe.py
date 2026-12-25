@@ -234,6 +234,8 @@ def test_compare_reports_the_measured_speedup_over_one_pass():
     (receipt(32, 23.5), receipt(32, 8.0)),                  # the first arm must be one pass
     (receipt("off", 23.5), receipt("off", 8.0)),            # the second arm must be chunked
     (receipt("off", 23.5), receipt(1024, 8.0)),             # a chunk as long as the prompt is one pass
+    (receipt("off", 23.5), receipt(0, 8.0)),                # a non-positive chunk cannot have been measured
+    (receipt("off", 23.5), receipt(-4, 8.0)),
     (receipt("off", 0.0), receipt(32, 8.0)),
     (receipt("off", 23.5), receipt(32, -1.0)),
 ])

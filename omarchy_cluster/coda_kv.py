@@ -476,6 +476,13 @@ def pipeline_makespan(fetch_s, compute_s, migrate_s=None, buffers=2):
     if len(compute_s) != n or (migrate_s is not None and len(migrate_s) != n):
         raise ValueError("per-layer lists differ in length")
     migrate_s = migrate_s or [0.0] * n
+    for i, times in enumerate(zip(fetch_s, compute_s, migrate_s)):
+        for name, t in zip(("fetch", "compute", "migrate"), times):
+            if not isinstance(t, (int, float)) or not math.isfinite(t) or t < 0:
+                raise ValueError(
+                    "layer %d %s time %r is not a finite, non-negative seconds" % (i, name, t))
+    if buffers < 1:
+        raise ValueError("need at least one prefetch buffer, got %r" % (buffers,))
     fetch_done, migrate_done = [0.0] * n, [0.0] * n
     link, stream = 0.0, 0.0
     started = 0

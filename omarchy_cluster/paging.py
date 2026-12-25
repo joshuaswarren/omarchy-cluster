@@ -83,7 +83,12 @@ def main(argv=None):
         if not a.isdigit() or not b.isdigit():
             sys.exit("--model needs --layers A-B")
         ext = llamacpp_engine.layer_extents(args.model)
-        layers = list(range(int(a), int(b) + 1))
+        a_i, b_i = int(a), int(b)
+        if a_i > b_i:
+            sys.exit(f"--layers {a}-{b}: inverted range, need A <= B")
+        if b_i >= len(ext):
+            sys.exit(f"--layers {a_i}-{b_i}: the model has {len(ext)} layers (blk.0..{len(ext) - 1})")
+        layers = list(range(a_i, b_i + 1))
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
     prev = read_counters()

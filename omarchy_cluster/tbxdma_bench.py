@@ -669,6 +669,14 @@ def main(argv=None):
     chunk = o.chunk_kib << 10
     if chunk % tbx.FRAME_SIZE or not 0 < chunk <= tbx.MAX_CHUNK:
         p.error("--chunk-kib is a multiple of 4 from 4 to %d" % (tbx.MAX_CHUNK >> 10))
+    # run_bench refuses these too, but only after the token read and the link
+    # open: on the command line a bad value gets exit-2 usage wording first
+    if any(s < 1 for s in o.sizes):
+        p.error("--sizes must be positive byte counts (got %s)"
+                % ",".join(str(s) for s in o.sizes if s < 1))
+    if any(g < 0 for g in o.gaps_us):
+        p.error("--gaps-us must not be negative (got %s)"
+                % ",".join(str(g) for g in o.gaps_us if g < 0))
     key, cpu = token.read(), pin_cpu(o.cpu)
     if not key:
         raise SystemExit("no cluster token in ~/.config/omarchy-cluster/token: both nodes need the same one")

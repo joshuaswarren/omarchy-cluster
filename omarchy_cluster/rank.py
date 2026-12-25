@@ -1456,6 +1456,9 @@ class Engine:
                "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
                "prompt_tokens": response.prompt_tokens,
                "completion_tokens": response.generation_tokens,
+               # mlx-lm names it on the last response; without it the gateway would call a cut-off reply finished
+               "finish_reason": (getattr(response, "finish_reason", None)
+                                 or ("length" if response.generation_tokens >= max_tokens else "stop")),
                "prefill_ms": round(prefill_ms, 1),
                "decode_ms": round(wall_ms - prefill_ms, 1),
                "tokps": round(response.generation_tps, 2),
