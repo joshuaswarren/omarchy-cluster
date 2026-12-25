@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sys
@@ -6,6 +7,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -110,6 +112,27 @@ def fake_agent(monkeypatch, tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("length", ["-1", "-4294967296", "33554433", "99999999999"])
+def test_body_refuses_a_declared_length_outside_the_bound_before_reading(length):
+    handler = object.__new__(agent.Handler)
+    handler.headers = {"Content-Length": length}
+    handler.rfile = Mock()
+    with pytest.raises(ValueError):
+        handler._body()
+    handler.rfile.read.assert_not_called()
+
+
+def test_body_reads_within_the_bound_and_empty_means_empty():
+    handler = object.__new__(agent.Handler)
+    handler.headers = {"Content-Length": "2"}
+    handler.rfile = io.BytesIO(b"{}")
+    assert handler._body() == {}
+    handler.headers = {}
+    handler.rfile = Mock()
+    assert handler._body() == {}
+    handler.rfile.read.assert_not_called()
 
 
 def test_the_clients_send_the_local_token_to_the_agent(fake_agent):
