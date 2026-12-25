@@ -758,6 +758,8 @@ class JointHandler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "not found"})
         try:
             n = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= n <= 32 * 1024 * 1024:
+                raise ValueError("request body length must be between 0 and 33554432 bytes")
             req = json.loads(self.rfile.read(n) or b"{}")
         except (ValueError, json.JSONDecodeError) as e:
             return self._json(400, {"error": str(e)})
