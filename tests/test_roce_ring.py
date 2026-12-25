@@ -189,7 +189,7 @@ def test_wiregroup_recv_refuses_wires_that_disagree_on_total(tmp_path):
         lb[k].shim.write_local(
             0, roce_transport.frame_chunk(b"wire-%d" % k, seq, total))
         lb[k].shim.write_local(lb[k]._w_flag_off(0), struct.pack("<I", 1))
-    with pytest.raises(ValueError, match="different transfer chunk counts"):
+    with pytest.raises(ValueError, match="declares a 5-chunk transfer inside a 3-chunk one"):
         gb.recv_file(str(tmp_path / "out.bin"), 30.0)
 
 
