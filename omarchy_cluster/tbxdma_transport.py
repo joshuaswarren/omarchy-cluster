@@ -1121,8 +1121,28 @@ def recv_file(link, path, timeout=600.0):
 # ---- link check: python -m omarchy_cluster.tbxdma_transport --------------------
 
 def _endpoint(text):
-    host, _, port = text.rpartition(":")
-    return host or "0.0.0.0", int(port)
+    """``--addr`` as (host, port): ``host:port``, ``[ipv6]:port`` or ``:port`` to bind all.
+
+    A bare IPv6 address leaves no place for the port: rpartition would cut it
+    at its own last colon and silently parse host and port out of the address,
+    so it is refused with a hint rather than mis-bound."""
+    text = (text or "").strip()
+    if text.startswith("["):
+        host, sep, rest = text[1:].partition("]")
+        if not sep or not host or not rest.startswith(":"):
+            raise ValueError("bad --addr %r: use [ipv6]:port" % text)
+        port_s = rest[1:]
+    else:
+        host, _, port_s = text.rpartition(":")
+        if ":" in host:
+            raise ValueError("bad --addr %r: an IPv6 address needs [brackets]:port" % text)
+    try:
+        port = int(port_s)
+    except ValueError:
+        raise ValueError("bad --addr %r" % text) from None
+    if not 1 <= port <= 65535:
+        raise ValueError("bad --addr %r: port out of range" % text)
+    return host or "0.0.0.0", port
 
 
 def main(argv=None):
@@ -1144,9 +1164,13 @@ def main(argv=None):
         return 0
     if not o.addr:
         p.error("--addr is required")
+    try:
+        ep = _endpoint(o.addr)
+    except ValueError as e:
+        p.error(str(e))
     key = token.read()
     if o.mode == "serve":
-        with socket.create_server(_endpoint(o.addr)) as srv:
+        with socket.create_server(ep) as srv:
             while True:
                 sock, peer = srv.accept()
                 link = None
@@ -1160,7 +1184,7 @@ def main(argv=None):
                 finally:
                     if link is not None:
                         link.close()
-    sock = socket.create_connection(_endpoint(o.addr), timeout=10)
+    sock = socket.create_connection(ep, timeout=10)
     sock.settimeout(None)
     link, why = connect_link(sock, key, True, o.device, use_cable=not o.tcp)
     payload = secrets.token_bytes(o.size)

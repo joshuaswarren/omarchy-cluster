@@ -662,6 +662,10 @@ def main(argv=None):
         return 1 if problems else 0
     if not o.addr:
         p.error("--addr is required")
+    try:
+        ep = tbx._endpoint(o.addr)
+    except ValueError as e:
+        p.error(str(e))
     chunk = o.chunk_kib << 10
     if chunk % tbx.FRAME_SIZE or not 0 < chunk <= tbx.MAX_CHUNK:
         p.error("--chunk-kib is a multiple of 4 from 4 to %d" % (tbx.MAX_CHUNK >> 10))
@@ -678,7 +682,7 @@ def main(argv=None):
         locks = tbxdma_preflight.take_locks(o.lock_file)
         for path, state in sorted(locks.items()):
             progress("lock %s: %s" % (path, state))
-        with socket.create_server(tbx._endpoint(o.addr)) as srv:
+        with socket.create_server(ep) as srv:
             while True:
                 sock, peer = srv.accept()
                 link = None
@@ -695,7 +699,7 @@ def main(argv=None):
                 if o.once:
                     return 0
     try:
-        sock = socket.create_connection(tbx._endpoint(o.addr), timeout=10)
+        sock = socket.create_connection(ep, timeout=10)
     except OSError as e:
         raise SystemExit("cannot connect to %s: %s" % (o.addr, e))
     sock.settimeout(None)

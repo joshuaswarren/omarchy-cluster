@@ -199,6 +199,21 @@ def test_a_pair_is_eligible_only_when_both_ends_agree():
     assert got["eligible"] and got["warning"].startswith("rx_cached=0 on a")
 
 
+# ---- --addr ----
+
+def test_endpoint_parses_addr_or_refuses_it():
+    assert tbx._endpoint("169.254.1.2:8123") == ("169.254.1.2", 8123)
+    assert tbx._endpoint(":8123") == ("0.0.0.0", 8123)  # serve on every interface
+    assert tbx._endpoint("[fe80::1]:8123") == ("fe80::1", 8123)
+    assert tbx._endpoint("[fe80::1%eth0]:8123") == ("fe80::1%eth0", 8123)
+    # A bare IPv6 address has no place for the port: rpartition once cut it at
+    # its own last colon and bound host "fe80:" port 1.
+    for bad in ("fe80::1", "::1", "host", "host:", "[fe80::1]", "[fe80::1",
+                "[]:8123", "[fe80::1]x:8123", "h:99999", "h:0", "h:-1", "h:x"):
+        with pytest.raises(ValueError):
+            tbx._endpoint(bad)
+
+
 # ---- framing ----
 
 def test_a_head_round_trips_and_a_damaged_one_is_refused():
