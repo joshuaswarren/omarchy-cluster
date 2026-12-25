@@ -408,6 +408,24 @@ def test_wiregroup_refuses_a_file_past_the_ring_seq_space(tmp_path):
         roce_ring.os.path.getsize = real_getsize
 
 
+def test_wiregroup_recv_refuses_a_frame_outside_the_transfer(tmp_path):
+    """A CRC-valid frame whose header names a transfer that cannot contain it
+    (total 0, or a seq at/past that total) used to slip past framing: total 0
+    ended recv_file after that one payload and returned the truncated file,
+    while a seq past total would write its payload at an offset outside the
+    transfer. The receive must refuse instead."""
+    _la, lb = _wire_pair_set(1)
+    gb = roce_ring.WireGroup(lb)
+    for seq, total in ((0, 0), (4, 3)):
+        for link in lb:
+            link._recv_begin()
+            link._w_armed = True
+        lb[0].shim.write_local(0, roce_transport.frame_chunk(b"hole", seq, total))
+        lb[0].shim.write_local(lb[0]._w_flag_off(0), struct.pack("<I", 1))
+        with pytest.raises(ValueError, match="transfer"):
+            gb.recv_file(str(tmp_path / "out.bin"), 30.0)
+
+
 def test_an_empty_file_is_one_zero_length_frame(tmp_path):
     """A zero-byte file must still cross the ring as one empty frame, so the
     receiver's count is satisfied instead of hanging on a silent sender."""

@@ -181,10 +181,20 @@ def frame_chunk(payload, seq, total):
 
 
 def unframe_chunk(buf):
-    """Inverse of frame_chunk; ValueError on truncation or crc mismatch."""
+    """Inverse of frame_chunk; ValueError on truncation, crc mismatch, or a
+    header whose transfer cannot contain the chunk it declares. A sender
+    always numbers a nonempty transfer (total >= 1) and only chunks below
+    it, so a frame outside that is not a frame of this transfer: on a
+    WireGroup a total of 0 would otherwise end recv_file early and return
+    the partial file as success, and a seq at or past total would write its
+    payload at an offset outside the transfer."""
     if len(buf) < FRAME_HEAD.size:
         raise ValueError("frame truncated: %d bytes" % len(buf))
     n, crc, seq, total = FRAME_HEAD.unpack_from(buf, 0)
+    if total == 0:
+        raise ValueError("frame declares a 0-chunk transfer")
+    if seq >= total:
+        raise ValueError("chunk %d outside the %d-chunk transfer" % (seq, total))
     payload = bytes(buf[FRAME_HEAD.size:FRAME_HEAD.size + n])
     if len(payload) != n:
         raise ValueError("frame truncated: %d of %d payload bytes"
