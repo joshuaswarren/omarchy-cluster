@@ -140,7 +140,8 @@ def gguf_info(path):
     """Layer count and byte sizes from GGUF headers; for a split model pass the first
     shard and every shard is read. Returns n_layer, layer_bytes (largest block),
     other_bytes (embeddings, output, norms), total_bytes, shards and
-    kv_bytes_per_token_layer (f16 K and V)."""
+    kv_bytes_per_token_layer (f16 K and V), plus an SWA rate if the full
+    and sliding-window layers have different K/V widths."""
     meta, sizes = _header(path)
     shards = _shard_paths(path, int(meta.get("split.count", 1)))
     for p in shards[1:]:
@@ -171,9 +172,19 @@ def gguf_info(path):
     info = {"arch": arch, "n_layer": n_layer, "layer_bytes": max(per_layer), "per_layer": per_layer,
             "other_bytes": other, "total_bytes": sum(sizes.values()), "shards": len(shards),
             "kv_bytes_per_token_layer": int(n_kv_head) * (k_dim + v_dim) * 2}
+    # llama.cpp defaults each missing SWA head width to its full-attention counterpart.
+    swa_width = 0
+    for field, full_width in (("key_length_swa", k_dim), ("value_length_swa", v_dim)):
+        key = f"{arch}.attention.{field}"
+        width = meta.get(key, full_width)
+        if key in meta and (type(width) is not int or width <= 0):
+            raise ValueError(f"{key} must be a positive integer, got {width!r}")
+        swa_width += width
+    if swa_width != k_dim + v_dim:
+        info["swa_kv_bytes_per_token_layer"] = int(n_kv_head) * swa_width * 2
     window = int(meta.get("%s.attention.sliding_window" % arch, 0) or 0)
     pattern = meta.get("%s.attention.sliding_window_pattern" % arch)
-    if window and isinstance(pattern, list) and len(pattern) == n_layer:
+    if window > 0 and isinstance(pattern, list) and len(pattern) == n_layer:
         info["swa_window"], info["swa_layers"] = window, [bool(x) for x in pattern]
     return info
 
@@ -184,9 +195,15 @@ def layer_kv_bytes(info, ctx_tokens):
     tokens (llama.cpp's iSWA cache with a unified KV cache), so on a model with a few
     full-attention layers (Muse Spark Open: 16 of 62) the cache is a fraction of what a
     full-context charge on every layer gives."""
-    per_token, swa = info["kv_bytes_per_token_layer"], info.get("swa_layers")
-    short = min(ctx_tokens, info.get("swa_window", 0) * SWA_SLOTS + SWA_UBATCH)
-    return [per_token * (short if swa and swa[il] else ctx_tokens) for il in range(info["n_layer"])]
+    per_token = info["kv_bytes_per_token_layer"]
+    swa_per_token = info.get("swa_kv_bytes_per_token_layer", per_token)
+    swa, window = info.get("swa_layers"), info.get("swa_window", 0)
+    n = info["n_layer"]
+    if not swa or len(swa) != n or window <= 0:
+        # Unknown pattern: reserve the wider geometry without a window discount.
+        return [max(per_token, swa_per_token) * ctx_tokens] * n
+    short = min(ctx_tokens, window * SWA_SLOTS + SWA_UBATCH)
+    return [swa_per_token * short if sliding else per_token * ctx_tokens for sliding in swa]
 
 
 def rpc_layers(info, host_free_bytes, rpc_cap_bytes, ctx_tokens, force=None):
