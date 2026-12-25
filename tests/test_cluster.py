@@ -113,6 +113,21 @@ def test_bottleneck_metric_uses_min_direction():
     assert probe.measured_gbps(r) == 0.05
 
 
+@pytest.mark.parametrize("value", [
+    None, 0, -1, True, float("nan"), float("inf"), float("-inf"), "2.5", [], 1 << 2048,
+], ids=["missing", "zero", "negative", "bool", "nan", "inf", "neg-inf", "string", "list", "huge-int"])
+@pytest.mark.parametrize("direction", ["gbps_a2b", "gbps_b2a"])
+def test_invalid_rate_in_either_direction_cannot_pin(value, direction):
+    suspect = route(ETH_A, ETH_B, a2b=40, b2a=40)
+    stale_pin = dict(suspect)
+    suspect[direction] = value
+    fallback = route(TS_A, TS_B, a2b=1, b2a=0.9)
+    assert probe.measured_gbps(suspect) == 0.0
+    assert probe.pin_pair([suspect]) is None
+    assert probe.current_pin({"pinned": stale_pin, "routes": [suspect, fallback]}) is fallback
+    assert probe.current_pin({"pinned": suspect}, allow_pin_only=True) is None
+
+
 def test_candidate_routes_dedupe():
     a = node("a", [ETH_A, TS_A])
     b = node("b", [ETH_B, TS_B, ifc("eno2", "10.10.2.2")])
