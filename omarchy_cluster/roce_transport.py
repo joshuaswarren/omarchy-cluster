@@ -965,6 +965,7 @@ class RoceLink:
         self.shim = shim
         self.role = role
         self.connected = False
+        self.receiver = None  # the agent's sender links: receiver_id of the end this one was armed for
         self.ring = dict(RING_GEOMETRY) if ring else None
         self.wire_index = 0   # WireGroup assigns k for multi-wire streams
         self.wire_stride = 1  # WireGroup assigns the group's wire count
