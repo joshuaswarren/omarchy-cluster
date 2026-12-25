@@ -90,6 +90,13 @@ def compare(stage_s, prompt, chunk=DEFAULT_CHUNK, **costs):
     """Today's one-pass prefill against the chunked schedule, on the same stage times and costs."""
     sequential = simulate(stage_s, prompt, prompt, **costs)
     chunked = simulate(stage_s, prompt, chunk, **costs)
+    # all-zero stage times are finite and non-negative, so simulate schedules
+    # them happily and both makespans come out 0.0 - the speedup line would
+    # be 0/0, a raw ZeroDivisionError instead of a word about what is wrong
+    # with the numbers
+    if not sequential["makespan_s"] or not chunked["makespan_s"]:
+        raise ValueError("the stage times add up to a zero makespan: nothing "
+                         "to compare (a ring that takes no time prefills nothing)")
     return {"sequential": sequential, "chunked": chunked,
             "speedup": sequential["makespan_s"] / chunked["makespan_s"]}
 
