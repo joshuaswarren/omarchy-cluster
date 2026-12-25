@@ -1486,7 +1486,17 @@ class MockExoServer:
 
             def do_POST(self) -> None:
                 parsed = urlsplit(self.path)
-                length = int(self.headers.get("Content-Length", "0"))
+                # The declared length bounds the read before it happens: a
+                # negative value would read the socket to EOF (wedge), a huge
+                # one would buffer whatever arrives. 32 MiB matches the
+                # gateway/engine handlers' cap.
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    length = -1
+                if not 0 <= length <= 32 * 1024 * 1024:
+                    self._send_json(400, {"detail": "bad or oversized Content-Length"})
+                    return
                 body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
                 if parsed.path == "/instance":
                     inst = body.get("instance") or {}
