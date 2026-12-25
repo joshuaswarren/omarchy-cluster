@@ -2,6 +2,9 @@
 import copy
 import os
 import sys
+import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -31,6 +34,66 @@ def test_lru_evicts_oldest(cache):
     cache.put("d", "rd")
     assert cache.get("a") is None
     assert cache.get("b") == "rb"
+
+
+@pytest.mark.parametrize("hydrate", [False, True], ids=["get", "hydrate"])
+def test_refresh_cannot_race_with_eviction(hydrate):
+    cache = ReasoningLRU(max_entries=1)
+    cache.put("old", "saved text")
+    lock = cache._lock
+    reader_at_touch = threading.Event()
+    writer_at_lock = threading.Event()
+    resume_reader = threading.Event()
+    writer_id = None
+
+    class ObservedLock:
+        def __enter__(self):
+            if threading.get_ident() == writer_id:
+                writer_at_lock.set()
+            assert lock.acquire(timeout=10)
+
+        def __exit__(self, *_):
+            lock.release()
+
+    class PausingOrder(OrderedDict):
+        def move_to_end(self, key, last=True):
+            if key == "old":
+                reader_at_touch.set()
+                assert resume_reader.wait(timeout=10)
+            super().move_to_end(key, last=last)
+
+    cache._lock = ObservedLock()
+    cache._data = PausingOrder(cache._data)
+    messages = [{"role": "assistant", "id": "old", "content": "ok"}]
+
+    def write():
+        nonlocal writer_id
+        writer_id = threading.get_ident()
+        cache.put("replacement", "new text")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reader = (pool.submit(cache.hydrate_messages, messages) if hydrate
+                  else pool.submit(cache.get, "old"))
+        try:
+            assert reader_at_touch.wait(timeout=10)
+            writer = pool.submit(write)
+            assert writer_at_lock.wait(timeout=10)
+            # The writer has reached lock acquisition but must not have evicted
+            # the entry being refreshed. Before the fix it acquired after eviction.
+            assert "old" in cache._data
+        finally:
+            resume_reader.set()
+        assert reader.result(timeout=10) == (1 if hydrate else "saved text")
+        writer.result(timeout=10)
+
+    if hydrate:
+        assert messages[0]["reasoning_content"] == "saved text"
+    assert cache.get("old") is None
+    assert cache.get("replacement") == "new text"
+    snap = cache.telemetry_snapshot()
+    assert snap["entries"] == snap["eviction_count"] == 1
+    assert snap["cache_hits"] == int(hydrate)
+    assert snap["cache_misses"] == 0
 
 
 def test_hydrate_fills_missing_reasoning(cache):
