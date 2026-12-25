@@ -63,6 +63,12 @@ def run_batches(gateway, batches, width, prompt, max_tokens, sequential=0, token
     Returns the issue-#62 receipt dict."""
     if token is None:
         token = cluster_token.read()
+    # zero batches has no verdict (max over an empty list) and a zero width
+    # fires nothing: the CLI refuses both at the boundary, and so does the
+    # function a library caller reaches past it
+    if batches < 1 or width < 1:
+        raise ValueError("batches and width must be at least 1 (the receipt "
+                         "has no verdict without at least one timed batch)")
     baseline = [_post_chat(gateway, prompt, max_tokens, token) for _ in range(sequential)]
 
     rows = []
@@ -85,7 +91,11 @@ def run_batches(gateway, batches, width, prompt, max_tokens, sequential=0, token
         rows.extend(results)
     wall = time.perf_counter() - wall0
 
-    lats = sorted(r[1] for r in rows)
+    # the percentiles describe the serving distribution: a failed request's
+    # wall time is an error property, not a latency sample - a hung request
+    # or an instant refusal folded into the sorted list reported a tail the
+    # successful requests never had
+    ok_lats = sorted(r[1] for r in rows if not _failed(r))
     tokens = sum(r[2] for r in rows)
     errors = [r for r in rows if _failed(r)]
     base_lats = sorted(r[1] for r in baseline) if baseline else []
@@ -105,8 +115,8 @@ def run_batches(gateway, batches, width, prompt, max_tokens, sequential=0, token
         "aggregate_tokens_per_s": round(tokens / wall, 2) if wall > 0 else 0,
         "wall_s": round(wall, 3),
         "batch_wall_s": [round(b, 3) for b in batch_walls],
-        "p50_s": round(pct(lats, 0.50) or 0, 3),
-        "p95_s": round(pct(lats, 0.95) or 0, 3),
+        "p50_s": round(pct(ok_lats, 0.50) or 0, 3),
+        "p95_s": round(pct(ok_lats, 0.95) or 0, 3),
         "baseline_sequential": {
             "requests": len(baseline),
             "p50_s": round(pct(base_lats, 0.50) or 0, 3),

@@ -145,3 +145,35 @@ def test_baseline_failures_show_in_the_receipt(stack):
     receipt = bench_concurrency.run_batches(stack, batches=1, width=1, prompt="engine-500",
                                             max_tokens=8, sequential=2)
     assert receipt["baseline_sequential"]["errors"] == 2
+
+
+def test_percentiles_describe_successful_requests_only(monkeypatch):
+    # a hung request's wall time is an error property, not a latency sample:
+    # folding it into the sorted list reported a p95 tail the three
+    # successful requests never had
+    calls = {"n": 0}
+
+    def fake_post(gateway, prompt, max_tokens, token):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return (0, 5.0, 0, 0, "timed out")
+        return (200, 0.5, 8, 10, None)
+
+    monkeypatch.setattr(bench_concurrency, "_post_chat", fake_post)
+    receipt = bench_concurrency.run_batches("http://x", batches=1, width=4,
+                                            prompt="hi", max_tokens=8, sequential=0)
+    assert receipt["errors"] == 1
+    assert receipt["ok"] == 3
+    assert receipt["p50_s"] == 0.5
+    assert receipt["p95_s"] == 0.5
+
+
+def test_run_batches_refuses_zero_batches_or_width():
+    # the library entry point gets the same word the CLI's --batches/--width
+    # check gives: zero batches has no verdict (max over an empty list)
+    with pytest.raises(ValueError, match="at least 1"):
+        bench_concurrency.run_batches("http://x", batches=0, width=2,
+                                      prompt="hi", max_tokens=8)
+    with pytest.raises(ValueError, match="at least 1"):
+        bench_concurrency.run_batches("http://x", batches=1, width=0,
+                                      prompt="hi", max_tokens=8)
