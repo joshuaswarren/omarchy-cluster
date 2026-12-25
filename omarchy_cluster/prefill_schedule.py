@@ -50,8 +50,9 @@ def prefill_chunk(env=None):
 
 def chunk_sizes(prompt, chunk=DEFAULT_CHUNK):
     """The token count of each chunk of a `prompt`-token prompt: full chunks, then a short last one."""
-    if prompt < 1 or chunk < 1:
-        raise ValueError("prompt and chunk need at least one token, got prompt=%r chunk=%r" % (prompt, chunk))
+    if not isinstance(prompt, int) or not isinstance(chunk, int) or prompt < 1 or chunk < 1:
+        raise ValueError("prompt and chunk need a whole token count of at least one, got prompt=%r chunk=%r"
+                         % (prompt, chunk))
     return [min(chunk, prompt - o) for o in range(0, prompt, chunk)]
 
 
@@ -151,8 +152,9 @@ def fit_chunk_overhead(stage_s, prompt, observations, hop_s=0.0, hop_token_s=0.0
     smallest stage's whole time) and sets `clamped`. A one-pass wall (chunk >= prompt) is refused: it is the sum of
     the stage reports whatever o is, so it cannot tell the fixed cost from the rest. A hop left out of the costs is
     booked as overhead, so give the hops you know."""
-    if not stage_s or min(stage_s) < 0 or prompt < 1 or not observations:
-        raise ValueError("need stages, a positive prompt and at least one observation")
+    if not stage_s or min(stage_s) < 0 or not all(map(math.isfinite, stage_s)) \
+            or prompt < 1 or not observations:
+        raise ValueError("need finite non-negative stages, a positive prompt and at least one observation")
     costs = {"hop_s": hop_s, "hop_token_s": hop_token_s, "closing_hop_s": closing_hop_s}
     fits, clamped = [], False
     for chunk, wall in observations:
