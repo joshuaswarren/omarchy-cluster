@@ -567,15 +567,21 @@ def order_ring_by_links(names, links, anchor=None, keep_last=None, anchor_at_end
     Python 3.11 and another on 3.13.
     The pinned ends never move, as in `order_by_links`: `anchor` first (the streamed plan's
     decode tail, rank 0) or last under `anchor_at_end` (the pipeline's decode tail), and
-    `keep_last` (the embedding rank) last. An order that needs an unmeasured hop ranks below
-    every measured one, so a graph that cannot close the ring still yields its best order and
-    the caller rejects it when `pinned_route(links, order[-1], order[0])` is None."""
-    ends = [n for n in (anchor, keep_last) if n]
+    `keep_last` (the embedding rank) last. Conflicting endpoint pins are refused. An order that
+    needs an unmeasured hop ranks below every measured one, so a graph that cannot close the
+    ring still yields its best order and the caller rejects it when
+    `pinned_route(links, order[-1], order[0])` is None."""
+    if anchor and keep_last:
+        if anchor_at_end and anchor != keep_last:
+            raise ValueError("anchor_at_end and keep_last pin different nodes last")
+        if not anchor_at_end and anchor == keep_last:
+            raise ValueError("anchor and keep_last pin the same node first and last")
+    fixed_first = None if anchor_at_end else anchor
+    fixed_last = keep_last or (anchor if anchor_at_end else None)
+    ends = {n for n in (fixed_first, fixed_last) if n}
     middle = [n for n in names if n not in ends]
     if len(middle) > MAX_RING_ORDER_NAMES - len(ends):
         return list(names)
-    fixed_first = None if anchor_at_end else anchor
-    fixed_last = keep_last or (anchor if anchor_at_end else None)
     rates = {}
 
     def rate(a, b):

@@ -167,6 +167,13 @@ class TestMelonDmaVersion:
         state, message = melon_pair._extension(pair_file, self.extension_line("0.605.2"))
         assert state == melon_pair.FAIL and "0.606" in message
 
+    @pytest.mark.parametrize("unknown", ["build 606", "606", "0.606-preview1"])
+    def test_an_unrecognized_version_cannot_qualify_for_a_larger_mtu(self, unknown):
+        state, message = melon_pair._extension(studio_spark(path_mtu=2048), self.extension_line(unknown))
+        assert state == melon_pair.FAIL
+        assert "cannot read the driver version" in message and "needs 0.606 or later" in message
+        assert melon_pair._extension(studio_spark(path_mtu=1024), self.extension_line(unknown))[0] == melon_pair.OK
+
     def test_1024_runs_on_an_older_driver(self):
         pair_file = studio_spark(path_mtu=1024)
         assert melon_pair._extension(pair_file, self.extension_line("0.512"))[0] == melon_pair.OK
