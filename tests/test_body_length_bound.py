@@ -39,6 +39,21 @@ def test_declared_length_outside_the_bound_is_refused_before_reading(module, cls
     handler.rfile.read.assert_not_called()
 
 
+@pytest.mark.parametrize("path", ["/v1/roce-listen", "/v1/roce-recv"])
+@pytest.mark.parametrize("length", ["-1", "-4294967296", "33554433", "99999999999"])
+def test_agent_body_reads_keep_the_same_bound(path, length):
+    from omarchy_cluster import agent
+    handler = object.__new__(agent.Handler)
+    handler.path = path
+    handler.headers = {"Content-Length": length, "X-Cluster-Token": "t"}
+    handler.rfile = Mock()
+    handler._json = Mock()
+    handler._authed = lambda: True
+    handler.do_POST()
+    assert handler._json.call_args.args[0] == 400
+    handler.rfile.read.assert_not_called()
+
+
 def test_hub_heartbeat_keeps_its_own_tighter_bound():
     handler = hub.Handler.__new__(hub.Handler)
     handler.path = "/v1/heartbeat"

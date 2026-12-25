@@ -769,6 +769,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
+        if not 0 <= n <= 32 * 1024 * 1024:
+            raise ValueError("request body length must be between 0 and 33554432 bytes")
         if not n:
             return {}
         return json.loads(self.rfile.read(n) or b"{}")
