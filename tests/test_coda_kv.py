@@ -546,6 +546,14 @@ def test_pipeline_rejects_non_finite_or_negative_layer_times():
             pipeline_makespan(f, c, m)
 
 
+@pytest.mark.parametrize("buffers", [0, -2])
+def test_pipeline_rejects_no_prefetch_buffer(buffers):
+    # buffers=0 never starts a fetch: fetch_done stays 0 and the makespan
+    # silently drops the whole link time.
+    with pytest.raises(ValueError):
+        pipeline_makespan([1.0], [1.0], buffers=buffers)
+
+
 # -- random workload: the books always balance -------------------------------
 
 @pytest.mark.parametrize("seed", range(40))
