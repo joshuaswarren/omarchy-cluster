@@ -428,6 +428,16 @@ def run_bench(link, sizes=DEFAULT_SIZES, legs=LEGS, iters=200, rounds=3, warmup=
     ``min_cable_bytes=0`` so that link-cable measures the cable at every size.
     ``bye=False`` leaves the peer serving, for a caller with more to ask."""
     legs, sizes, gaps_us = tuple(legs), tuple(sizes), tuple(gaps_us)
+    # a zero size divides at the iters budget (budget_bytes // size) and a
+    # negative one allocates a negative buffer: refuse both by name at the
+    # door, before a link is opened or a budget is planned
+    bad = [s for s in sizes if s < 1]
+    if bad:
+        raise ValueError("message sizes must be at least 1 byte (got %s)"
+                         % ", ".join(str(s) for s in bad))
+    if any(g < 0 for g in gaps_us):
+        raise ValueError("inter-message gaps must not be negative (got %s)"
+                         % ", ".join(str(g) for g in gaps_us if g < 0))
     for leg in legs:
         if leg not in LEGS:
             raise ValueError("unknown leg %r; the legs are %s" % (leg, ", ".join(LEGS)))
@@ -669,6 +679,12 @@ def main(argv=None):
     chunk = o.chunk_kib << 10
     if chunk % tbx.FRAME_SIZE or not 0 < chunk <= tbx.MAX_CHUNK:
         p.error("--chunk-kib is a multiple of 4 from 4 to %d" % (tbx.MAX_CHUNK >> 10))
+    if any(s < 1 for s in o.sizes):
+        p.error("--sizes must be positive byte counts (got %s)"
+                % ",".join(str(s) for s in o.sizes if s < 1))
+    if any(g < 0 for g in o.gaps_us):
+        p.error("--gaps-us must not be negative (got %s)"
+                % ",".join(str(g) for g in o.gaps_us if g < 0))
     key, cpu = token.read(), pin_cpu(o.cpu)
     if not key:
         raise SystemExit("no cluster token in ~/.config/omarchy-cluster/token: both nodes need the same one")

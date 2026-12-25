@@ -378,3 +378,18 @@ def test_serve_and_run_over_loopback_tcp_write_a_report(tmp_path, monkeypatch, c
     assert {c["leg"] for c in report["cells"]} == {"tcp-raw", "link-tcp"}
     assert {x["reason"] for x in report["skipped"]} == {"the cable is not in use: no local tb_xdma device"}
     assert "link: tcp (no local tb_xdma device)" in capsys.readouterr().out
+
+
+def test_a_zero_or_negative_size_is_refused_before_the_budget_math():
+    # sizes ride the shared _numbers parser (int(x, 0)), so "--sizes 0" and
+    # negative counts parse fine and used to crash later: budget_bytes // 0
+    # at the iters plan, bytearray(negative) in the leg. The door now names
+    # them before a link is opened or a budget is planned.
+    da, db = tbxdma_sim.sim_cable()
+    served = Served(da, db)
+    with pytest.raises(ValueError, match="at least 1 byte"):
+        bench.run_bench(served.link, sizes=(64, 0), iters=4, rounds=2, warmup=1)
+    with pytest.raises(ValueError, match="at least 1 byte"):
+        bench.run_bench(served.link, sizes=(64, -4096), iters=4, rounds=2, warmup=1)
+    with pytest.raises(ValueError, match="must not be negative"):
+        bench.run_bench(served.link, sizes=(64,), gaps_us=(0, -5), iters=4, rounds=2, warmup=1)
