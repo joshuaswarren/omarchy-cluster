@@ -139,7 +139,7 @@ def test_a_non_positive_cold_cap_is_clamped_to_one_cache_slot(tmp_path, cap, mon
                             for fc in ("fc1", "fc2")},
                            stream_cold=True) == 2
     for fc in ("fc1", "fc2"):
-        assert getattr(cold, fc).cold_cache.capacity == 1
+        assert getattr(cold, fc)._cold_cache.capacity == 1
     x, inds = routed(3)
     assert mx.array_equal(cold(x, inds), reference(cold_fc, hot, x, inds)).item()
 
