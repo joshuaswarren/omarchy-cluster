@@ -47,3 +47,12 @@ def test_route_facts_survive_a_garbled_lat_out():
     assert facts.get("roce") is True
     assert facts["latency_us"] is None
     assert facts["path_mtu"] == probe._IB_MTU_BYTES.get(4)
+
+
+def test_an_absurdly_long_number_degrades_to_none():
+    # _NUM's strict shape still admits a digit run that overflows float():
+    # 400 digits parse to inf -- ops_s then dies in int(inf), latency stores
+    # a lie of inf microseconds. Both degrade instead of reporting it.
+    too_long = "9" * 400
+    assert probe.parse_mlx_lat_out(f"ops/s {too_long}")["ops_s"] is None
+    assert probe.parse_mlx_lat_out(f"typical {too_long} us")["latency_us"] is None
