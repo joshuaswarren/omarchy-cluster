@@ -199,3 +199,18 @@ def test_measure_route_degrades_on_malformed_tool_output(monkeypatch):
                         roce_probe=lambda r: (DEVINFO, "ops/s 1.2.3"))
     assert route["latency_us"] is None
     assert route["path_mtu"] == 1024
+
+
+def test_parse_mlx_lat_huge_digit_run_degrades_to_none():
+    # A 400-digit number parses to inf on every runner; on main that inf
+    # reached int() (OverflowError) and the latency field verbatim, while
+    # the finite gate here must answer None for both fields.
+    lat = "ops/s " + "9" * 400 + " typical " + "8" * 400 + " us"
+    out = probe.parse_mlx_lat_out(lat)
+    assert out["ops_s"] is None
+    assert out["latency_us"] is None
+    assert out["gbps"] is None
+    # and the non-degenerate neighbours around it still parse
+    out = probe.parse_mlx_lat_out("ops/s 12 typical 8.5 us")
+    assert out["ops_s"] == 12
+    assert out["latency_us"] == 8.5
