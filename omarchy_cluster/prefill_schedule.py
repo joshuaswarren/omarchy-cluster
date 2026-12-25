@@ -60,8 +60,10 @@ def simulate(stage_s, prompt, chunk=DEFAULT_CHUNK, hop_s=0.0, hop_token_s=0.0, c
     """Schedule `prompt` tokens in chunks of `chunk` across stages that each take `stage_s[i]` seconds for the
     whole prompt. Returns the makespan to the first token, the idle share of stage-time (`bubble`), the chunk
     count and every (stage, chunk) event with its start and end."""
-    if not stage_s or min(stage_s) < 0 or min(hop_s, hop_token_s, chunk_overhead_s, closing_hop_s) < 0:
-        raise ValueError("need at least one stage and no negative time")
+    times = list(stage_s or ()) + [hop_s, hop_token_s, chunk_overhead_s, closing_hop_s]
+    if not stage_s or any(not isinstance(v, (int, float)) or isinstance(v, bool)
+                          or not math.isfinite(v) or v < 0 for v in times):
+        raise ValueError("need at least one stage and a finite, non-negative time")
     sizes = chunk_sizes(prompt, chunk)
     free = [0.0] * len(stage_s)  # when each stage finishes its last chunk
     events = []
