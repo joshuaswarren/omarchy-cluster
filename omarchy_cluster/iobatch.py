@@ -152,11 +152,11 @@ class IoRing:
     """One io_uring and the reads queued on it. Thread-safe: one lock covers the ring and its bookkeeping."""
 
     def __init__(self, depth=DEPTH, chunk=CHUNK, direct=True, pool_bytes=POOL_BYTES, fixed_bytes=POOL_BYTES):
+        if chunk < 1 or chunk % ALIGN:
+            raise ValueError("chunk must be a positive multiple of %d" % ALIGN)
         lib = _lib()
         if lib is None:
             raise OSError("liburing-ffi is not installed")
-        if chunk % ALIGN:
-            raise ValueError("chunk must be a multiple of %d" % ALIGN)
         self.depth, self.chunk, self.direct, self.pool_bytes = depth, chunk, direct, pool_bytes
         self.fixed_bytes, self.registered_bytes = fixed_bytes, 0
         self._lib = lib
