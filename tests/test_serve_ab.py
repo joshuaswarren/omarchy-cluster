@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 
+import pytest
+
 from omarchy_cluster import serve_ab
 
 
@@ -79,3 +81,18 @@ def test_uname_string_carries_no_nodename():
 def test_machine_info_has_uname():
     info = serve_ab.machine_info()
     assert "uname" in info and isinstance(info["uname"], str)
+
+
+def test_main_refuses_zero_or_negative_rounds(tmp_path):
+    # A run of zero rounds still wrote a schema-valid receipt with no
+    # measured runs (then crashed on the empty medians): refuse it at
+    # parse, before any llama-server is probed.
+    for rounds in ("0", "-2"):
+        out = tmp_path / ("receipt-%s.json" % rounds)
+        with pytest.raises(SystemExit):
+            serve_ab.main([
+                "--label", "arm", "--device", "vulkan",
+                "--llama-server", "/nonexistent/llama-server",
+                "--out", str(out), "--rounds", rounds,
+            ])
+        assert not out.exists()
