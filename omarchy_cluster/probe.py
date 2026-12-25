@@ -32,9 +32,12 @@ def _is_tailscale(ip):
 
 def iface_ips(node_facts):
     out = []
-    for ifc in (node_facts or {}).get("interfaces", []):
-        for a in ifc.get("ips", []):
-            out.append((ifc, a["ip"]))
+    interfaces = node_facts.get("interfaces") if isinstance(node_facts, dict) else None
+    for ifc in interfaces if isinstance(interfaces, list) else ():
+        ips = ifc.get("ips") if isinstance(ifc, dict) else None
+        for a in ips if isinstance(ips, list) else ():
+            if isinstance(a, dict) and isinstance(a.get("ip"), str):
+                out.append((ifc, a["ip"]))
     return out
 
 
@@ -52,10 +55,12 @@ def _on_cable_to(ifc, bus, other_ids):
 
 def _network_of(ifc, ip):
     """The network this address of the interface is in, or None when the agent gives no prefix (or 0) for it."""
-    prefix = next((a.get("prefix") for a in ifc.get("ips", []) if a.get("ip") == ip), None)
+    ips = ifc.get("ips")
+    prefix = next((a.get("prefix") for a in ips if isinstance(a, dict) and a.get("ip") == ip), None) \
+        if isinstance(ips, list) else None
     try:
         return ipaddress.ip_network("%s/%d" % (ip, int(prefix)), strict=False) if prefix else None
-    except ValueError:
+    except (ValueError, TypeError):
         return None
 
 
@@ -104,6 +109,8 @@ def candidate_routes(a, b):
     program that binds none, as an engine does, gets no connection
     (receipts/2026-12-23-mixed-address-routes); and it goes when either link does."""
     from . import tbxdma_transport as tbx
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return []  # malformed node facts name no interfaces and no routes
     bus_a, bus_b = tbx.bus_of(a), tbx.bus_of(b)
     ids_a, ids_b = (bus_a or {}).get("local_uuids") or [], (bus_b or {}).get("local_uuids") or []
     routes = []
@@ -121,9 +128,9 @@ def candidate_routes(a, b):
             ts = _is_tailscale(ipa) or _is_tailscale(ipb)
             roce = bool(ifa.get("rdma") and ifb.get("rdma"))
             route = {
-                "a_node": a["name"], "b_node": b["name"],
-                "a_iface": ifa["name"], "a_ip": ipa,
-                "b_iface": ifb["name"], "b_ip": ipb,
+                "a_node": a.get("name"), "b_node": b.get("name"),
+                "a_iface": ifa.get("name"), "a_ip": ipa,
+                "b_iface": ifb.get("name"), "b_ip": ipb,
                 "media": "tailscale" if ts else ("wifi" if wireless else "wired"),
                 "eligible_for_decode": not (wireless or ts or elsewhere or two_links),
                 "thunderbolt": bool(ifa.get("thunderbolt") and ifb.get("thunderbolt")) and not elsewhere,
@@ -170,19 +177,27 @@ def parse_ibv_port(devinfo_out):
     return {"active": True, "path_mtu": mtu}
 
 
+# A number the tool could print: digits with at most one decimal point, and
+# not the head of a longer dotted run - "1.2.3" must match nothing rather
+# than raise in float() or parse a wrong "1.2".
+_NUM = r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?)(?![0-9.])"
+
+
 def parse_mlx_lat_out(lat_out):
     """mlx_lat output -> {"latency_us", "gbps", "ops_s"} from its latency and
     goodput lines. The two numbers are matched independently: the tool's own
     print order is "ops/s" first with no comma, prose writes it the other
-    way - neither order nor separator is assumed."""
+    way - neither order nor separator is assumed. A field whose number is
+    not in that shape stays None: these facts are optional, a malformed
+    line is no reason to refuse the whole measurement."""
     out = {"latency_us": None, "gbps": None, "ops_s": None}
-    m = re.search(r"typical\s+([0-9.]+)", lat_out or "")
+    m = re.search(r"typical\s+" + _NUM, lat_out or "")
     if m:
         out["latency_us"] = float(m.group(1))
-    m = re.search(r"([0-9.]+)\s*Gbit/s", lat_out or "")
+    m = re.search(_NUM + r"\s*Gbit/s", lat_out or "")
     if m:
         out["gbps"] = float(m.group(1))
-    m = re.search(r"ops/s\s+([0-9.]+)|([0-9.]+)\s*ops/s", lat_out or "")
+    m = re.search(r"ops/s\s+" + _NUM + "|" + _NUM + r"\s*ops/s", lat_out or "")
     if m:
         out["ops_s"] = int(float(m.group(1) or m.group(2)))
     return out
