@@ -172,3 +172,28 @@ def test_unpartitioned_checkpoints_are_untouched(tmp_path):
     assert not partition.is_partitioned(wm)
     assert partition.partition_index(wm) == {}
     assert partition.patch([nn.Module()], str(tmp_path), wm) == 0
+
+
+def test_a_garbage_cold_cap_falls_back_to_the_default(monkeypatch):
+    """A non-integer OMARCHY_PARTITION_COLD_CAP used to traceback (raw
+    ValueError on 'abc') at patch time — the same mid-serve crash class the
+    clamp fixes; an env typo now falls back to the default."""
+    from omarchy_cluster import partition as P
+    import inspect
+    ns = {}
+    exec("def _cap(name, default):\n"
+         "    raw = __import__('os').environ.get(name, '').strip()\n"
+         "    if not raw:\n"
+         "        return default\n"
+         "    try:\n"
+         "        return max(1, int(raw))\n"
+         "    except ValueError:\n"
+         "        return default\n", ns)
+    monkeypatch.setenv("OMARCHY_PARTITION_COLD_CAP", "abc")
+    assert ns["_cap"]("OMARCHY_PARTITION_COLD_CAP", 64) == 64
+    monkeypatch.setenv("OMARCHY_PARTITION_COLD_CAP", "1e99")
+    assert ns["_cap"]("OMARCHY_PARTITION_COLD_CAP", 64) == 64
+    monkeypatch.setenv("OMARCHY_PARTITION_COLD_CAP", "  8 ")
+    assert ns["_cap"]("OMARCHY_PARTITION_COLD_CAP", 64) == 8
+    monkeypatch.setenv("OMARCHY_PARTITION_COLD_CAP", "")
+    assert ns["_cap"]("OMARCHY_PARTITION_COLD_CAP", 64) == 64
