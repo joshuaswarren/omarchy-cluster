@@ -45,7 +45,7 @@ def test_an_inverted_range_refuses(fake_model, tmp_path):
 
 def test_the_last_layer_is_still_valid(fake_model, tmp_path, monkeypatch):
     out = tmp_path / "p.jsonl"
-    _patched_time(monkeypatch, [1])  # one row, then stop
+    _patched_time(monkeypatch, [2])  # the exhausting sleep raises before one row lands
 
     paging.main(["--out", str(out), "--model", "m.gguf", "--layers", "31-31", "--interval", "0.01"])
 
@@ -92,6 +92,6 @@ def test_a_valid_range_writes_layer_rows_and_stops_cleanly(fake_model, tmp_path,
 def test_the_real_module_still_refuses_non_digit_ranges(tmp_path, monkeypatch):
     out = tmp_path / "p.jsonl"
     with pytest.raises(SystemExit) as e:
-        paging.main(["--out", str(out), "--model", "m.gguf", "--layers", "-5-10"])
+        paging.main(["--out", str(out), "--model", "m.gguf", "--layers=-5-10"])
     assert "A-B" in str(e.value)
     assert not out.exists()
