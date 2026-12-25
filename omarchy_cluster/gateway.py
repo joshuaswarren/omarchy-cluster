@@ -429,6 +429,8 @@ class Gateway(BaseHTTPRequestHandler):
                             body = json.dumps({"id": "chatcmpl-omarchy-%d" % now, "created": now,
                                                "model": req.get("model", "omarchy-cluster"),
                                                "object": "chat.completion.chunk",
+                                               "choices": [{"index": 0, "delta": {},
+                                                            "finish_reason": item.get("finish_reason", "stop")}],
                                                "usage": {"prompt_tokens": item.get("prompt_tokens", 0),
                                                          "completion_tokens": item.get("completion_tokens", 0)},
                                                "timings": {"prefill_ms": item.get("prefill_ms"),
