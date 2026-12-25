@@ -146,6 +146,53 @@ def test_credit_batch_acks(tmp_path):
     assert len(ack_posts) == -(-chunks // roce_transport.RING_CREDIT_BATCH)
 
 
+def test_recv_step_refuses_a_total_that_changes_mid_transfer():
+    """The ring receive pins the transfer's chunk count on its first frame
+    for the same reason recv_file does: the header sits outside the payload
+    CRC, so a frame can announce a different total than the one that opened
+    the transfer. A shrunken total would shrink the wire's chunk count in
+    WireGroup._recv_into and end the receive early with the file truncated
+    - a sender always frames every chunk of a transfer with the same
+    total, so the second frame is refused."""
+    _a, b, _la, lb = _pair_links(ring=True)
+    lb._recv_begin()
+    got = []
+    deadline = time.monotonic() + 5.0
+
+    def sink(payload, seq):
+        got.append((seq, payload))
+
+    b.write_local(0, roce_transport.frame_chunk(b"chunk-0", 0, 3))
+    b.write_local(lb._w_flag_off(0), struct.pack("<I", 1))
+    assert lb._recv_step(sink, deadline) == 3
+    b.write_local(roce_transport.RING_SLOT_BYTES,
+                  roce_transport.frame_chunk(b"chunk-1", 1, 2))
+    b.write_local(lb._w_flag_off(1), struct.pack("<I", 2))
+    with pytest.raises(ValueError, match="declares"):
+        lb._recv_step(sink, deadline)
+    assert got == [(0, b"chunk-0")]
+
+
+def test_wiregroup_recv_refuses_wires_that_disagree_on_total(tmp_path):
+    """A wire whose frames are each self-consistent still disagrees with
+    its peers when they name different totals: _recv_step's per-wire pin
+    passes it, while the group derives every wire's chunk share from the
+    first wire's count. One transfer has one chunk count - the sender
+    stamps it on every frame of every wire - so a disagreement is
+    refused rather than scheduled into an early or stalled receive."""
+    _la, lb = _wire_pair_set(2)
+    gb = roce_ring.WireGroup(lb)
+    for link in lb:
+        link._recv_begin()
+        link._w_armed = True
+    for k, (seq, total) in enumerate(((0, 3), (1, 5))):
+        lb[k].shim.write_local(
+            0, roce_transport.frame_chunk(b"wire-%d" % k, seq, total))
+        lb[k].shim.write_local(lb[k]._w_flag_off(0), struct.pack("<I", 1))
+    with pytest.raises(ValueError, match="different transfer chunk counts"):
+        gb.recv_file(str(tmp_path / "out.bin"), 30.0)
+
+
 def test_legacy_pair_stays_stop_and_wait(tmp_path):
     src = _make_file(tmp_path, "slot.bin", 3 * (1 << 20) // 2)
     dst = tmp_path / "out.bin"
