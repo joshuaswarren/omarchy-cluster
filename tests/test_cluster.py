@@ -360,3 +360,56 @@ def test_candidate_routes_without_names_still_routes():
     routes = probe.candidate_routes(a, b)
     assert len(routes) == 1
     assert routes[0]["a_node"] is None and routes[0]["a_iface"] is None
+
+
+@pytest.fixture
+def discovery_env(tmp_path, monkeypatch):
+    """discovery with empty trust files, a controlled browse, and a scripted facts answer."""
+    from omarchy_cluster import discover
+    monkeypatch.setattr(discover.platform, "node", lambda: "test-host")
+    monkeypatch.setattr(discover, "HOSTFILE", str(tmp_path / "hosts"))
+    monkeypatch.setattr(discover, "JOINED", str(tmp_path / "joined"))
+    monkeypatch.setattr(discover, "browse", lambda timeout: {})
+    answers = {}
+    monkeypatch.setattr(discover, "fetch_facts",
+                        lambda ip, port, **kw: answers.get(port, {"interfaces": []}))
+    return discover, answers
+
+
+def test_discovery_survives_malformed_interface_shapes(discovery_env):
+    """A node serving interface records in the wrong shape degrades to no usable
+    interfaces on that node; it does not end discovery for every node."""
+    discover, answers = discovery_env
+    answers[discover.DEFAULT_PORT] = {
+        "interfaces": ["en0", {"name": "en1", "ips": ["10.0.0.9", {"ip": 7},
+                                                      {"prefix": 24}]},
+                       {"ips": 9}]}
+    node = discover.discover_nodes(mdns_timeout=0, hostfile=discover.HOSTFILE)["test-host"]
+    assert node["facts"] is not None and node["error"] is None
+
+
+def test_discovery_refuses_facts_that_are_no_object(discovery_env):
+    discover, answers = discovery_env
+    answers[discover.DEFAULT_PORT] = ["not", "a", "facts", "object"]
+    node = discover.discover_nodes(mdns_timeout=0, hostfile=discover.HOSTFILE)["test-host"]
+    assert node["facts"] is None and "no JSON object" in node["error"]
+
+
+def test_one_bad_node_does_not_hide_a_good_one(discovery_env, tmp_path):
+    discover, answers = discovery_env
+    (tmp_path / "hosts").write_text("bad=127.0.0.1:8026\ngood=127.0.0.1:8027\n")
+    answers[8026] = {"interfaces": "nope"}
+    answers[8027] = {"interfaces": [{"name": "en0", "speed_mbps": 10000,
+                                     "ips": [{"ip": "127.0.0.1", "prefix": 8}]}]}
+    nodes = discover.discover_nodes(mdns_timeout=0, hostfile=discover.HOSTFILE)
+    assert nodes["good"]["facts"]["interfaces"][0]["name"] == "en0"
+    assert nodes["bad"]["error"] is None  # its facts answered; the malformed parts just read as absent
+
+
+def test_a_non_numeric_speed_is_not_ranked(discovery_env, tmp_path):
+    discover, answers = discovery_env
+    (tmp_path / "hosts").write_text("peer=127.0.0.1:8027\n")
+    answers[8027] = {"interfaces": [{"name": "en0", "speed_mbps": "fast",
+                                     "ips": [{"ip": "127.0.0.1", "prefix": 8}]}]}
+    node = discover.discover_nodes(hostfile=discover.HOSTFILE)["peer"]
+    assert node["ip"] == "127.0.0.1" and node["facts"] is not None

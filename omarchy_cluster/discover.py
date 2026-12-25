@@ -144,6 +144,25 @@ def _trusted_port(node, ip, joined):
     return None
 
 
+def _interfaces(facts):
+    """A fetched node's (interface, [address strings]) pairs, taken only where they have
+    the shape the speed/interface picks read. `fetch_facts` hands another machine's JSON
+    over as it came — the contract link_discovery._clean states holds here too: a
+    malformed interface or address record leaves the node with no usable interfaces,
+    not a crash that ends discovery for every node."""
+    if not isinstance(facts, dict):
+        return []
+    raw = facts.get("interfaces")
+    return [(ifc, [a["ip"] for a in (ifc.get("ips") if isinstance(ifc.get("ips"), list) else ())
+                   if isinstance(a, dict) and isinstance(a.get("ip"), str)])
+            for ifc in (raw if isinstance(raw, list) else ()) if isinstance(ifc, dict)]
+
+
+def _speed_of(ifc):
+    s = ifc.get("speed_mbps")
+    return s if isinstance(s, (int, float)) and not isinstance(s, bool) and s == s else 0
+
+
 def merge_discovered(found, overrides):
     """Hostfile wins per name; unknown hostfile names are added. A hostfile entry is `name=host[:port]`;
     its port replaces the advertised one."""
@@ -226,8 +245,10 @@ def discover_nodes(mdns_timeout=4.0, hostfile=HOSTFILE):
             except Exception as e:  # noqa: BLE001 - remember last failure per node
                 node["error"] = "%s: %s" % (type(e).__name__, e)
                 continue
-            speeds = [ifc.get("speed_mbps") or 0 for ifc in facts.get("interfaces", [])
-                      if ip in [a["ip"] for a in ifc.get("ips", [])]]
+            if not isinstance(facts, dict):
+                node["error"] = "the agent's facts are no JSON object"
+                continue
+            speeds = [_speed_of(ifc) for ifc, addrs in _interfaces(facts) if ip in addrs]
             score = max(speeds) if speeds else 0
             if best is None or score > best[0]:
                 best = (score, ip, facts)
@@ -237,9 +258,9 @@ def discover_nodes(mdns_timeout=4.0, hostfile=HOSTFILE):
             node["facts"] = best[2]
             # Control plane rides the fastest interface that also answers.
             ranked = sorted(
-                ((ifc.get("speed_mbps") or 0, not ifc.get("wireless"), a["ip"])
-                 for ifc in best[2].get("interfaces", []) for a in ifc.get("ips", [])
-                 if not a["ip"].startswith("169.254.")),
+                ((_speed_of(ifc), not ifc.get("wireless"), ip)
+                 for ifc, addrs in _interfaces(best[2]) for ip in addrs
+                 if not ip.startswith("169.254.")),
                 reverse=True)
             for speed, _, ip in ranked:
                 if speed <= best[0] and ip in (node.get("ips") or []):
