@@ -146,11 +146,23 @@ class WireGroup:
                 for k, link in enumerate(self.links):
                     if counts is not None and link._w_expect >= counts[k]:
                         continue  # this wire's share is fully consumed
-                    if link._recv_step(sink, deadline, abort,
-                                       local_total=(counts[k]
-                                                    if counts else None)) \
-                            is not None:
+                    t = link._recv_step(sink, deadline, abort,
+                                        local_total=(counts[k]
+                                                     if counts else None))
+                    if t is not None:
                         stepped = True
+                        # every frame of the transfer carries the file's one
+                        # chunk count; _recv_step keeps each wire consistent
+                        # with itself, but the group also derives the whole
+                        # file's counts from the first wire that spoke - a
+                        # wire declaring a different total is not this
+                        # transfer, else its share would be short-counted and
+                        # the truncated file could pass as complete
+                        if total is not None and t != total:
+                            raise ValueError(
+                                "wire %d declares a %d-chunk transfer inside"
+                                " a %d-chunk one" % (k, t, total))
+                        total = t
                 if counts is not None:
                     for k, link in enumerate(self.links):
                         # a chunk consumed while total was still unknown may

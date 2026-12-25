@@ -463,6 +463,27 @@ def test_wiregroup_recv_refuses_a_total_change_mid_transfer(tmp_path):
         gb.recv_file(str(tmp_path / "out.bin"), 30.0)
 
 
+def test_wiregroup_recv_refuses_wires_that_disagree_on_total(tmp_path):
+    """The per-wire pin in _recv_step keeps each wire consistent with its own
+    earlier frames - but two wires can disagree with EACH OTHER while both
+    stay self-consistent: wire 0's frames all declare a 4-chunk transfer
+    while wire 1's all declare 8. The group derives the file's chunk counts
+    from the first wire that spoke, so the disagreeing wire's share would be
+    short-counted and a truncated file pass as complete. Either order must
+    be refused."""
+    _la, lb = _wire_pair_set(2)
+    gb = roce_ring.WireGroup(lb)
+    for link in lb:
+        link._recv_begin()
+        link._w_armed = True
+    lb[0].shim.write_local(0, roce_transport.frame_chunk(b"w0", 0, 4))
+    lb[0].shim.write_local(lb[0]._w_flag_off(0), struct.pack("<I", 1))
+    lb[1].shim.write_local(0, roce_transport.frame_chunk(b"w1", 1, 8))
+    lb[1].shim.write_local(lb[1]._w_flag_off(0), struct.pack("<I", 1))
+    with pytest.raises(ValueError, match="transfer"):
+        gb.recv_file(str(tmp_path / "out.bin"), 30.0)
+
+
 def test_an_empty_file_is_one_zero_length_frame(tmp_path):
     """A zero-byte file must still cross the ring as one empty frame, so the
     receiver's count is satisfied instead of hanging on a silent sender."""
