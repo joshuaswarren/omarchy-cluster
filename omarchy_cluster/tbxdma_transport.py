@@ -914,7 +914,7 @@ def bus_facts(sys_tb=SYS_TB, sys_class=SYS_CLASS, dev_dir=DEV_DIR):
 
 def bus_of(facts):
     """A node's reported bus with every field the shape it should have, or None when it reports none."""
-    bus = (facts or {}).get("thunderbolt")
+    bus = facts.get("thunderbolt") if isinstance(facts, dict) else None
     if not isinstance(bus, dict):
         return None
     def listed(key):
