@@ -241,6 +241,20 @@ def test_bench_roce_stage_has_no_undefined_names():
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+def test_route_head_group_unmeasured_or_bogus_latency_counts_neutral():
+    # probe rows keep latency None until measured: the map must not crash,
+    # and a NaN/negative entry must not win or lose the whole ring.
+    peers = ["a", "b"]
+    for bad in (None, float("nan"), -1.0, "x"):
+        lat = {"a": bad, "b": 100.0}
+        keys = ["hg-%d" % i for i in range(4000)]
+        wins = sum(1 for k in keys
+                   if route_head_group(k, peers, lat) == "b")
+        # b at 100us vs a at neutral 250us is a 2.5x score ratio, which
+        # splits ~80/20 toward b (uniform rendezvous weights).
+        assert 0.76 <= wins / len(keys) <= 0.84, (bad, wins)
+
+
 def test_route_head_group_2x_latency_split_is_about_75_25():
     """w71 on #266: score = weight/latency, so a 2x-faster peer wins on
     score 2:1 — for uniform rendezvous weights that is ~75/25, not 'twice
