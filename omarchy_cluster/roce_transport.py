@@ -79,10 +79,15 @@ def shared_mtu_enum(local, peer):
     queue pair cannot take. Each end used to take the peer's figure, which
     crosses them over whenever the two differ (one end at 1024, the other at
     4096, each set to the other's). An end that announced none, or something
-    that is not a number, counts as 1024; a size that is not a RoCE MTU falls
-    back to 1024. Both ends see the same two announcements, so both arrive
+    that is not a number, counts as 1024; a size that is not a RoCE MTU takes
+    the largest enum entry that still fits it (256 when even that is too big).
+    Both ends see the same two announcements, so both arrive
     at the same answer whatever was announced."""
-    return MTU_ENUM.get(min(_announced_mtu(local), _announced_mtu(peer)), 3)
+    smaller = min(_announced_mtu(local), _announced_mtu(peer))
+    fits = [m for m in MTU_ENUM if m <= smaller]
+    # The largest expressible MTU that still fits: a 700-byte announcement
+    # gets 512, not the 1024 a plain table lookup would oversize it to.
+    return MTU_ENUM[max(fits) if fits else min(MTU_ENUM)]
 _PORT = 1
 DTYPE_F32 = 0
 DTYPE_BF16 = 1

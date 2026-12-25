@@ -203,3 +203,9 @@ def test_three_node_ring_can_pin_the_same_last_node_twice():
     order = planner.order_ring_by_links(["head", "a", "b"], LINKS,
                                        anchor="head", keep_last="head", anchor_at_end=True)
     assert order == ["a", "b", "head"]
+
+
+def test_an_empty_node_list_is_returned_not_weighed():
+    """No names is no ring: fail closed with the input, not a crash on the empty hop list."""
+    assert planner.order_ring_by_links([], LINKS) == []
+    assert planner.order_ring_by_links([], {"pairs": []}) == []

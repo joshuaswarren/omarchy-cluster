@@ -594,6 +594,8 @@ def order_ring_by_links(names, links, anchor=None, keep_last=None, anchor_at_end
     best, best_key = None, None
     for perm in itertools.permutations(middle):  # list order: the first of equal orders wins
         order = ([fixed_first] if fixed_first else []) + list(perm) + ([fixed_last] if fixed_last else [])
+        if not order:  # nothing to weigh: the empty call falls to the names-as-given return below
+            continue
         hops = [rate(a, b) for a, b in zip(order, order[1:] + order[:1])]
         key = (min(hops), math.fsum(hops))
         if best is None or key > best_key:

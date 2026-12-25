@@ -29,7 +29,7 @@ SIZE_OF = {v: k for k, v in rt.MTU_ENUM.items()}
 # ---- RoCE path MTU ----
 
 def test_both_ends_of_a_hop_arrive_at_the_same_path_mtu_and_it_is_the_smaller_one():
-    said = MTUS + (None, 0, 1500, 9000, "2048")
+    said = MTUS + (None, 0, 700, 300, 1500, 9000, "2048")
     for a in said:
         for b in said:
             got = rt.shared_mtu_enum(a, b)
