@@ -153,8 +153,7 @@ def fake_backend(quantum, hyper=False):
         next_id = h[..., 0] - 19 + 1  # each executed layer added one
         return 3.0 * (np.arange(8) == next_id[..., None])
 
-    inner = SimpleNamespace(pipeline_rank=0, pipeline_size=1,
-                            pipeline_layers=tuple(map(Layer, range(19))), embed_tokens=embed,
+    inner = SimpleNamespace(layers=tuple(map(Layer, range(19))), embed_tokens=embed,
                             fa_idx=1, ssm_idx=0, norm=lambda h: h, hc=2,
                             first_linear=0, first_attention=1, hyper_connection_mixer=lambda h: h)
     args = SimpleNamespace(tie_word_embeddings=False)
@@ -163,7 +162,7 @@ def fake_backend(quantum, hyper=False):
     mx = SimpleNamespace(array=np.array, tile=np.tile, argmax=np.argmax,
                          logsumexp=lambda x, axis, keepdims: np.log(np.exp(x).sum(axis=axis, keepdims=keepdims)),
                          eval=lambda h, states: fences.append(tuple(states)), get_peak_memory=lambda: 0)
-    caches = lambda m: [Cache() for _ in m.model.pipeline_layers] + ([Cache()] if hyper else [])
+    caches = lambda m: [Cache() for _ in m.model.layers] + ([Cache()] if hyper else [])
     adapter = mp.SlicedPrefill(model, mx, caches, build_mask("attn"), build_mask("conv"), quantum)
     return adapter, calls, fences, masks
 

@@ -79,12 +79,14 @@ class SlicedPrefill:
         self.checkpoint = None
         # A checkpoint belongs to this loaded model instance, not a model name.
         self.identity = object()
-        self.inner = inner = getattr(model, "model", None)
-        head = model
-        if (getattr(inner, "pipeline_size", None) != 1
-                or getattr(inner, "pipeline_rank", None) != 0):
+        # A replica is loaded without PipelineMixin setup. Qwen3.5's outer
+        # multimodal wrapper exposes its text trunk through language_model.
+        head = getattr(model, "language_model", model)
+        self.inner = inner = getattr(head, "model", None)
+        if (inner is None or getattr(inner, "pipeline_size", 1) != 1
+                or getattr(inner, "pipeline_rank", 0) != 0):
             raise ValueError("sliced prefill requires an unsharded hybrid Qwen model")
-        self.layers = tuple(inner.pipeline_layers)
+        self.layers = tuple(inner.layers)
         model_type = getattr(model, "model_type", None)
         self.hyper = model_type == "qwen4_exp"
         if self.hyper:
@@ -95,7 +97,6 @@ class SlicedPrefill:
         elif model_type in ("qwen3_next", "qwen3_5", "qwen3_5_moe"):
             self.fa, self.ssm = inner.fa_idx, inner.ssm_idx
             self.finish = inner.norm
-            head = getattr(model, "language_model", model)
             tied = head.args.tie_word_embeddings
             alternating = tuple(layer.is_linear for layer in self.layers)
         else:
