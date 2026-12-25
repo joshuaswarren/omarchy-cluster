@@ -764,8 +764,8 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(),
     memory, rank 0 (the decode tail, the last layers) first, so the plan is the `serve --nodes --split` order.
 
     Each stage streams from its own copy of its checkpoint files, so its layers are also capped by its model volume
-    (`disk_layers`). A node that cannot hold one streamed layer is left out; `max_stages` keeps that many of the
-    largest nodes and no plan when fewer can serve."""
+    (`disk_layers`). A node that cannot hold one streamed layer is left out; with `max_stages` the planner tries
+    preferred sets of that exact size until one can serve, within its ring search budget."""
     if max_stages is not None and (type(max_stages) is not int or max_stages < 1):
         return {"mode": "none", "reason": "stage count must be a positive integer"}
 
@@ -775,14 +775,30 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(),
                    key=lambda n: (n in no_decode,
                                   -(nodes[n].get("model_volume_read_bps") or DEFAULT_READ_BPS),
                                   -nodes[n]["memory_total_bytes"], n))
-    if max_stages is not None:
-        if len(names) < max_stages:
-            return {"mode": "none", "reason": "no feasible plan: fewer than %d nodes can hold a streamed layer" % max_stages}
-        names = names[:max_stages]
+    if max_stages is not None and len(names) < max_stages:
+        return {"mode": "none", "reason": "no feasible plan: fewer than %d nodes can hold a streamed layer" % max_stages}
     if not names or names[0] in no_decode:
         return {"mode": "none", "reason": "no decode-eligible nodes"}
-    if len(names) < 2:  # one rank loads with mlx_lm.load, which reads every expert; streaming runs in the pipeline split
+    if len(names) < 2 or max_stages == 1:  # single-rank load reads every expert
         return {"mode": "none", "reason": "no feasible plan: streamed experts need at least two nodes"}
+    if max_stages is None:
+        return _plan_stream_ranks(nodes, links, info, ctx_tokens, no_decode, names, exact=False)
+
+    budget = max(1, RING_ORDERS_PER_SIZE // math.factorial(max_stages - 1))
+    preferred_failure = None
+    for group in itertools.islice(itertools.combinations(names, max_stages), budget):
+        if group[0] in no_decode:
+            break
+        candidate = _plan_stream_ranks(nodes, links, info, ctx_tokens, no_decode, list(group), exact=True)
+        if candidate["mode"] != "none":
+            return candidate
+        if preferred_failure is None:
+            preferred_failure = candidate
+    assert preferred_failure is not None  # the first combination includes the eligible head
+    return preferred_failure
+
+
+def _plan_stream_ranks(nodes, links, info, ctx_tokens, no_decode, names, *, exact):
     if info.get("prunes_tables"):  # the last rank alone holds the embedding: the smallest node that holds it and a layer
         embed = info.get("embed_bytes", 0) / 0.9  # charged inside the 90 % budget
         last = next((n for n in reversed(names[1:])
@@ -804,7 +820,7 @@ def plan_stream(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(),
     disk = [disk_layers(nodes[n], info) for n in names]
     caps = [min(m, d) for m, d in zip(memory, disk)]
     short = [n for n, c in zip(names, caps) if c < 1]  # the head or the embedding left it no room for a layer
-    if short and not max_stages and len(names) - len(short) >= 2:
+    if short and not exact and len(names) - len(short) >= 2:
         return plan_stream({n: f for n, f in nodes.items() if n not in short}, links, info, ctx_tokens, no_decode)
     read_bps = [nodes[n].get("model_volume_read_bps") or DEFAULT_READ_BPS for n in names]
     # real telemetry replaces the uniform-routing assumption: measured ms per
