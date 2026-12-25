@@ -168,6 +168,26 @@ def test_percentiles_describe_successful_requests_only(monkeypatch):
     assert receipt["p95_s"] == 0.5
 
 
+def test_baseline_percentiles_follow_the_same_filter(monkeypatch):
+    # the baseline used to sort every request it made: one hung sequential
+    # baseline next to clean batches put a 60.0 p95 beside a 0.5 p95 and the
+    # reader compared two numbers that followed different rules
+    calls = {"n": 0}
+
+    def fake_post(gateway, prompt, max_tokens, token):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return (0, 60.0, 0, 0, "timed out")
+        return (200, 0.5, 8, 10, None)
+
+    monkeypatch.setattr(bench_concurrency, "_post_chat", fake_post)
+    receipt = bench_concurrency.run_batches("http://x", batches=1, width=2,
+                                            prompt="hi", max_tokens=8, sequential=3)
+    assert receipt["baseline_sequential"]["errors"] == 1
+    assert receipt["baseline_sequential"]["p95_s"] == 0.5
+    assert receipt["p95_s"] == 0.5
+
+
 def test_run_batches_refuses_zero_batches_or_width():
     # the library entry point gets the same word the CLI's --batches/--width
     # check gives: zero batches has no verdict (max over an empty list)

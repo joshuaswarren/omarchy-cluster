@@ -98,7 +98,10 @@ def run_batches(gateway, batches, width, prompt, max_tokens, sequential=0, token
     ok_lats = sorted(r[1] for r in rows if not _failed(r))
     tokens = sum(r[2] for r in rows)
     errors = [r for r in rows if _failed(r)]
-    base_lats = sorted(r[1] for r in baseline) if baseline else []
+    # the baseline follows the same rule as the batches: a hung baseline
+    # request is an error property, not a latency sample, and the two
+    # percentiles are only comparable when they share the filter
+    base_lats = sorted(r[1] for r in baseline if not _failed(r)) if baseline else []
 
     def pct(xs, q):
         return xs[min(len(xs) - 1, int(len(xs) * q))] if xs else None
