@@ -105,13 +105,22 @@ def probe(max_gib=256, lib="libvulkan.so.1"):
         pds = (ctypes.c_void_p * n.value)()
         vk.vkEnumeratePhysicalDevices(inst, ctypes.byref(n), pds)
         props = ctypes.create_string_buffer(1024)  # VkPhysicalDeviceProperties is 824 bytes
+        # VkPhysicalDeviceProperties C layout on LP64 (sType 4 B, padding to
+        # the 8-byte-aligned pNext, then the uint32 fields in declaration
+        # order): apiVersion 16, driverVersion 20, vendorID 24, deviceID 28,
+        # deviceType 32, deviceName[256] at 36. Reading deviceType from 16
+        # would test apiVersion against the GPU-type enum and refuse every
+        # real GPU; reading the name from 20 would paste driver/vendor/device
+        # id bytes in front of it.
+        _PROPS_DEVICE_TYPE = slice(32, 36)
+        _PROPS_DEVICE_NAME = slice(36, 36 + 256)
         for pd in pds:
             vk.vkGetPhysicalDeviceProperties(ctypes.c_void_p(pd), props)
-            if int.from_bytes(props.raw[16:20], "little") in _GPU_TYPES:
+            if int.from_bytes(props.raw[_PROPS_DEVICE_TYPE], "little") in _GPU_TYPES:
                 break
         else:
             raise RuntimeError("no Vulkan GPU")
-        name = props.raw[20:276].split(b"\0", 1)[0].decode(errors="replace")
+        name = props.raw[_PROPS_DEVICE_NAME].split(b"\0", 1)[0].decode(errors="replace")
         mp = _MemProps()
         vk.vkGetPhysicalDeviceMemoryProperties(ctypes.c_void_p(pd), ctypes.byref(mp))
         try:
