@@ -92,15 +92,29 @@ _MX_FORMATS = {"mxfp4": (4, 32), "mxfp8": (8, 32), "nvfp4": (4, 16)}
 DEFAULT_READ_BPS = 2e9  # a node's model-volume read rate when its facts do not report one
 
 
+def _pos_num(q, key, default):
+    """``q[key]`` as a positive number, else raise naming the field.
+
+    A config-supplied ``group_size`` of 0 reached the divisors below as a
+    ZeroDivisionError through the whole plan; a non-positive ``bits`` priced
+    routed experts at zero bytes and let placement pick plans that cannot
+    hold the weights."""
+    v = q.get(key, default)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+        raise ValueError(
+            "quantization %s must be a positive number, got %r" % (key, v))
+    return v
+
+
 def bits_per_weight(cfg):
     """Stored bits per routed-expert weight, scales included, from the checkpoint's quantization config."""
     q = cfg.get("quantization") or cfg.get("quantization_config") or {}
     mode = q.get("mode") or q.get("quant_method")
     if mode in _MX_FORMATS:
         bits, group = _MX_FORMATS[mode]
-        return q.get("bits", bits) + 8 / q.get("group_size", group)
+        return _pos_num(q, "bits", bits) + 8 / _pos_num(q, "group_size", group)
     if "bits" in q:
-        return q["bits"] + 32 / q.get("group_size", 64)  # mlx affine: a 16-bit scale and bias per group
+        return _pos_num(q, "bits", None) + 32 / _pos_num(q, "group_size", 64)  # mlx affine: a 16-bit scale and bias per group
     return 16
 
 
