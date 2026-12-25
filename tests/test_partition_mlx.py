@@ -122,6 +122,28 @@ def test_streamed_cold_matches_resident(tmp_path, n_tokens):
     assert mx.array_equal(cold(x, inds), reference(cold_fc, hot, x, inds)).item()
 
 
+@pytest.mark.parametrize("cap", ["0", "-3"])
+def test_a_non_positive_cold_cap_is_clamped_to_one_cache_slot(tmp_path, cap, monkeypatch):
+    """OMARCHY_PARTITION_COLD_CAP <= 0 used to build a zero-capacity ExpertCache, which degenerates to
+    re-reading every cold expert on every pick. The door clamps to 1, and a streamed pick still
+    computes what the resident stack computes at that capacity."""
+    weight_map, cold, hot = partitioned_checkpoint(tmp_path)
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = cold
+    cold_fc = {fc: getattr(cold, fc) for fc in ("fc1", "fc2")}  # before patch swaps them
+    monkeypatch.setenv("OMARCHY_PARTITION_COLD_CAP", cap)
+    assert partition.patch([None, layer], str(tmp_path), weight_map,
+                           {"model.layers.1.mlp.switch_mlp.%s.hot" % fc:
+                            {"group_size": 32, "bits": 3, "mode": "affine"}
+                            for fc in ("fc1", "fc2")},
+                           stream_cold=True) == 2
+    for fc in ("fc1", "fc2"):
+        assert getattr(cold, fc)._cold_cache.capacity == 1
+    x, inds = routed(3)
+    assert mx.array_equal(cold(x, inds), reference(cold_fc, hot, x, inds)).item()
+
+
 def test_patch_refuses_an_uncovered_expert(tmp_path):
     weight_map, cold, _ = partitioned_checkpoint(tmp_path)
     tensors = mx.load(str(tmp_path / "quant-model.safetensors"))
@@ -150,3 +172,5 @@ def test_unpartitioned_checkpoints_are_untouched(tmp_path):
     assert not partition.is_partitioned(wm)
     assert partition.partition_index(wm) == {}
     assert partition.patch([nn.Module()], str(tmp_path), wm) == 0
+
+

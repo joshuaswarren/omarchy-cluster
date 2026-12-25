@@ -137,6 +137,19 @@ def _partitioned_linear_class():
     return PartitionedSwitchLinear
 
 
+def _cap(name, default):
+    """Read an OMARCHY_PARTITION_* capacity env var. A non-positive value clamps to 1: a
+    zero-capacity ExpertCache degenerates to re-reading every cold expert on every pick. A typo
+    falls back to the default: a bad env value must not traceback at patch time."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return default
+
+
 def patch(layers, model_dir, weight_map, quantization=None, stream_cold=None):
     """Wrap every partitioned projection of the held layers (None marks a layer another rank holds).
     `quantization` is the config's quantization map; each `<module>.hot` entry carries the hot stack's
@@ -153,8 +166,8 @@ def patch(layers, model_dir, weight_map, quantization=None, stream_cold=None):
     import numpy as np
     if stream_cold is None:
         stream_cold = bool(os.environ.get("OMARCHY_PARTITION_STREAM_COLD", "").strip())
-    cold_cap = int(os.environ.get("OMARCHY_PARTITION_COLD_CAP", "64") or 64)
-    cold_chunk = max(1, int(os.environ.get("OMARCHY_PARTITION_COLD_CHUNK", "16") or 16))
+    cold_cap = _cap("OMARCHY_PARTITION_COLD_CAP", 64)
+    cold_chunk = _cap("OMARCHY_PARTITION_COLD_CHUNK", 16)
     cls = _partitioned_linear_class()
     shards = _Shards(model_dir, weight_map)
     qmap = quantization or {}
