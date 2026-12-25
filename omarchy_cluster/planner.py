@@ -405,7 +405,9 @@ def resident_experts(free_bytes, n, info, ctx_tokens=DEFAULT_CTX_TOKENS):
     count the dense layers by index if a model with several of them is placed."""
     eb = info["expert_bytes"]
     left = free_bytes * 0.9 - n * info["dense_bytes_per_layer"] - _kv_bytes(info, n, ctx_tokens) - in_flight_bytes(info)
-    return max(0, min(min(n, info["moe_layers"]) * info["experts"], int(left // eb)))
+    total = min(n, info["moe_layers"]) * info["experts"]
+    # a zero-byte expert (a degenerate moe_intermediate_size or bits) costs nothing to keep: all fit
+    return max(0, min(total, int(left // eb) if eb > 0 else total))
 
 
 def stream_bytes_per_token(free_bytes, n, info, ctx_tokens=DEFAULT_CTX_TOKENS):

@@ -293,3 +293,13 @@ def test_a_malformed_shard_header_falls_back_to_the_formula(tmp_path):
 
     info = planner.model_info_from_index(str(tmp_path), "t/ergo")
     assert info["expert_bytes"] == int(2 * 64 * 32 * 4.5 / 8)  # the formula value, not a crash
+
+
+def test_zero_expert_bytes_means_every_expert_is_resident_not_a_crash():
+    # a degenerate config (moe_intermediate_size 0, or quantization bits 0) sizes a routed
+    # expert at 0 bytes: `left // expert_bytes` divided by zero and killed the streamed plan.
+    # An expert that costs nothing is all resident, so nothing streams.
+    info = tiny_info(expert_bytes=0)
+    held = info["moe_layers"] * info["experts"]
+    assert planner.resident_experts(1 * MB, info["layers"], info) == held
+    assert planner.stream_bytes_per_token(1 * MB, info["layers"], info) == 0.0
