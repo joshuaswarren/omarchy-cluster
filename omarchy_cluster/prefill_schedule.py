@@ -60,8 +60,15 @@ def simulate(stage_s, prompt, chunk=DEFAULT_CHUNK, hop_s=0.0, hop_token_s=0.0, c
     """Schedule `prompt` tokens in chunks of `chunk` across stages that each take `stage_s[i]` seconds for the
     whole prompt. Returns the makespan to the first token, the idle share of stage-time (`bubble`), the chunk
     count and every (stage, chunk) event with its start and end."""
-    if not stage_s or min(stage_s) < 0 or min(hop_s, hop_token_s, chunk_overhead_s, closing_hop_s) < 0:
-        raise ValueError("need at least one stage and no negative time")
+    # `min(stage_s) < 0` fails open on NaN (nan < 0 is False): a NaN or inf
+    # stage time from a corrupted bench report used to schedule anyway and
+    # came out as a nan makespan, a nan bubble, and nan speedups in the
+    # tuning record. A time is a finite non-negative number or there is no
+    # schedule (the rd_trajectory._number rule, as in memorax_cli.unit_score).
+    if not stage_s or any(not math.isfinite(s) or s < 0 for s in stage_s) \
+            or any(not math.isfinite(c) or c < 0
+                   for c in (hop_s, hop_token_s, chunk_overhead_s, closing_hop_s)):
+        raise ValueError("need at least one stage and a finite non-negative time everywhere")
     sizes = chunk_sizes(prompt, chunk)
     free = [0.0] * len(stage_s)  # when each stage finishes its last chunk
     events = []
@@ -180,6 +187,10 @@ def best_chunk(stage_s, prompt, chunks=None, min_speedup=MIN_SPEEDUP, **costs):
     if not sizes or sizes[0] < 1 or min_speedup < 1.0:
         raise ValueError("need at least one positive chunk size and a min_speedup of at least 1")
     sequential = simulate(stage_s, prompt, prompt, **costs)["makespan_s"]
+    if sequential <= 0:
+        # a ring that takes no time at all has no speedup to score: the
+        # division below would raise ZeroDivisionError (0/0) instead
+        raise ValueError("the one-pass prefill needs a positive stage sum, got %r" % (sequential,))
     rows = []
     for chunk in sizes:
         r = simulate(stage_s, prompt, chunk, **costs)
