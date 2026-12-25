@@ -109,6 +109,8 @@ def candidate_routes(a, b):
     program that binds none, as an engine does, gets no connection
     (receipts/2026-12-23-mixed-address-routes); and it goes when either link does."""
     from . import tbxdma_transport as tbx
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return []  # malformed node facts name no interfaces and no routes
     bus_a, bus_b = tbx.bus_of(a), tbx.bus_of(b)
     ids_a, ids_b = (bus_a or {}).get("local_uuids") or [], (bus_b or {}).get("local_uuids") or []
     routes = []
