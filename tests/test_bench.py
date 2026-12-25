@@ -37,6 +37,30 @@ def test_combine_refuses_stages_of_different_runs_or_a_partial_pipeline():
         bench.combine([stage(0, 1, 1, 0), stage(1, 1, 1, 0, (30, 34))])
 
 
+def test_combine_refuses_a_corrupted_report_by_name():
+    """JSON admits NaN, and a report field can be negative, zero or absent:
+    all used to sum into a "measured" pipeline or crash a division."""
+    base = [stage(0, 1.0, 0.5, 0.8), stage(1, 2.0, 1.0, 1.6)]
+    for k, v in (("prefill_s", float("nan")), ("prefill_s", -1.0), ("prefill_s", "x"),
+                 ("decode_s_per_token", float("inf")), ("decode_read_s_per_token", -0.1),
+                 ("decode_s_per_token", True), ("prompt", 64.5), ("prompt", 0), ("layers", 0),
+                 ("decode", -2), ("rank", 0.0), ("rank", "0")):
+        bad = dict(base[0], **{k: v})
+        with pytest.raises(ValueError, match="stage report 0"):
+            bench.combine([bad, base[1]])
+    for k in ("rank", "prefill_s", "decode_s_per_token"):
+        bad = dict(base[0])
+        del bad[k]
+        with pytest.raises(ValueError, match="has no"):
+            bench.combine([bad, base[1]])
+    # every time may be zero, but a zero-time pipeline has no rate to report
+    with pytest.raises(ValueError, match="zero-time"):
+        bench.combine([stage(0, 0.0, 0.0, 0.0), stage(1, 0.0, 0.0, 0.0)])
+    for hop in (float("nan"), -1.0):
+        with pytest.raises(ValueError, match="hop_ms"):
+            bench.combine(base, hop_ms=hop)
+
+
 def test_dry_stage_times_prefill_decode_and_expert_reads(tmp_path):
     pytest.importorskip("mlx.core")
     pytest.importorskip("mlx_lm")

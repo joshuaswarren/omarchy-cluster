@@ -279,7 +279,7 @@ class AdaptiveConcurrency:
 
     def record_completion(self, tokens: int, inflight: int) -> None:
         """One completed request: advances the turnover clock by ``1/inflight``. ``inflight`` counts units in flight
-        including the completing one (the caller releases its permit before calling, so pass post-release + 1)."""
+        including the completing one; sample the admission pool before its permit is released."""
         inflight = max(1, int(inflight))
         self.turnover += 1.0 / inflight
         # Error markers consumed no engine capacity: growing on them floods the engines once the environment recovers
@@ -309,7 +309,8 @@ class AdaptiveConcurrency:
     def observe(self, *, queued: int, inflight: int, generated: int = 0, finished: int = 0,
                 latency: float = 0.0, now: float | None = None) -> None:
         """One poll: queued and in-flight counts (and the tokens/seconds/latency since the previous poll). Meant to be
-        called once per completion (or on a timer): measures, then trims or climbs."""
+        called once per completion (or on a timer): measures, then trims or climbs. A caller that polls only on
+        completions passes a ``now`` that stands still while nothing is in flight: idle time counts as lost throughput."""
         now = self.clock() if now is None else now
         seconds = now - self.last_poll_time if self.last_poll_time is not None else 0.0
         self.last_poll_time = now

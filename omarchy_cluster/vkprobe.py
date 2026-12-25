@@ -20,7 +20,11 @@ GIB = 1 << 30
 
 def count_blocks(alloc, free, max_blocks):
     """Allocate blocks with alloc() (a handle, or None when refused) until refused or
-    max_blocks, free every one, and return how many succeeded."""
+    max_blocks, free every one, and return how many succeeded. max_blocks of 0
+    measures nothing and would report a 0-byte cap as if the driver refused it,
+    so it is refused by name."""
+    if max_blocks < 1:
+        raise ValueError(f"max_blocks must be at least 1, got {max_blocks!r}")
     got = []
     try:
         while len(got) < max_blocks:
@@ -110,7 +114,14 @@ def probe(max_gib=256, lib="libvulkan.so.1"):
         name = props.raw[20:276].split(b"\0", 1)[0].decode(errors="replace")
         mp = _MemProps()
         vk.vkGetPhysicalDeviceMemoryProperties(ctypes.c_void_p(pd), ctypes.byref(mp))
-        ti = next(i for i in range(mp.memoryTypeCount) if mp.memoryTypes[i].propertyFlags & _DEVICE_LOCAL)
+        try:
+            ti = next(i for i in range(mp.memoryTypeCount)
+                      if mp.memoryTypes[i].propertyFlags & _DEVICE_LOCAL)
+        except StopIteration:
+            # a bare next() raises raw StopIteration here, which reads as a
+            # probe bug instead of what it is: the driver exposes no
+            # DEVICE_LOCAL heap, so there is nothing to size
+            raise RuntimeError("the GPU exposes no DEVICE_LOCAL memory type") from None
         heap = mp.memoryHeaps[mp.memoryTypes[ti].heapIndex].size
         prio = ctypes.c_float(1.0)
         qi = _QueueInfo(2, None, 0, 0, 1, ctypes.pointer(prio))

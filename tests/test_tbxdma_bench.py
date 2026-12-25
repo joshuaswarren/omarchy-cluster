@@ -378,3 +378,18 @@ def test_serve_and_run_over_loopback_tcp_write_a_report(tmp_path, monkeypatch, c
     assert {c["leg"] for c in report["cells"]} == {"tcp-raw", "link-tcp"}
     assert {x["reason"] for x in report["skipped"]} == {"the cable is not in use: no local tb_xdma device"}
     assert "link: tcp (no local tb_xdma device)" in capsys.readouterr().out
+
+
+def test_a_bad_size_or_gap_is_refused_on_the_command_line(capsys):
+    # the p.error checks run before the token read and the link open: a bad
+    # --sizes or --gaps-us on the command line gets exit-2 usage wording
+    # instead of a mid-run traceback on the peer side
+    for argv, words in (
+        (["run", "--addr", "127.0.0.1:9", "--sizes", "0"], "--sizes must be positive"),
+        (["run", "--addr", "127.0.0.1:9", "--sizes", "64,-8"], "--sizes must be positive"),
+        (["run", "--addr", "127.0.0.1:9", "--gaps-us", "-5"], "--gaps-us must not be negative"),
+    ):
+        with pytest.raises(SystemExit) as e:
+            bench.main(argv)
+        assert e.value.code == 2
+        assert words in capsys.readouterr().err

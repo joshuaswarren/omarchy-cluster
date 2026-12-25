@@ -92,15 +92,31 @@ _MX_FORMATS = {"mxfp4": (4, 32), "mxfp8": (8, 32), "nvfp4": (4, 16)}
 DEFAULT_READ_BPS = 2e9  # a node's model-volume read rate when its facts do not report one
 
 
+def _pos_num(q, key, default):
+    """``q[key]`` as a positive number, else raise naming the field.
+
+    A config-supplied ``group_size`` of 0 reached the divisors below as a
+    ZeroDivisionError through the whole plan; a non-positive ``bits`` priced
+    routed experts at zero bytes and let placement pick plans that cannot
+    hold the weights."""
+    v = q.get(key, default)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or not math.isfinite(v) or v <= 0:
+        raise ValueError(
+            "quantization %s must be a positive finite number, got %r"
+            % (key, v))
+    return v
+
+
 def bits_per_weight(cfg):
     """Stored bits per routed-expert weight, scales included, from the checkpoint's quantization config."""
     q = cfg.get("quantization") or cfg.get("quantization_config") or {}
     mode = q.get("mode") or q.get("quant_method")
     if mode in _MX_FORMATS:
         bits, group = _MX_FORMATS[mode]
-        return q.get("bits", bits) + 8 / q.get("group_size", group)
+        return _pos_num(q, "bits", bits) + 8 / _pos_num(q, "group_size", group)
     if "bits" in q:
-        return q["bits"] + 32 / q.get("group_size", 64)  # mlx affine: a 16-bit scale and bias per group
+        return _pos_num(q, "bits", None) + 32 / _pos_num(q, "group_size", 64)  # mlx affine: a 16-bit scale and bias per group
     return 16
 
 
@@ -112,7 +128,16 @@ def expert_shape(cfg):
     if experts < 2 or top_k < 1:
         return None
     inter = int(tc.get("moe_intermediate_size") or tc.get("intermediate_size") or 0)
-    params = _EXPERT_MATRICES.get(tc.get("model_type", cfg.get("model_type")), 3) * int(tc.get("hidden_size", 0)) * inter
+    hidden = int(tc.get("hidden_size") or 0)
+    # A model with routed experts has a real FFN: a size of 0 or less is a broken config, not
+    # a free expert - refuse it by name instead of letting every expert read as resident
+    if inter <= 0:
+        raise ValueError(
+            "moe_intermediate_size/intermediate_size must be a positive integer, got %r"
+            % (tc.get("moe_intermediate_size") or tc.get("intermediate_size")))
+    if hidden <= 0:
+        raise ValueError("hidden_size must be a positive integer, got %r" % tc.get("hidden_size"))
+    params = _EXPERT_MATRICES.get(tc.get("model_type", cfg.get("model_type")), 3) * hidden * inter
     dense = int(tc.get("num_dense_blocks") or tc.get("first_k_dense_replace") or 0)
     mlp_types = tc.get("mlp_layer_types")
     if not dense and isinstance(mlp_types, list):
@@ -251,7 +276,9 @@ def _with_map(info, index):
                            and experts.expert_index(wm)))
     if out["stream"] and info.get("path") and info.get("experts") and info.get("expert_bytes"):
         measured = _measured_expert_bytes(info["path"], wm, info["experts"])
-        if measured:
+        # a zero mean (expert tensors indexed but carrying no bytes) is no
+        # per-expert size: keep the quant estimate or resident_experts divides by it
+        if measured and measured[0] > 0:
             mean_bytes, n_layers = measured
             if n_layers == info["moe_layers"]:
                 out["expert_bytes"] = mean_bytes
@@ -405,7 +432,9 @@ def resident_experts(free_bytes, n, info, ctx_tokens=DEFAULT_CTX_TOKENS):
     count the dense layers by index if a model with several of them is placed."""
     eb = info["expert_bytes"]
     left = free_bytes * 0.9 - n * info["dense_bytes_per_layer"] - _kv_bytes(info, n, ctx_tokens) - in_flight_bytes(info)
-    return max(0, min(min(n, info["moe_layers"]) * info["experts"], int(left // eb)))
+    total = min(n, info["moe_layers"]) * info["experts"]
+    # a zero-byte expert (a degenerate moe_intermediate_size or bits) costs nothing to keep: all fit
+    return max(0, min(total, int(left // eb) if eb > 0 else total))
 
 
 def stream_bytes_per_token(free_bytes, n, info, ctx_tokens=DEFAULT_CTX_TOKENS):

@@ -127,6 +127,8 @@ class Gateway(BaseHTTPRequestHandler):
     PROBE_AFTER = PROBE_AFTER
     _off_count = 0  # completions that missed the floor since the gate last had a reason to try k>1
     _running = 0
+    _busy_s = 0.0  # seconds with at least one request admitted, before the current busy stretch
+    _busy_since = 0.0  # when the current busy stretch began
     _count_lock = threading.Lock()
 
     def log_message(self, *args):
@@ -168,6 +170,24 @@ class Gateway(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     @classmethod
+    def _admit(cls):
+        """Count a request in when it gets its slot. Returns the time."""
+        with cls._count_lock:
+            now = time.perf_counter()
+            if Gateway._running == 0:
+                Gateway._busy_since = now
+            Gateway._running += 1
+            return now
+
+    @classmethod
+    def _retire(cls):
+        """Count a request out, before its slot is released."""
+        with cls._count_lock:
+            Gateway._running -= 1
+            if Gateway._running == 0:
+                Gateway._busy_s += time.perf_counter() - Gateway._busy_since
+
+    @classmethod
     def _aggregate_rate(cls, samples):
         """Tokens per second of engine-busy time over a window of (admitted, finish, tokens)
         samples. Busy time is the union of the [admitted, finish] intervals: concurrent
@@ -205,17 +225,20 @@ class Gateway(BaseHTTPRequestHandler):
         With an adaptive controller attached (Workbook #144, Gateway.adaptive) the fixed
         floor gate is replaced by the Little's-Law controller: this completion feeds its
         turnover clock and one poll, where inflight is the units in flight including this
-        one and queued is the requests parked at the Slots gate."""
+        one and queued is the requests parked at the Slots gate. Its clock runs only while a
+        request is admitted: on the wall clock a pause between requests would read as a
+        window of almost no throughput, and two of those lower the limit."""
         with cls._count_lock:
             finish = time.perf_counter()
             cls._measured.append((admitted, finish, tokens))
             if cls.adaptive is not None:
                 inflight = max(1, int(inflight if inflight is not None
-                                      else getattr(cls.slots, "held", 0) + 1))
+                                      else getattr(cls.slots, "held", 0)))
                 queued = getattr(cls.slots, "waiting", 0)
                 cls.adaptive.record_completion(tokens, inflight)
+                busy = Gateway._busy_s + finish - Gateway._busy_since
                 cls.adaptive.observe(queued=queued, inflight=inflight, generated=tokens,
-                                     finished=1, latency=max(0.0, finish - admitted), now=finish)
+                                     finished=1, latency=max(0.0, finish - admitted), now=busy)
                 return
             rate = cls._aggregate_rate(list(cls._measured))
             if rate is None:
@@ -380,9 +403,7 @@ class Gateway(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             return self.wfile.write(body)
-        admitted = time.perf_counter()  # exclude queued time; the engine starts work now
-        with self._count_lock:
-            Gateway._running += 1
+        admitted = self._admit()  # exclude queued time; the engine starts work now
         if payload.get("stream"):
             # SSE pass-through (issue 95): engine chunk events become OpenAI delta chunks,
             # the engine's final event becomes a terminating chunk with usage and [DONE].
@@ -420,8 +441,7 @@ class Gateway(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 return
             finally:
-                with self._count_lock:
-                    Gateway._running -= 1
+                self._retire()
                 slots.release()
         try:
             with urllib.request.urlopen(rq, timeout=_stream_timeout()) as r:
@@ -432,16 +452,20 @@ class Gateway(BaseHTTPRequestHandler):
             return self._json(502, {"error": "engine: %s" % e})
         except Exception as e:  # noqa: BLE001
             return self._json(502, {"error": "engine: %s" % e})
+        else:
+            if not res.get("client_error") and "error" not in res:
+                # Like streaming, record while we still hold the permit.
+                # Releasing first could admit a replacement at the old
+                # limit and count both it and this completion in turnover.
+                self._record_rate(admitted, res["completion_tokens"],
+                                  inflight=getattr(slots, "held", 0))
         finally:
-            with self._count_lock:
-                Gateway._running -= 1
+            self._retire()
             slots.release()
         if res.get("client_error"):
             return self._json(400, {"error": res["error"]})
         if "error" in res:
             return self._json(502, {"error": "engine: %s" % res["error"]})
-        self._record_rate(admitted, res["completion_tokens"],
-                          inflight=getattr(self.slots, "held", 0) + 1)
         now = int(time.time())
         common = {
             "id": "chatcmpl-omarchy-%d" % now,

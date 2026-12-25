@@ -364,8 +364,18 @@ class Node:
                 self._locals[lock_id] = lk
             return lk
 
+    def _check_lock(self, lock_id):
+        """Refuse a lock_id the region's groups cannot hold: divmod maps a too-large
+        id to a group past the last, whose req/granted offsets land in the
+        directory or chunk space, and a negative id writes at a negative offset -
+        silent shared-memory writes on an unguarded id."""
+        n_locks = self.reg.n_groups * LOCKS_PER_GROUP
+        if not isinstance(lock_id, int) or not 0 <= lock_id < n_locks:
+            raise ValueError("lock_id %r outside 0..%d" % (lock_id, n_locks - 1))
+
     def acquire(self, lock_id):
         """local_lock -> set req bit -> wait for the manager's grant bit."""
+        self._check_lock(lock_id)
         reg, mem, k = self.reg, self.reg.mem, self.id
         g, bit = divmod(lock_id, LOCKS_PER_GROUP)
         self._local(lock_id).acquire()
@@ -386,6 +396,7 @@ class Node:
         Waiting for the grant clear is the acknowledgement that prevents a
         later re-acquire from mistaking the previous grant for a new one.
         """
+        self._check_lock(lock_id)
         reg, mem, k = self.reg, self.reg.mem, self.id
         g, bit = divmod(lock_id, LOCKS_PER_GROUP)
         mem.fp_rmw(k, reg.req_off(g, k),
