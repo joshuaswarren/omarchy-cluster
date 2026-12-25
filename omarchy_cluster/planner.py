@@ -251,7 +251,9 @@ def _with_map(info, index):
                            and experts.expert_index(wm)))
     if out["stream"] and info.get("path") and info.get("experts") and info.get("expert_bytes"):
         measured = _measured_expert_bytes(info["path"], wm, info["experts"])
-        if measured:
+        # a zero mean (expert tensors indexed but carrying no bytes) is no
+        # per-expert size: keep the quant estimate or resident_experts divides by it
+        if measured and measured[0] > 0:
             mean_bytes, n_layers = measured
             if n_layers == info["moe_layers"]:
                 out["expert_bytes"] = mean_bytes
@@ -404,6 +406,11 @@ def resident_experts(free_bytes, n, info, ctx_tokens=DEFAULT_CTX_TOKENS):
     shortcut: n layers count as min(n, moe_layers) MoE layers, one too many on the stage that holds a dense layer;
     count the dense layers by index if a model with several of them is placed."""
     eb = info["expert_bytes"]
+    if eb <= 0:
+        # a MoE config that names no intermediate size (or a zero measured mean)
+        # gives no per-expert size to budget against: every expert the layers
+        # carry counts resident rather than dividing the budget by zero
+        return max(0, min(n, info["moe_layers"]) * info["experts"])
     left = free_bytes * 0.9 - n * info["dense_bytes_per_layer"] - _kv_bytes(info, n, ctx_tokens) - in_flight_bytes(info)
     return max(0, min(min(n, info["moe_layers"]) * info["experts"], int(left // eb)))
 

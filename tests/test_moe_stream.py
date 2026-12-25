@@ -293,3 +293,19 @@ def test_a_malformed_shard_header_falls_back_to_the_formula(tmp_path):
 
     info = planner.model_info_from_index(str(tmp_path), "t/ergo")
     assert info["expert_bytes"] == int(2 * 64 * 32 * 4.5 / 8)  # the formula value, not a crash
+
+
+def test_zero_expert_bytes_counts_every_expert_resident_not_divide_by_zero():
+    # a config naming no intermediate size (or a zero measured mean) leaves
+    # expert_bytes 0: the layers' experts are all resident, not left // 0
+    info = tiny_info(expert_bytes=0)
+    assert planner.resident_experts(600 * MB, 4, info, 16) == 4 * 16
+    assert planner.stream_bytes_per_token(600 * MB, 4, info, 16) == 0
+
+
+def test_a_zero_measured_expert_mean_keeps_the_formula_bytes(tmp_path, monkeypatch):
+    wm = {"model.layers.0.mlp.switch_mlp.gate_proj.weight": "a.safetensors"}
+    info = dict(tiny_info(), path=str(tmp_path), weight_map=wm)
+    monkeypatch.setattr(planner, "_measured_expert_bytes", lambda *a: (0.0, info["moe_layers"]))
+    out = planner._with_map(info, {"weight_map": wm})
+    assert out["expert_bytes"] == 10 * MB  # the formula estimate survives a zero mean
