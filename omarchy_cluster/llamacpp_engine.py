@@ -303,30 +303,41 @@ def pool_machines(devices):
 
 
 def host_budget(ram_avail, info):
-    """Bytes of host layers that stay resident in the host's page cache."""
+    """Host RAM left for resident decoder KV and the decoder weight page cache."""
     return max(0, int(ram_avail - HOST_HEADROOM - info["other_bytes"] - HOST_COMPUTE))
 
 
 def place(info, budgets, host_cache, ctx_tokens, host_layers=None, keep_order=False):
     """Device order and host layer count for the llama.cpp split. Minimizes the host
-    bytes paged from disk (host layers beyond host_cache), then the devices used (RPC
-    hops), then the host layers (devices outrun the host CPU). Each device takes one
-    contiguous block, so the order matters. host_layers fixes the count, keep_order the
-    order. Returns {"order", "weights", "host_layers", "host_bytes", "paged_bytes"};
-    weights follow order. Raises when no order and host count fits."""
+    weight bytes paged from disk, then the devices used, then the host layers. Host
+    KV must fit in host_cache; only the remaining RAM can cache mmap-backed weights.
+    Each device takes one contiguous block. host_layers fixes the count, keep_order
+    the order. Returns {"order", "weights", "host_layers", "host_bytes", "paged_bytes"};
+    host_bytes is the host weight footprint, and weights follow the device order.
+    Raises when no order and host count fits."""
     import itertools
     n = info["n_layer"]
     per_layer = info.get("per_layer") or [(info["total_bytes"] - info["other_bytes"]) / n] * n
-    host_bytes = [sum(per_layer[:h]) for h in range(n + 1)]
+    host_bytes = list(itertools.accumulate(per_layer, initial=0))
+    host_kv = list(itertools.accumulate(layer_kv_bytes(info, ctx_tokens), initial=0))
     orders = [tuple(range(len(budgets)))] if keep_order or len(budgets) > 8 else \
         itertools.permutations(range(len(budgets)))
+    if host_layers is not None:
+        if type(host_layers) is not int or not 0 <= host_layers <= n:
+            raise ValueError("--host-layers must be an integer in 0..%d" % n)
+        if host_kv[host_layers] > host_cache:
+            raise ValueError("host KV cache for %d layers exceeds the available RAM (%s > %s bytes)"
+                             % (host_layers, host_kv[host_layers], host_cache))
     hs = [host_layers] if host_layers is not None else range(n + 1)
     best = None
     for order in orders:
         caps = [budgets[i] for i in order]
         floor = None
         for h in hs:
-            paged = max(0, host_bytes[h] - host_cache)
+            weight_cache = host_cache - host_kv[h]
+            if weight_cache < 0:
+                break  # more host layers cannot reduce the resident KV footprint
+            paged = max(0, host_bytes[h] - weight_cache)
             if floor is not None and paged > floor:
                 break  # more host layers only add paging past the cheapest fit
             try:
