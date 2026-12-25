@@ -173,6 +173,25 @@ def test_recv_step_refuses_a_total_that_changes_mid_transfer():
     assert got == [(0, b"chunk-0")]
 
 
+@pytest.mark.parametrize("ring", [False, True], ids=["stop-and-wait", "windowed"])
+def test_single_link_rejects_committed_frame_with_wrong_sequence(tmp_path, ring):
+    a, b, la, lb = _pair_links(ring=ring)
+    dst = tmp_path / "out.bin"
+    dst.write_bytes(b"previous good file")
+    lb.recv_arm()
+    # The flag says chunk 0 arrived, but the valid frame belongs to chunk 1.
+    b.write_local(0, roce_transport.frame_chunk(b"second", seq=1, total=2))
+    flag_off = lb._w_flag_off(0) if ring else lb.flag_off
+    b.write_local(flag_off, struct.pack("<I", roce_transport.COMMIT_STEP))
+
+    with pytest.raises(ValueError, match="expected chunk 0, got chunk 1"):
+        lb.recv_file(str(dst), deadline_s=2.0)
+    ack_off = la._w_ack_off() if ring else la.ack_off
+    assert a.read(ack_off, 4) == struct.pack("<I", 0)
+    assert dst.read_bytes() == b"previous good file"
+    assert list(tmp_path.iterdir()) == [dst]
+
+
 def test_wiregroup_recv_refuses_wires_that_disagree_on_total(tmp_path):
     """A wire whose frames are each self-consistent still disagrees with
     its peers when they name different totals: _recv_step's per-wire pin
@@ -238,6 +257,31 @@ def _wire_pair_set(wires):
         links_a[-1].connect(links_b[-1].info)
         links_b[-1].connect(links_a[-1].info)
     return links_a, links_b
+
+
+@pytest.mark.parametrize("seq", [0, 1], ids=["duplicate-global-seq", "correct-global-seq"])
+def test_wiregroup_checks_the_global_sequence_before_publishing(tmp_path, seq):
+    la, lb = _wire_pair_set(2)
+    roce_ring.WireGroup(la)  # assign wire indices for the sender's slot flags
+    receiver = roce_ring.WireGroup(lb)
+    dst = tmp_path / "out.bin"
+    dst.write_bytes(b"previous good file")
+    receiver.arm()
+    first = b"a" * RING_PAYLOAD
+    la[0]._post_chunk(first, seq=0, total=2, local_idx=0)
+    # On wire 1 the first slot is local 0, but carries global chunk 1.
+    la[1]._post_chunk(b"last", seq=seq, total=2, local_idx=0)
+
+    if seq == 0:
+        with pytest.raises(ValueError, match="expected chunk 1, got chunk 0"):
+            receiver.recv_file(str(dst), deadline_s=2.0)
+        assert la[1]._ack_count() == 0
+        assert dst.read_bytes() == b"previous good file"
+    else:
+        assert receiver.recv_file(str(dst), deadline_s=2.0) == len(first) + 4
+        assert dst.read_bytes() == first + b"last"
+        assert [link._ack_count() for link in la] == [1, 1]
+    assert list(tmp_path.iterdir()) == [dst]
 
 
 def test_wiregroup_two_wires_byte_exact(tmp_path):
