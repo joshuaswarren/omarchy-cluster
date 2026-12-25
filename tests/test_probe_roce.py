@@ -174,3 +174,28 @@ def test_wired_without_rdma_latency_stays_fast():
     r["latency_us"] = 6.96
     r["gbps_a2b"] = r["gbps_b2a"] = 2.5
     assert probe.link_label(r) == "network — fast"
+
+
+def test_parse_mlx_lat_malformed_numbers_degrade_to_none():
+    """A malformed numeric field (a dotted run like '1.2.3' or '1..5') used
+    to raise in float() - and _measure_roce calls the parser outside its
+    graceful try, so one weird mlx_lat line crashed the whole route
+    measurement, against the 'optional facts, never a failure' contract.
+    The field now stays None; other fields still parse."""
+    for bad in ("typical 1.2.3 us", "ops/s 1.2.3", "1..5 Gbit/s"):
+        facts = probe.parse_mlx_lat_out(bad)
+        assert facts == {"latency_us": None, "gbps": None, "ops_s": None}
+    facts = probe.parse_mlx_lat_out("typical 6.96 us\nops/s 1.2.3")
+    assert facts["latency_us"] == 6.96 and facts["ops_s"] is None
+
+
+def test_measure_route_degrades_on_malformed_tool_output(monkeypatch):
+    monkeypatch.setattr(probe, "check_live", lambda route, nodes: True)
+    monkeypatch.setattr(probe, "measure_bandwidth", lambda *a, **k: None)
+    route = _roce_route()
+    nodes = {"studio": {"ip": "127.0.0.1", "port": 8030},
+             "spark": {"ip": "127.0.0.1", "port": 8030}}
+    probe.measure_route(route, nodes,
+                        roce_probe=lambda r: (DEVINFO, "ops/s 1.2.3"))
+    assert route["latency_us"] is None
+    assert route["path_mtu"] == 1024
