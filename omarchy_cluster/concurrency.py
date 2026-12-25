@@ -309,7 +309,8 @@ class AdaptiveConcurrency:
     def observe(self, *, queued: int, inflight: int, generated: int = 0, finished: int = 0,
                 latency: float = 0.0, now: float | None = None) -> None:
         """One poll: queued and in-flight counts (and the tokens/seconds/latency since the previous poll). Meant to be
-        called once per completion (or on a timer): measures, then trims or climbs."""
+        called once per completion (or on a timer): measures, then trims or climbs. A caller that polls only on
+        completions passes a ``now`` that stands still while nothing is in flight: idle time counts as lost throughput."""
         now = self.clock() if now is None else now
         seconds = now - self.last_poll_time if self.last_poll_time is not None else 0.0
         self.last_poll_time = now

@@ -161,6 +161,15 @@ def link_class(route):
 _IB_MTU_BYTES = {1: 256, 2: 512, 3: 1024, 4: 2048, 5: 4096}
 
 
+def _finite_us(x):
+    """A positive finite timing, or nothing. Agent replies ride json.loads,
+    which accepts NaN literals: a NaN is neither None nor a measurement, and
+    max()/min() would spread it through the record as if the link had been
+    timed - so the verify/iperf boundaries check this shape explicitly, the
+    same way measured_gbps validates rates before min()."""
+    return type(x) in (int, float) and 0 < x <= sys.float_info.max
+
+
 def parse_ibv_port(devinfo_out):
     """ibv_devinfo text for one port -> {"active": bool, "path_mtu": bytes} or
     None when the port is not active. The mtu enum maps like ibv_mtu."""
@@ -398,13 +407,13 @@ def verify_roce(route, nodes):
             raise RuntimeError("verify transfer corrupted the payload")
         # a one-direction timing is not a bidirectional latency bound:
         # without both, prefer_roce must not select the route
-        if ab["latency_us"] is None or ba["latency_us"] is None:
+        if not _finite_us(ab["latency_us"]) or not _finite_us(ba["latency_us"]):
             raise RuntimeError("verify hop reported no measured latency")
         route["latency_us"] = max(ab["latency_us"], ba["latency_us"])
         route["path_mtu"] = ab["path_mtu"] or ba["path_mtu"]
         route["roce_verify"] = "verified"
         # how long the receiving agents took to answer, for whoever reads the table: not a property of the link
-        acks = [d["ack_us"] for d in (ab, ba) if d["ack_us"] is not None]
+        acks = [d["ack_us"] for d in (ab, ba) if _finite_us(d["ack_us"])]
         route["roce_ack_us"] = max(acks) if acks else None
     except Exception as e:  # noqa: BLE001 - an unverified path stays TCP
         route["latency_us"] = None
@@ -471,12 +480,18 @@ def _iperf_round(s_ip, s_port, r_ip, r_port, bind, dst, seconds, route, fwd):
         errs.append("client: %s" % e)
         res = None
     th.join()
-    if res and res.get("ok"):
-        route[fwd] = round(min(res["gbps_sent"], res["gbps_received"]), 3)
+    rates = (res.get("gbps_sent"), res.get("gbps_received")) if res else ()
+    if res and res.get("ok") and all(_finite_us(r) for r in rates):
+        route[fwd] = round(min(rates), 3)
+    elif res is not None and res.get("ok"):
+        # an ok reply whose rates are NaN or junk is no measurement: None
+        # like the no-data case, with the reply kept for whoever reads errors
+        route[fwd] = None
+        errs.append("iperf: rates %r are not finite measurements" % (rates,))
     else:
         route[fwd] = None
-        if errs:
-            route.setdefault("errors", []).extend(errs)
+    if errs:
+        route.setdefault("errors", []).extend(errs)
 
 
 def _builtin_round(s_ip, s_port, r_ip, r_port, bind, dst, seconds, route, fwd):
