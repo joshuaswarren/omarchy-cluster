@@ -493,3 +493,55 @@ def test_malformed_token_id_cmd_fails_pair_run(tmp_path: Path) -> None:
     assert details["token_digest_basis"] == "unavailable"
     assert details["expected_token_digest"] == canonical
     assert details["token_digest_match"] is False
+
+
+def _raw_post(base_url: str, headers: bytes, body: bytes = b"") -> bytes:
+    """One hand-written POST /instance against the live mock; everything the
+    server answers. A wedged handler means the head stays empty."""
+    from urllib.parse import urlsplit
+    import socket
+
+    parts = urlsplit(base_url)
+    with socket.create_connection((parts.hostname, parts.port), timeout=5) as sock:
+        sock.sendall(
+            b"POST /instance HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+            + headers + b"\r\n" + body
+        )
+        sock.settimeout(5)
+        out = b""
+        while True:
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            out += chunk
+    return out
+
+
+@pytest.mark.parametrize(
+    "declared",
+    ["-1", "-4294967296", "not-a-number", str(32 * 1024 * 1024 + 1), "99999999999"],
+)
+def test_mock_server_refuses_bad_content_length_before_reading(declared: str) -> None:
+    """A negative declared length reads the socket to EOF and wedges the
+    handler thread; oversized or non-numeric declarations must be refused the
+    same way, before any read."""
+    with exo_pair.MockExoServer() as mock:
+        head = _raw_post(
+            mock.base_url, f"Content-Length: {declared}\r\n".encode()
+        ).split(b"\r\n", 1)[0]
+    assert b" 400 " in head
+
+
+def test_mock_server_reads_a_valid_body() -> None:
+    """The bound leaves a well-formed /instance POST working."""
+    body = json.dumps({"instance": {"instanceId": "inst-x"}}).encode()
+    with exo_pair.MockExoServer() as mock:
+        out = _raw_post(
+            mock.base_url,
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n".encode(),
+            body,
+        )
+    assert b" 200 " in out.split(b"\r\n", 1)[0]
