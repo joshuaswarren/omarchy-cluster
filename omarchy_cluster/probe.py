@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -483,11 +484,12 @@ def _builtin_round(s_ip, s_port, r_ip, r_port, bind, dst, seconds, route, fwd):
 
 
 def measured_gbps(route):
-    """Bottleneck Gb/s over both directions; 0.0 unless BOTH were measured. The ring needs a path
-    that carries traffic each way, and a route whose reverse blast failed (a source address the peer
-    cannot reach back, such as an idle bridge) is not usable however fast its one good direction ran."""
+    """Bottleneck Gb/s, or 0.0 unless both directions have positive finite measurements."""
     a2b, b2a = route.get("gbps_a2b"), route.get("gbps_b2a")
-    if not a2b or not b2a:
+    # Validate each direction before min(): min(finite, NaN) returns the
+    # finite operand, which would otherwise turn a bad reverse rate into a
+    # usable edge. Compare without converting arbitrarily large JSON ints.
+    if not all(type(rate) in (int, float) and 0 < rate <= sys.float_info.max for rate in (a2b, b2a)):
         return 0.0
     return min(a2b, b2a)
 

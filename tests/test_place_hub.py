@@ -6,7 +6,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from omarchy_cluster import cli, planner
+from omarchy_cluster import cli, link_discovery, planner
 from omarchy_cluster.hub import Registry
 
 
@@ -140,6 +140,37 @@ def stale_links(with_wired=True):
     bridge = stored_route("docker0", "172.17.0.1", 2.017, None, 0.39)
     routes = [bridge] + ([stored_route("en0", "10.0.0.1", 2.017, 1.992, 0.27)] if with_wired else [])
     return {"pairs": [{"a": "a", "b": "b", "routes": routes, "pinned": bridge}]}
+
+
+@pytest.mark.parametrize("with_backup", [False, True], ids=["no-usable-route", "valid-backup"])
+def test_placement_and_link_readiness_agree_for_a_nonfinite_cached_rate(with_backup):
+    suspect = stored_route("en0", "10.0.0.1", 20, float("nan"), 0.1)
+    backup = stored_route("en2", "10.0.1.1", 2.1, 2.0, 0.4)
+    backup.update(b_iface="en3", b_ip="10.0.1.2")
+    routes = [suspect, backup] if with_backup else [suspect]
+    # Python's JSON reader accepts NaN in cached measurements. A healthier
+    # cached copy of the pin is not evidence if its current route row is bad.
+    links = json.loads(json.dumps({"pairs": [
+        {"a": "a", "b": "b", "routes": routes, "pinned": dict(suspect, gbps_b2a=20)},
+    ]}))
+    nodes = {"a": facts(100, 128), "b": facts(80, 94)}
+    for name in nodes:
+        nodes[name]["interfaces"] = [
+            {"name": r[f"{name}_iface"], "ips": [{"ip": r[f"{name}_ip"], "prefix": 24}]}
+            for r in routes
+        ]
+    plan = planner.plan_placement(nodes, links, INFO, max_stages=2)
+    health = link_discovery.check({name: {"facts": f} for name, f in nodes.items()}, links)
+    if with_backup:
+        assert plan["mode"] == "pipeline"
+        assert plan["boundaries"][0]["gbps"] == 2.0
+        assert health["ready"]
+        assert health["pairs"][0]["pinned"]["a_iface"] == "en2"
+    else:
+        assert plan["mode"] == "none" and "route" in plan["reason"]
+        assert not health["ready"]
+        assert health["pairs"][0]["pinned"] is None
+        assert {c["check"] for c in health["checks"] if c["status"] == "fail"} >= {"route", "connected"}
 
 
 def test_stored_one_way_pin_is_replaced_by_the_best_two_way_route():
