@@ -53,6 +53,16 @@ def test_frame_chunk_roundtrip_and_crc_guard():
         roce_transport.unframe_chunk(b"\x01")
 
 
+def test_unframe_refuses_a_header_outside_the_transfer():
+    # A CRC-valid frame still fails closed when its header declares a
+    # transfer that cannot contain it: senders always number total >= 1
+    # chunks and only seqs below the total. A forged total of 0 would end a
+    # WireGroup receive after its first payload with the file truncated.
+    for seq, total in ((0, 0), (1, 0), (3, 3), (7, 3)):
+        with pytest.raises(ValueError, match="transfer"):
+            roce_transport.unframe_chunk(roce_transport.frame_chunk(b"kv", seq, total))
+
+
 def test_exchange_info_and_empty_peer():
     sent = {}
     peer = {"qp_num": 2}
