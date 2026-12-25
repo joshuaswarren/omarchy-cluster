@@ -183,6 +183,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--threads", type=int, default=DEFAULT_THREADS)
     p.add_argument("--ctx", type=int, default=DEFAULT_CTX)
     args = p.parse_args(argv)
+    if args.rounds < 1:
+        # range(1, 0+1) runs nothing: an empty run list still writes a
+        # schema-valid receipt (the quiet zero this tool exists to refuse)
+        # and the card-row print then raises KeyError on the empty medians.
+        p.error("--rounds must be at least 1")
 
     devices = llama_devices(args.llama_server)
     if not devices:
