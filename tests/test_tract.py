@@ -328,3 +328,21 @@ def test_manager_grants_only_one_node_per_lock(world):
     for t in ts:
         t.join()
     assert not violations
+
+
+def test_lock_id_outside_the_groups_is_refused_not_written(world):
+    """A lock_id past the region's groups computes a req offset inside the
+    directory (and a negative id a negative offset): the write lands in
+    shared memory the lock does not own. Refuse before touching it."""
+    reg, _, nodes = world
+    n_locks = reg.n_groups * tract.LOCKS_PER_GROUP
+    before = bytes(reg.mem._dev)
+    for bad in (-1, n_locks, n_locks + 512, "5", None):
+        with pytest.raises(ValueError):
+            nodes[0].acquire(bad)
+        with pytest.raises(ValueError):
+            nodes[0].release(bad)
+    assert bytes(reg.mem._dev) == before  # nothing was written
+    # the boundary id still works
+    nodes[0].acquire(n_locks - 1)
+    nodes[0].release(n_locks - 1)
