@@ -177,19 +177,27 @@ def parse_ibv_port(devinfo_out):
     return {"active": True, "path_mtu": mtu}
 
 
+# A number the tool could print: digits with at most one decimal point, and
+# not the head of a longer dotted run - "1.2.3" must match nothing rather
+# than raise in float() or parse a wrong "1.2".
+_NUM = r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?)(?![0-9.])"
+
+
 def parse_mlx_lat_out(lat_out):
     """mlx_lat output -> {"latency_us", "gbps", "ops_s"} from its latency and
     goodput lines. The two numbers are matched independently: the tool's own
     print order is "ops/s" first with no comma, prose writes it the other
-    way - neither order nor separator is assumed."""
+    way - neither order nor separator is assumed. A field whose number is
+    not in that shape stays None: these facts are optional, a malformed
+    line is no reason to refuse the whole measurement."""
     out = {"latency_us": None, "gbps": None, "ops_s": None}
-    m = re.search(r"typical\s+([0-9.]+)", lat_out or "")
+    m = re.search(r"typical\s+" + _NUM, lat_out or "")
     if m:
         out["latency_us"] = float(m.group(1))
-    m = re.search(r"([0-9.]+)\s*Gbit/s", lat_out or "")
+    m = re.search(_NUM + r"\s*Gbit/s", lat_out or "")
     if m:
         out["gbps"] = float(m.group(1))
-    m = re.search(r"ops/s\s+([0-9.]+)|([0-9.]+)\s*ops/s", lat_out or "")
+    m = re.search(r"ops/s\s+" + _NUM + "|" + _NUM + r"\s*ops/s", lat_out or "")
     if m:
         out["ops_s"] = int(float(m.group(1) or m.group(2)))
     return out
