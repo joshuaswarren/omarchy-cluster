@@ -528,9 +528,9 @@ def test_a_stream_request_gets_sse_deltas_in_order(monkeypatch, http_server):
             line = raw.decode(errors="replace").strip()
             if line.startswith("data: ") and line != "data: [DONE]":
                 events.append(json.loads(line[6:]))
-        deltas = [e["choices"][0]["delta"]["content"] for e in events if "choices" in e]
+        deltas = [e["choices"][0]["delta"]["content"] for e in events if "usage" not in e]
         assert deltas == ["Toke", "nize", " me"]
-        finals = [e for e in events if "choices" not in e]
+        finals = [e for e in events if "usage" in e]
         assert finals and finals[0]["usage"]["completion_tokens"] == 3
         assert finals[0]["timings"]["tokens_per_s"] == 1.5
 
@@ -603,9 +603,9 @@ def test_stream_over_a_json_only_engine_delivers_the_completion(monkeypatch, htt
     lines = _stream_lines(gateway)
     events = [json.loads(line[6:]) for line in lines
               if line.startswith("data: ") and line != "data: [DONE]"]
-    deltas = [e["choices"][0]["delta"]["content"] for e in events if "choices" in e]
+    deltas = [e["choices"][0]["delta"]["content"] for e in events if "usage" not in e]
     assert deltas == ["sushi says hi"]
-    finals = [e for e in events if "choices" not in e]
+    finals = [e for e in events if "usage" in e]
     assert finals and finals[0]["usage"]["completion_tokens"] == 3
     assert lines[-1] == "data: [DONE]"
 
