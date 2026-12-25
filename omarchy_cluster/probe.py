@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -181,17 +182,29 @@ def parse_mlx_lat_out(lat_out):
     """mlx_lat output -> {"latency_us", "gbps", "ops_s"} from its latency and
     goodput lines. The two numbers are matched independently: the tool's own
     print order is "ops/s" first with no comma, prose writes it the other
-    way - neither order nor separator is assumed."""
+    way - neither order nor separator is assumed. A matched span that is not
+    a number degrades to None like #345 says: `[0-9.]+` also matches a
+    dot-only or multi-dot span ("typical ...", "5.5.5"), which float()
+    refuses, and a garbled line must not crash route discovery the way
+    #342 stopped malformed agent facts from doing."""
+    def _number(text):
+        try:
+            value = float(text)
+        except ValueError:
+            return None
+        return value if math.isfinite(value) else None
+
     out = {"latency_us": None, "gbps": None, "ops_s": None}
     m = re.search(r"typical\s+([0-9.]+)", lat_out or "")
     if m:
-        out["latency_us"] = float(m.group(1))
+        out["latency_us"] = _number(m.group(1))
     m = re.search(r"([0-9.]+)\s*Gbit/s", lat_out or "")
     if m:
-        out["gbps"] = float(m.group(1))
+        out["gbps"] = _number(m.group(1))
     m = re.search(r"ops/s\s+([0-9.]+)|([0-9.]+)\s*ops/s", lat_out or "")
     if m:
-        out["ops_s"] = int(float(m.group(1) or m.group(2)))
+        value = _number(m.group(1) or m.group(2))
+        out["ops_s"] = int(value) if value is not None else None
     return out
 
 
