@@ -774,6 +774,8 @@ def _validate_rank_features(args, world):
 
 
 def cmd_serve(args):
+    if args.engine == "spec-split" and not getattr(args, "spec_profile", None):
+        sys.exit("--engine spec-split requires --spec-profile")
     if getattr(args, "prefill_chunk_from", None):
         _apply_tuned_chunk(args)
     if getattr(args, "adaptive_concurrency", False):
@@ -795,6 +797,8 @@ def cmd_serve(args):
         return _serve_joint(args)
     if args.engine == "edge-draft":
         return _serve_edge_draft(args)
+    if args.engine == "spec-split":
+        return _serve_spec_split(args)
     explicit = bool(args.split and getattr(args, "nodes", None))
     plan = _explicit_plan(args) if explicit else cmd_place(args)
     if plan["mode"] == "none":
@@ -1120,6 +1124,25 @@ def _serve_joint(args):
     except (TimeoutError, RuntimeError) as e:
         sys.exit("joint engine failed (log: %s): %s" % (log, e))
     print("joint engine pid %s (log: %s)" % (engine.pid, log))
+    _start_gateway(state, args.port, engine_url, args.max_concurrent)
+
+
+def _serve_spec_split(args):
+    """Serve a calibrated split over already provisioned inference adapters."""
+    from . import llamacpp_engine
+
+    state = {"engine": "spec-split", "stages": [], "local_pids": [], "gateway_port": args.port,
+             "engine_port": args.engine_port}
+    argv = [sys.executable, "-m", "omarchy_cluster.speculative_split",
+            os.path.abspath(os.path.expanduser(args.spec_profile)), args.model, "--port", str(args.engine_port)]
+    engine, log = _spawn(argv, "spec-split.log")
+    state["local_pids"].append(engine.pid)
+    _write_state(state)
+    engine_url = "http://127.0.0.1:%d" % args.engine_port
+    try:
+        llamacpp_engine.wait_http(engine_url + "/health", proc=engine)
+    except (TimeoutError, RuntimeError) as e:
+        sys.exit("spec-split engine failed (log: %s): %s" % (log, e))
     _start_gateway(state, args.port, engine_url, args.max_concurrent)
 
 
@@ -1652,12 +1675,14 @@ def main(argv=None):
     p = sub.add_parser("serve", help="plan, launch ranks, serve OpenAI on :8020")
     p.add_argument("model", help="MLX model (HF id or path), or a .gguf file with --engine llamacpp; "
                                  "with --engine sushi it is a label only (the pack is --sushi-model)")
-    p.add_argument("--engine", choices=("mlx", "llamacpp", "sushi", "joint", "edge-draft"), default="mlx",
+    p.add_argument("--engine", choices=("mlx", "llamacpp", "sushi", "joint", "edge-draft", "spec-split"), default="mlx",
                    help="mlx: pipeline ranks across nodes; llamacpp: llama-server on this "
                         "host, plus a USB iPhone RPC device when the model does not fit here; "
                         "joint: a remote llama-server prefills, this host's llama-server "
                         "decodes from its saved slot KV; "
-                        "edge-draft: local DFlash2 FP8 drafter, hub verifier over the network")
+                        "edge-draft: local DFlash2 FP8 drafter, hub verifier over the network; "
+                        "spec-split: calibrated remote draft and verifier adapters")
+    p.add_argument("--spec-profile", metavar="JSON", help="spec-split calibration, topology and adapter endpoints")
     p.add_argument("--llama-server", default="llama-server", help="llama-server binary (llamacpp)")
     p.add_argument("--sushi", default="sushi", help="sushi binary (sushi)")
     p.add_argument("--sushi-model", default=None,
