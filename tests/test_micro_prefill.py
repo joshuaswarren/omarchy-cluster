@@ -365,3 +365,42 @@ def test_sequential_generate_resets_dirty_shared_detokenizer_even_on_immediate_e
     assert done.value.value["text"] == "!"
     assert done.value.value["finish_reason"] == "stop"
     assert done.value.value["completion_tokens"] == 1
+
+
+class _SlotsBase:
+    """Parent declaring __slots__, like mlx-lm's StreamingDetokenizer."""
+
+    __slots__ = ("text", "tokens", "offset")
+
+    def reset(self):
+        self.offset = 0
+        self.tokens = []
+
+
+class _SlotsPropertyDetokenizer(_SlotsBase):
+    """Like mlx-lm 0.31.3's NaiveStreamingDetokenizer: inherits a `text` slot
+    but shadows it with a read-only property, so copy.copy's __setstate__
+    raises AttributeError on setattr(obj, 'text', ...)."""
+
+    def __init__(self):
+        self._tokenizer = object()
+        self.reset()
+
+    @property
+    def text(self):
+        return ""
+
+    def reset(self):
+        super().reset()
+        self._text = ""
+
+
+def test_new_detokenizer_handles_slots_plus_read_only_property():
+    """copy.copy fails on classes that shadow a slot with a read-only property;
+    _new_detokenizer must fall back to a fresh instance, not raise."""
+    tok = SimpleNamespace(detokenizer=_SlotsPropertyDetokenizer())
+    detok = mp._new_detokenizer(tok)
+    assert detok is not tok.detokenizer
+    assert detok.tokens == []
+    assert detok.offset == 0
+    assert detok._tokenizer is tok.detokenizer._tokenizer
