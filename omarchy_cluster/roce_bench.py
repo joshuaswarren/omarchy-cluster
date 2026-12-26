@@ -28,6 +28,7 @@ import array
 import ctypes
 import errno
 import json
+import select
 import socket
 import struct
 import sys
@@ -38,6 +39,9 @@ from . import roce_transport
 
 DEFAULT_SIZES = (16 * 1024, 64 * 1024, 1024 * 1024, 16 * 1024 * 1024)
 _U64 = struct.Struct("<Q")
+_MSG_DONTWAIT = getattr(socket, "MSG_DONTWAIT", 0)
+_DARWIN_MSG_NBIO = 0x20000  # XNU bsd/sys/socket_private.h
+_POLL = getattr(select, "poll", None)
 
 
 def connect_retry(host, port, wait_s):
@@ -81,6 +85,45 @@ def _recv_exact(sock, buf):
         if n == 0:
             raise ConnectionError("peer closed TCP socket")
         got += n
+
+
+def _exchange_ready(sock, src, dst):
+    """Progress both directions on the calling thread without changing fd mode."""
+    tx = memoryview(src).cast("B")
+    rx = memoryview(dst).cast("B")
+    # XNU's sosendcheck uses MSG_NBIO, not MSG_DONTWAIT. Without it both
+    # peers can block in send before either gets to read a full socket buffer.
+    send_flags = _MSG_DONTWAIT | (_DARWIN_MSG_NBIO if sys.platform == "darwin" else 0)
+    waiter = None
+    while tx and rx:
+        sent = received = 0
+        try:
+            sent = sock.send(tx, send_flags)
+            if not sent:
+                raise ConnectionError("peer closed TCP socket during send")
+            tx = tx[sent:]
+        except BlockingIOError:
+            pass
+        try:
+            received = sock.recv_into(rx, len(rx), _MSG_DONTWAIT)
+            if not received:
+                raise ConnectionError("peer closed TCP socket")
+            rx = rx[received:]
+        except BlockingIOError:
+            pass
+        if not (sent or received):
+            # Neither side can advance. Sleep until the kernel reports
+            # readiness (or hangup) rather than spinning or spawning a writer.
+            if waiter is None:
+                waiter = _POLL()
+                waiter.register(sock, select.POLLIN | select.POLLOUT)
+            waiter.poll()
+    # Once a direction has finished, blocking on the other cannot cause
+    # both peers to wait for send-buffer space at the same time.
+    if tx:
+        sock.sendall(tx)
+    if rx:
+        _recv_exact(sock, rx)
 
 
 def watch_peer(sock, idle_s=15, interval_s=5, count=6):
@@ -226,6 +269,10 @@ class TcpTensorChannel:
             _send_all(self.sock, src)
             _recv_exact(self.sock, dst)
             return
+        if _MSG_DONTWAIT and _POLL is not None and self.sock.gettimeout() is None:
+            _exchange_ready(self.sock, src, dst)
+            return
+        # Keep timeout semantics and the portable path on other platforms.
         err = []
 
         def _tx():
