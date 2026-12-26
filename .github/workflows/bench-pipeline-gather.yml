@@ -1,0 +1,62 @@
+name: Pipeline gather benchmark
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/bench-pipeline-gather.yml'
+      - 'tools/bench_pipeline_gather.py'
+      - 'omarchy_cluster/roce_distributed.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  matched-loopback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Interleave three matched baseline and candidate trials
+        run: |
+          set -euo pipefail
+          for trial in 1 2 3; do
+            legs=(baseline candidate)
+            if [ "$trial" = 2 ]; then legs=(candidate baseline); fi
+            for leg in "${legs[@]}"; do
+              PYTHONPATH="$PWD/$leg" python candidate/tools/bench_pipeline_gather.py \
+                | tee "$RUNNER_TEMP/gather-$leg-$trial.json"
+            done
+          done
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+          from pathlib import Path
+          from statistics import median
+
+          data = {leg: [json.loads((Path(os.environ['RUNNER_TEMP']) / f'gather-{leg}-{i}.json').read_text())
+                        for i in (1, 2, 3)] for leg in ('baseline', 'candidate')}
+          print('Four ranks over TCP loopback, no application ACK. Median across three trials; '
+                'each trial times 32 gathers after 8 warmups. Transport only, not tokens/s or physical RoCE.')
+          print('\n| Bytes per rank | Base µs/gather | Head µs/gather | Base ÷ head |')
+          print('|---:|---:|---:|---:|')
+          for size in data['baseline'][0]['microseconds_per_gather']:
+              base, head = [median(run['microseconds_per_gather'][size] for run in data[leg])
+                            for leg in ('baseline', 'candidate')]
+              print(f'| {size} | {base:.1f} | {head:.1f} | {base / head:.2f}× |')
+          PY

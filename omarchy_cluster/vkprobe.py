@@ -85,6 +85,19 @@ class _AllocInfo(ctypes.Structure):
 
 _DEVICE_LOCAL = 0x1
 _GPU_TYPES = (1, 2)  # VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, DISCRETE_GPU
+# VkPhysicalDeviceProperties (vkGetPhysicalDeviceProperties) has NO sType and
+# NO pNext: on LP64 the C layout is apiVersion@0, driverVersion@4, vendorID@8,
+# deviceID@12, deviceType@16, deviceName[256]@20, size 824. The 32/36 offsets
+# belong to VkPhysicalDeviceProperties2 (the Properties2 call), where they
+# land inside deviceName text and no GPU would ever be found.
+_PROPS_DEVICE_TYPE = slice(16, 20)
+_PROPS_DEVICE_NAME = slice(20, 20 + 256)
+
+
+def read_device_properties(raw):
+    """(deviceType, deviceName) out of a VkPhysicalDeviceProperties byte image."""
+    return (int.from_bytes(raw[_PROPS_DEVICE_TYPE], "little"),
+            raw[_PROPS_DEVICE_NAME].split(b"\0", 1)[0].decode(errors="replace"))
 
 
 def probe(max_gib=256, lib="libvulkan.so.1"):
@@ -107,11 +120,11 @@ def probe(max_gib=256, lib="libvulkan.so.1"):
         props = ctypes.create_string_buffer(1024)  # VkPhysicalDeviceProperties is 824 bytes
         for pd in pds:
             vk.vkGetPhysicalDeviceProperties(ctypes.c_void_p(pd), props)
-            if int.from_bytes(props.raw[16:20], "little") in _GPU_TYPES:
+            if read_device_properties(props.raw)[0] in _GPU_TYPES:
                 break
         else:
             raise RuntimeError("no Vulkan GPU")
-        name = props.raw[20:276].split(b"\0", 1)[0].decode(errors="replace")
+        name = read_device_properties(props.raw)[1]
         mp = _MemProps()
         vk.vkGetPhysicalDeviceMemoryProperties(ctypes.c_void_p(pd), ctypes.byref(mp))
         try:

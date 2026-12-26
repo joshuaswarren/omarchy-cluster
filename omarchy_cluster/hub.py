@@ -122,14 +122,22 @@ def clean_facts(raw):
 def topology_links(links):
     """Pinned route of every probed pair, as edges for the page."""
     edges = []
-    for pair in (links or {}).get("pairs", []):
-        pin = pair.get("pinned")
-        if pair.get("error") or not pin:
+    pairs = links.get("pairs") if isinstance(links, dict) else None
+    if not isinstance(pairs, list):
+        return edges
+    for pair in pairs:
+        if not isinstance(pair, dict):
             continue
-        route = next((r for r in pair.get("routes", [])
-                      if (r.get("a_ip"), r.get("b_ip")) == (pin.get("a_ip"), pin.get("b_ip"))), None)
-        if route:
-            edges.append({"a": pair["a"], "b": pair["b"], "media": route.get("media", "?"),
+        pin = pair.get("pinned")
+        routes = pair.get("routes")
+        if pair.get("error") or not pin or not isinstance(pin, dict) \
+                or not isinstance(routes, list):
+            continue
+        route = next((r for r in routes if isinstance(r, dict)
+                      and (r.get("a_ip"), r.get("b_ip")) == (pin.get("a_ip"), pin.get("b_ip"))), None)
+        a, b = pair.get("a"), pair.get("b")
+        if route and a and b:
+            edges.append({"a": a, "b": b, "media": route.get("media", "?"),
                           "gbps_a2b": route.get("gbps_a2b"), "gbps_b2a": route.get("gbps_b2a")})
     return edges
 
