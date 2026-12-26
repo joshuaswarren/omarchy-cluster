@@ -10,6 +10,7 @@ hardware cache-control instructions (clwb / dc cvac + fabric fence, reader
 invalidate) are documented mapping points of the msync / journal markers, not
 simulated.
 """
+import itertools
 import json
 import multiprocessing
 import os
@@ -18,6 +19,7 @@ import sys
 import threading
 import time
 import zlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -290,6 +292,28 @@ class TestW71Regressions:
         # and the window still publishes normally afterwards
         window.publish("after", b"ok")
         assert window.read("after") == b"ok"
+
+    def test_reader_backs_off_while_live_publisher_holds_odd_epoch(self, window, monkeypatch):
+        window.publish("live", b"stable")
+        sleeps = []
+
+        def finish_publish(delay):
+            sleeps.append(delay)
+            # Model the leaseholder reaching the release point while the
+            # reader yields. It still holds the lease until after the read.
+            struct.pack_into("<Q", window._map, kw._EPOCH_OFFSET, window.epoch() + 1)
+            window._flush_range(kw._EPOCH_OFFSET, 8)
+
+        # No real delay: each clock sample advances one tick, so a regressed
+        # spin loop cannot stall the test.
+        clock = itertools.count(step=0.001)
+        monkeypatch.setattr(kw, "time", SimpleNamespace(monotonic=clock.__next__, sleep=finish_publish))
+        with kw._FabricLease(window.lease_path, 0):
+            self._force_odd(window)
+            assert window.read("live") == b"stable"
+        assert len(sleeps) == 1 and sleeps[0] > 0
+        assert not any(event.startswith("odd-repair:") for event in window._journal)
+
 
     @staticmethod
     def _force_odd(window):

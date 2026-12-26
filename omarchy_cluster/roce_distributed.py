@@ -185,7 +185,7 @@ class TensorDistributedGroup:
 
     def __init__(self, channel, rank, transport_name="rocev2",
                  max_bytes=None, timeout_s=30.0, native=True, wire_bf16=False,
-                 peer_bcast=False):
+                 peer_bcast=False, q6_score_overlap=False):
         if rank not in (0, 1):
             raise ValueError("2-node TensorDistributedGroup expects rank 0 or 1")
         self._channel = channel
@@ -205,6 +205,7 @@ class TensorDistributedGroup:
         # payload and, under pipelined mode, the sender's whole exchange
         # wait. Off (older peer) keeps every collective an exchange.
         self.peer_bcast = bool(peer_bcast)
+        self.q6_score_overlap = q6_score_overlap
         self._is_roce = isinstance(channel, roce_transport.RoceTensorChannel)
         self._max_bytes = int(
             max_bytes or getattr(channel, "max_bytes", 16 << 20))
@@ -472,6 +473,23 @@ class TensorDistributedGroup:
             self.stats.recvs += 1
             self.stats.bytes_recv += nbytes
         return out
+
+    def _gather_raw_into(self, src, dst):
+        """Gather two packed byte panels into an owned, rank-major slot."""
+        nbytes = len(src)
+        start = self._rank * nbytes
+        other = self._peer() * nbytes
+        dst[start:start + nbytes] = src
+        with self._lock:
+            self._ensure_open()
+            self._sync_native_before_py_locked()
+            t0 = time.perf_counter()
+            dst[other:other + nbytes] = self._exchange_bytes(src)
+            self._sync_native_after_py_locked()
+            self.stats.comm_us += (time.perf_counter() - t0) * 1e6
+            self.stats.all_gathers += 1
+            self.stats.bytes_sent += nbytes
+            self.stats.bytes_recv += nbytes
 
     def all_gather(self, x, group=None, stream=None):
         mv, nbytes, shape, dtype, _keep = _to_raw_mv(x)
@@ -782,6 +800,8 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
     if bcast is None:
         bcast = _tcp_bcast_default()
     bcast = bool(bcast)
+    from .q6_score import requested as q6_score_requested
+    q6_score_overlap = parallel == "pipeline" and q6_score_requested()
 
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -794,6 +814,7 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
                                    "pipelined": pipelined,
                                    "wire_bf16": wire_bf16,
                                    "bcast": bcast,
+                                   "q6_score_overlap": q6_score_overlap,
                                    "reason": "tcp requested"})
             peer = _recv_json_line(sock)
             _check_parallel_match(parallel, peer)
@@ -811,7 +832,8 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
                 tcp_ch, rank=rank, transport_name="tcp",
                 max_bytes=shared_max, timeout_s=timeout_s,
                 wire_bf16=wire_bf16 and bool(peer.get("wire_bf16")),
-                peer_bcast=bcast and bool(peer.get("bcast")))
+                peer_bcast=bcast and bool(peer.get("bcast")),
+                q6_score_overlap=q6_score_overlap and peer.get("q6_score_overlap") is True)
     except BaseException:
         sock.close()
         raise
@@ -846,6 +868,7 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
             "pipelined": pipelined,
             "wire_bf16": wire_bf16,
             "bcast": bcast,
+            "q6_score_overlap": q6_score_overlap,
             "reason": reason,
         })
         peer = _recv_json_line(sock)
@@ -870,7 +893,8 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
                     roce_ch, rank=rank, transport_name="rocev2",
                     max_bytes=shared_max, timeout_s=timeout_s,
                     wire_bf16=wire_bf16 and bool(peer.get("wire_bf16")),
-                    peer_bcast=bcast and bool(peer.get("bcast")))
+                    peer_bcast=bcast and bool(peer.get("bcast")),
+                    q6_score_overlap=q6_score_overlap and peer.get("q6_score_overlap") is True)
             if not peer_conn.get("connected"):
                 peer_reason = peer_conn.get("reason") or "connect failed"
 
@@ -894,7 +918,8 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
             tcp_ch, rank=rank, transport_name="tcp",
             max_bytes=shared_max, timeout_s=timeout_s,
             wire_bf16=wire_bf16 and bool(peer.get("wire_bf16")),
-            peer_bcast=bcast and bool(peer.get("bcast")))
+            peer_bcast=bcast and bool(peer.get("bcast")),
+            q6_score_overlap=q6_score_overlap and peer.get("q6_score_overlap") is True)
     except BaseException:
         if roce_ch is not None:
             roce_ch.close()
@@ -1128,6 +1153,9 @@ class _DistributedPatch:
         # decode can be send/recv_like instead of exchanges.
         dist._omarchy_bcast = bool(getattr(self.group, "peer_bcast", False))
         self._added.append("_omarchy_bcast")
+        if getattr(self.group, "q6_score_overlap", False):
+            dist._omarchy_q6_score_exchange = self.group._gather_raw_into
+            self._added.append("_omarchy_q6_score_exchange")
         return self
 
     def restore(self):
@@ -1309,7 +1337,9 @@ def enable_pipeline_layers(model):
             emb.scales.dtype if hasattr(emb, "scales") else emb.weight.dtype)
     elif inner_cls not in _PIPELINED_INNER_CACHE:
         class _PipelinedInner(PipelineMixin, inner_cls):
-            def __call__(self, inputs, cache=None, input_embeddings=None):
+            _omarchy_score_panels = True
+
+            def __call__(self, inputs, cache=None, input_embeddings=None, *, score_finish=None):
                 pipeline_rank = self.pipeline_rank
                 pipeline_size = self.pipeline_size
                 if pipeline_rank < pipeline_size - 1:
@@ -1337,6 +1367,8 @@ def enable_pipeline_layers(model):
                     if (cache and cache[-1] is not None and
                             getattr(cache[-1], "keys", None) is not None):
                         cache[-1].keys = mx.depends(cache[-1].keys, h)
+                if score_finish is not None:
+                    return score_finish(h)
                 if (pipeline_size >= 2 and getattr(
                         mx.distributed, "_omarchy_bcast", False)):
                     h = _bcast_relay(h, mx, pipeline_rank, pipeline_size)

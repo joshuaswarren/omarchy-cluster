@@ -352,10 +352,9 @@ class SlotWindow:
     def read(self, name: str) -> bytes:
         """Read one published slot. Lock-free on the hot path: no node-local
         lock, no fabric lease — the window epoch seqlock guards the read.
-        - epoch odd  -> a publisher may be mid-write: spin; if the epoch is
-          STILL odd, try the fabric lease with no wait (exclusive => no
-          publisher is alive => the odd epoch is a dead publisher: repair to
-          even and proceed) — w71's kill-while-odd fix.
+        - epoch odd  -> probe the fabric lease without waiting. If it is
+          busy, yield briefly to the publisher; if free, repair the orphaned
+          odd epoch (w71's kill-while-odd fix).
         - epoch even and moved across the snapshot -> raced a publish: retry.
         - epoch even and stable -> the snapshot is complete: an absent name
           raises KeyError AT ONCE; a CRC failure is genuine and raises
@@ -367,6 +366,7 @@ class SlotWindow:
             if e1 & 1:
                 # odd: either a live publisher (hold the lease) or a dead
                 # one (lease free). Probe the lease with no wait.
+                busy = False
                 try:
                     with _FabricLease(self.lease_path, 0):
                         now = self._epoch()
@@ -379,11 +379,15 @@ class SlotWindow:
                             self._flush_range(_EPOCH_OFFSET, 8)
                             self._journal.append("odd-repair:%d" % (now + 1))
                 except LeaseHeld:
-                    pass  # a live publisher holds it; its publish repairs
+                    busy = True
                 if time.monotonic() > deadline:
                     raise SlotCorrupt(
                         "%s: the window stayed mid-publish for %ds" % (name, 2))
                 self.barrier_reader_invalidate(self._epoch())
+                if busy:
+                    # Contending readers must not hammer open/flock/close
+                    # while the writer needs CPU to finish its publish.
+                    time.sleep(0.001)
                 continue
             self.barrier_reader_invalidate(e1)
             found = None
