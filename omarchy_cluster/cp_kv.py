@@ -41,6 +41,9 @@ def stage_batches(chunks, batch=STAGE_BATCH, stage_len=None):
     cur = []
     cur_total = 0
     for src_off, n in chunks:
+        if src_off < 0:
+            raise ValueError(f"negative chunk offset {src_off}: a staged read "
+                             "starts at the source base or later")
         if n < 0:
             raise ValueError("negative chunk length")
         if stage_len is not None and n > stage_len:
