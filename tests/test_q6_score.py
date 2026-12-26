@@ -50,6 +50,37 @@ def test_panel_projection_matches_batched_q6_on_two_ranks(roce, dtype):
         chain.close()
 
 
+def test_score_imports_only_rank_zero_rows_even_on_the_short_panel(monkeypatch):
+    x = np.zeros((1, 5, 33), dtype=np.float32)
+    root = (np.arange(x.size, dtype=np.float32) - 23).reshape(x.shape)
+    root[0, -1, -1] = np.inf
+    root_frame = wire.pack(root, "q6", ScoreMX)
+    peer_frame = wire.pack(-root, "q6", ScoreMX)
+    expected = wire.unpack(root_frame, root, "q6", ScoreMX)
+    calls = []
+    finishes = []
+    decode = wire._q6_unpack
+
+    def seen(frame, shape, dtype, mx):
+        finishes.append((frame.shape, shape))
+        return decode(frame, shape, dtype, mx)
+
+    def exchange(src, dst):
+        stride = root_frame.shape[1]
+        n = len(src) // stride
+        start = sum(calls)
+        calls.append(n)
+        assert len(dst) == 2 * len(src)
+        dst[:len(src)] = root_frame[start:start + n].tobytes()
+        dst[len(src):] = peer_frame[start:start + n].tobytes()
+
+    monkeypatch.setattr(wire, "_q6_unpack", seen)
+    panels = q6_score.gather_project(x, ScoreMX, exchange, lambda h, _: h, rows=2)
+    assert calls == [2, 2, 1]
+    assert finishes == [((n, root_frame.shape[1]), (1, n, 33)) for n in calls]
+    assert np.concatenate(panels, axis=1).tobytes() == expected.tobytes()
+
+
 @pytest.mark.parametrize("wants", [(True, True), (True, False), (False, True)])
 def test_panel_schedule_requires_both_hello_capabilities(wants, monkeypatch):
     local = threading.local()
