@@ -243,6 +243,27 @@ def test_pooled_registration_savings_counts_the_win():
     assert pooled_registration_savings(pool, 0, shim) == 0
 
 
+def test_prime_registers_the_arena_once_and_windows_are_disjoint():
+    shim = FakeShim(); shim.open()
+    slab = MrSlab(shim, per_rung=2).prime()
+    # One registration for the whole arena: the flat shim ABI holds a single
+    # MR per handle, so the ladder is one carve, not eighteen registers.
+    assert shim.calls.count("register") == 1
+    a = slab.lease(1 << 20)
+    b = slab.lease(1 << 20)  # same rung, both outstanding
+    assert a._offset != b._offset
+    assert a._offset + a.size <= b._offset or b._offset + b.size <= a._offset
+    # Writes through one lease never surface through the other.
+    a.write_local(0, b"\x11" * 8)
+    assert bytes(b.buffer_view(0, 8)) == b"\x00" * 8
+    assert bytes(a.buffer_view(0, 8)) == b"\x11" * 8
+    assert shim.wire[a._offset:a._offset + 8] == b"\x11" * 8
+    # The lease presents its own window identity, not the shim's base.
+    assert a.vaddr() == shim.vaddr() + a._offset
+    a.buffer_view(0, 4)[0:2] = b"\x22\x22"
+    assert shim.wire[a._offset:a._offset + 2] == b"\x22\x22"  # the view is carved at the offset
+
+
 def test_links_over_a_leased_slab_arm_and_connect():
     shim = FakeShim(); shim.open()
     slab = MrSlab(shim, per_rung=2).prime()
