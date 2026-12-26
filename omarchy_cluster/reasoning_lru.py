@@ -136,11 +136,14 @@ class ReasoningLRU:
                 "entries": len(self._data),
             }
 
+    def _prepare_owned_messages(self, messages: list[dict[str, Any]]) -> dict[str, int]:
+        ingested = self.ingest_messages(messages)
+        filled = self.hydrate_messages(messages)
+        return {"ingested": ingested, "hydrated": filled}
+
     def prepare_messages(self, messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, int]]:
         msgs = copy.deepcopy(messages)
-        ingested = self.ingest_messages(msgs)
-        filled = self.hydrate_messages(msgs)
-        return msgs, {"ingested": ingested, "hydrated": filled}
+        return msgs, self._prepare_owned_messages(msgs)
 
 
 def prepare_chat_request(
@@ -148,7 +151,9 @@ def prepare_chat_request(
     cache: ReasoningLRU | None,
     *,
     enabled: bool | None = None,
+    in_place: bool = False,
 ) -> tuple[dict[str, Any], dict[str, int]]:
+    """Restore cached reasoning. Only opt into mutation for a request-owned message tree."""
     stats = {"ingested": 0, "hydrated": 0, "skipped": True}
     if enabled is None:
         enabled = _enabled()
@@ -157,10 +162,12 @@ def prepare_chat_request(
     msgs = body.get("messages")
     if not isinstance(msgs, list):
         return body, stats
-    out = copy.deepcopy(body)
-    prepared, inner = cache.prepare_messages(msgs)
-    out["messages"] = prepared
-    return out, {"ingested": inner["ingested"], "hydrated": inner["hydrated"], "skipped": False}
+    if in_place:
+        out, inner = body, cache._prepare_owned_messages(msgs)
+    else:
+        out = copy.deepcopy(body)
+        out["messages"], inner = cache.prepare_messages(msgs)
+    return out, {**inner, "skipped": False}
 
 
 def record_chat_completion(
