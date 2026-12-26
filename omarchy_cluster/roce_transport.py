@@ -129,7 +129,51 @@ def _f32_to_bf16_py(f):
     return ((u + 0x7FFF + lsb) >> 16) & 0xFFFF
 
 
+# Below this size the scalar loops are cheaper than setting up NumPy views.
+_X16_NUMPY_MIN_BYTES = 512
+
+_np_cache = []
+
+
+def _numpy():
+    # The no-shim paths also run on minimal hosts without NumPy.
+    if not _np_cache:
+        try:
+            import numpy
+        except ImportError:
+            numpy = None
+        _np_cache.append(numpy)
+    return _np_cache[0]
+
+
+def _add_bf16_bytes_np(dst_bytes, src_bytes, np):
+    """The bf16 pair sum the shim's kernel does, vectorized: each code widened
+    to its f32 bits, added in f32, packed back with the same RNE rules."""
+    d = np.frombuffer(dst_bytes, dtype="<u2").astype(np.uint32)
+    s = np.frombuffer(src_bytes, dtype="<u2").astype(np.uint32)
+    with np.errstate(all="ignore"):
+        total = (d << 16).view(np.float32) + (s << 16).view(np.float32)
+    u = total.view(np.uint32)
+    nan = (u & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    packed = np.where(nan, (u >> 16) | np.uint32(0x40),
+                      (u + np.uint32(0x7FFF) + ((u >> 16) & np.uint32(1))) >> 16)
+    return packed.astype("<u2").tobytes()
+
+
+def _add_f16_bytes_np(dst_bytes, src_bytes, np):
+    """The f16 pair sum the shim's kernel does, vectorized: f32 accumulate and
+    one IEEE round back to f16 (NumPy's cast is round-to-nearest-even)."""
+    d = np.frombuffer(dst_bytes, dtype="<f2").astype(np.float32)
+    s = np.frombuffer(src_bytes, dtype="<f2").astype(np.float32)
+    with np.errstate(all="ignore"):
+        total = d + s
+        return total.astype("<f2").tobytes()
+
+
 def _add_bf16_bytes_py(dst_bytes, src_bytes):
+    np = _numpy() if len(dst_bytes) >= _X16_NUMPY_MIN_BYTES else None
+    if np is not None:
+        return _add_bf16_bytes_np(dst_bytes, src_bytes, np)
     import array
     a = array.array("H")
     b = array.array("H")
@@ -141,6 +185,9 @@ def _add_bf16_bytes_py(dst_bytes, src_bytes):
 
 
 def _add_f16_bytes_py(dst_bytes, src_bytes):
+    np = _numpy() if len(dst_bytes) >= _X16_NUMPY_MIN_BYTES else None
+    if np is not None:
+        return _add_f16_bytes_np(dst_bytes, src_bytes, np)
     n = len(dst_bytes) // 2
     fmt = "<%de" % n
     a = struct.unpack(fmt, dst_bytes)
