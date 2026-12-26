@@ -1,49 +1,80 @@
-"""Registration-pool microbenchmark: the deliverable is the registration
-count the pool eliminates per hop, measured over the shim's own call log
-(exact on FakeShim; the same counter is wall-clock on a real device).
-
-The one-shot path pays `ibv_reg_mr` per link arm; the pooled path pays it
-once per slab rung at prime time and every subsequent arm is a bookkeeping
-hit. Run it to get the PR's headline number for your device."""
+"""Compare registration counts on one-shot and pooled FakeShim hops."""
 import os
 import sys
+from contextlib import closing
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from omarchy_cluster.roce_pool import (ConnectionPool, MrSlab,
-                                       pooled_registration_savings)
-from omarchy_cluster.roce_transport import FakeShim
+from omarchy_cluster.roce_pool import ConnectionPool, MrSlab
+from omarchy_cluster.roce_transport import FakeShim, RoceLink
+
+BUF_LEN = 1 << 20
+
+
+def _open_shim(peer=None):
+    shim = FakeShim()
+    shim.open()
+    shim.peer = peer
+    return shim
 
 
 def _record(shim):
-    return {"gid": shim.gid(), "qp": shim.qp_num(), "psn": shim.psn(),
-            "rkey": shim.rkey(), "vaddr": shim.vaddr()}
+    return {"gid": shim.gid(index=1), "qp_num": shim.qp_num(), "psn": shim.psn(),
+            "rkey": shim.rkey(), "vaddr": shim.vaddr(), "buf_len": shim.buf_len()}
+
+
+def _write_hop(link):
+    link.shim.write_local(0, b"x")
+    link.shim.post_write(0, 1)
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     hops = int(argv[0]) if argv else 100
+    if hops <= 0:
+        raise ValueError("hops must be positive")
 
-    # one-shot: a fresh shim (and registration) per hop
     one_shot = 0
-    for _ in range(hops):
-        shim = FakeShim()
-        shim.open()
-        shim.register(1 << 20)
-        one_shot += 1
+    with closing(_open_shim()) as peer:
+        peer.register(BUF_LEN)
+        record = _record(peer)
+        for _ in range(hops):
+            with closing(_open_shim(peer)) as shim:
+                link = RoceLink(shim, "sender", buf_len=BUF_LEN)
+                link.connect(record)
+                _write_hop(link)
+                one_shot += shim.calls.count("register")
 
-    # pooled: one slab ladder primed once, every hop a lease hit
-    shim = FakeShim()
-    shim.open()
-    pool_shim = MrSlab(shim, per_rung=2).prime()
-    pool = ConnectionPool(lambda: pool_shim)
-    saved = pooled_registration_savings(pool, hops)
+        with closing(_open_shim(peer)) as backing:
+            slab = MrSlab(backing, per_rung=2).prime()
+            pooled_shims = [backing]
 
+            def open_fallback():
+                shim = _open_shim(peer)
+                pooled_shims.append(shim)
+                return shim
+
+            pool = ConnectionPool(open_fallback, slab=slab)
+            try:
+                for _ in range(hops):
+                    link = pool.acquire(record, role="sender", buf_len=BUF_LEN)
+                    try:
+                        _write_hop(link)
+                    finally:
+                        pool.release(link, record)
+            finally:
+                pool.drop_stale([])
+            pooled = sum(shim.calls.count("register") for shim in pooled_shims)
+
+    saved = one_shot - pooled
     return {"hops": hops,
             "one_shot_registrations": one_shot,
-            "pooled_registrations": pool_shim.stats["registrations"],
+            "pooled_registrations": pooled,
             "registrations_saved": saved,
-            "saved_per_hop": saved / hops}
+            "saved_per_hop": saved / hops,
+            "fresh_links": pool.stats["fresh"],
+            "reused_links": pool.stats["reuses"],
+            "slab_register_hits": slab.stats["register_hits"]}
 
 
 if __name__ == "__main__":

@@ -177,33 +177,43 @@ class ConnectionPool:
                 link = idle.pop()
                 self.stats["reuses"] += 1
                 return link
-        shim = self._shim_factory()
-        lease = None
-        if self.slab is not None:
-            lease = self.slab.lease(slab_size_for(buf_len))
+        lease = self.slab.lease(buf_len) if self.slab is not None else None
+        shim = lease if lease is not None else self._shim_factory()
+        try:
+            link = RoceLink(shim, role, buf_len=buf_len, ring=self.ring)
+            link.connect(peer_info)
+        except BaseException:
             if lease is not None:
-                shim = lease  # lease.register answers; the rest forwards
-        link = RoceLink(shim, role, buf_len=buf_len, ring=self.ring)
-        if lease is not None:
-            self._leases[id(link)] = lease
-        link.connect(peer_info)
+                lease.release()
+            else:
+                shim.close()
+            raise
         with self._lock:
+            if lease is not None:
+                self._leases[id(link)] = lease
             self.stats["fresh"] += 1
             self._live[key] = self._live.get(key, 0) + 1
         return link
 
     def release(self, link, record):
-        """Return a link to the idle pool (dropped when the pool is full).
-        A dropped link's slab lease goes back to the slab."""
+        """Return a link and its lease to idle storage, or retire both when full."""
         key = self.peer_key(record)
-        lease = self._leases.pop(id(link), None)
         with self._lock:
             bucket = self._idle.setdefault(key, [])
-            if len(bucket) >= self.max_links:
-                if lease is not None:
-                    lease.release()
+            if len(bucket) < self.max_links:
+                bucket.append(link)
                 return
-            bucket.append(link)
+            lease = self._leases.pop(id(link), None)
+        self._retire(link, lease)
+
+    @staticmethod
+    def _retire(link, lease):
+        link.connected = False
+        # Closing a lease's forwarding shim would close the shared slab backing.
+        if lease is not None:
+            lease.release()
+        else:
+            link.shim.close()
 
     def drop_stale(self, live_records):
         """Forget idle links whose peer record is no longer in `live_records`
@@ -212,19 +222,15 @@ class ConnectionPool:
         a live link handed out against a dead peer fails on its next op, the
         same way the direct path does. Returns the count."""
         live = {self.peer_key(r) for r in live_records}
-        total = 0
+        retired = []
         with self._lock:
-            for key in list(self._idle):
-                if key not in live:
-                    dropped = 0
-                    for link in self._idle.pop(key):
-                        lease = self._leases.pop(id(link), None)
-                        if lease is not None:
-                            lease.release()
-                        dropped += 1
-                    self.stats["evicted_stale"] += dropped
-                    total += dropped
-        return total
+            for key in self._idle.keys() - live:
+                for link in self._idle.pop(key):
+                    retired.append((link, self._leases.pop(id(link), None)))
+            self.stats["evicted_stale"] += len(retired)
+        for link, lease in retired:
+            self._retire(link, lease)
+        return len(retired)
 
 
 def pooled_registration_savings(pool, hops, shim=None):
@@ -238,5 +244,6 @@ def pooled_registration_savings(pool, hops, shim=None):
     if hops < 1:
         return 0
     if shim is None:
-        return max(hops - pool.stats.get("registrations", 0), 0)
+        prime_count = pool.slab.stats["registrations"] if pool.slab is not None else 0
+        return max(hops - prime_count, 0)
     return max(hops - shim.calls.count("register"), 0)

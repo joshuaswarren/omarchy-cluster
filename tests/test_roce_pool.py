@@ -9,10 +9,26 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import pytest
 
-from omarchy_cluster.roce_pool import (ConnectionPool, MrSlab, SlabLease,
-                                      pooled_registration_savings,
-                                      slab_size_for)
-from omarchy_cluster.roce_transport import FakeShim, RoceLink
+from omarchy_cluster.microbench_registration import main as registration_bench
+from omarchy_cluster.roce_pool import (
+    ConnectionPool,
+    MrSlab,
+    SlabLease,
+    pooled_registration_savings,
+    slab_size_for,
+)
+from omarchy_cluster.roce_transport import FakeShim, RoceLink, RoceUnavailable
+
+
+def _opened_shim():
+    shim = FakeShim()
+    shim.open()
+    return shim
+
+
+def _peer(shim):
+    return {"gid": shim.gid(), "qp_num": shim.qp_num(), "psn": shim.psn(),
+            "rkey": shim.rkey(), "vaddr": shim.vaddr(), "buf_len": 1 << 20}
 
 
 def test_slab_ladder_next_power_of_two():
@@ -113,25 +129,24 @@ def test_connection_pool_never_serves_a_restarted_peer():
 
 
 def test_drop_stale_closes_evicted_peer_links():
-    shim = FakeShim(); shim.open()
-    pool = ConnectionPool(lambda: shim, max_links=2)
-    keep = {"gid": shim.gid(), "qp_num": 1, "psn": 1, "rkey": 7,
-            "vaddr": 0x1000, "buf_len": 1 << 20}
+    pool = ConnectionPool(_opened_shim, max_links=2)
+    keep = _peer(_opened_shim())
     gone = dict(keep, qp_num=2)
     stale2 = dict(keep, qp_num=3)
-    pool.release(pool.acquire(keep), keep)
-    pool.release(pool.acquire(gone), gone)
-    pool.release(pool.acquire(stale2), stale2)
+    links = []
+    for record in (keep, gone, stale2):
+        link = pool.acquire(record)
+        pool.release(link, record)
+        links.append(link)
     dropped = pool.drop_stale([keep])
-    assert dropped == 2   # gone and stale2 are both stale against [keep]
+    assert dropped == 2
     assert pool.stats["evicted_stale"] == 2
+    assert [link.shim.closed for link in links] == [False, True, True]
 
 
 def test_pool_release_respects_max_links():
-    shim = FakeShim(); shim.open()
-    pool = ConnectionPool(lambda: shim, max_links=1)
-    info = {"gid": shim.gid(), "qp_num": 1, "psn": 1, "rkey": 7,
-            "vaddr": 0x1000, "buf_len": 1 << 20}
+    pool = ConnectionPool(_opened_shim, max_links=1)
+    info = _peer(_opened_shim())
     a = pool.acquire(info)
     b = pool.acquire(info)
     pool.release(a, info)
@@ -139,6 +154,77 @@ def test_pool_release_respects_max_links():
     assert pool.stats["reuses"] == 0
     c = pool.acquire(info)
     assert c is a          # a (the first released) is the pooled one
+    assert b.shim.closed and not a.shim.closed
+
+
+def test_idle_and_reused_link_keeps_lease_until_stale_eviction():
+    shim = _opened_shim()
+    slab = MrSlab(shim, per_rung=1).prime()
+    pool = ConnectionPool(lambda: pytest.fail("leased link opened a fallback shim"), slab=slab)
+    peer = _peer(shim)
+    link = pool.acquire(peer)
+    pool.release(link, peer)
+    assert slab.stats["leases_out"] == 1
+    assert slab.lease(1 << 20) is None
+    assert pool.acquire(peer) is link
+    pool.release(link, peer)
+
+    assert pool.drop_stale([]) == 1
+    assert pool.drop_stale([]) == 0
+    assert slab.stats["leases_out"] == 0
+    assert not shim.closed
+    assert not link.connected
+    assert slab.lease(1 << 20) is not None
+
+
+def test_full_idle_bucket_returns_only_the_dropped_lease():
+    shim = _opened_shim()
+    slab = MrSlab(shim, per_rung=2).prime()
+    pool = ConnectionPool(_opened_shim, slab=slab, max_links=1)
+    peer = _peer(shim)
+    retained, dropped = pool.acquire(peer), pool.acquire(peer)
+
+    pool.release(retained, peer)
+    pool.release(dropped, peer)
+    assert slab.stats["leases_out"] == 1
+    assert retained.connected and not dropped.connected
+    assert not shim.closed
+    assert pool.drop_stale([]) == 1
+    assert slab.stats["leases_out"] == 0
+
+
+def test_failed_unleased_connect_closes_its_shim():
+    shim = _opened_shim()
+    pool = ConnectionPool(lambda: shim)
+    peer = dict(_peer(shim), buf_len=2 << 20)
+    with pytest.raises(RoceUnavailable, match="mismatches local"):
+        pool.acquire(peer)
+    assert shim.closed
+    assert pool.stats["fresh"] == 0
+
+
+def test_connect_failure_returns_lease_for_next_acquire():
+    shim = _opened_shim()
+    slab = MrSlab(shim, per_rung=1).prime()
+    pool = ConnectionPool(lambda: pytest.fail("leased link opened a fallback shim"), slab=slab)
+    peer = _peer(shim)
+    with pytest.raises(RoceUnavailable, match="mismatches local"):
+        pool.acquire(dict(peer, buf_len=2 << 20))
+    assert slab.stats["leases_out"] == 0
+    assert not pool._leases
+    assert pool.stats["fresh"] == 0
+    assert not shim.closed
+    assert pool.acquire(peer).connected
+
+
+def test_registration_bench_arms_and_reuses_links():
+    result = registration_bench(["24"])
+    assert result["one_shot_registrations"] == 24
+    assert result["pooled_registrations"] == 18
+    assert result["registrations_saved"] == 6
+    assert result["fresh_links"] == 1
+    assert result["reused_links"] == 23
+    assert result["slab_register_hits"] == 1
 
 
 def test_pooled_registration_savings_counts_the_win():
@@ -153,6 +239,7 @@ def test_pooled_registration_savings_counts_the_win():
     saved = pooled_registration_savings(pool, 100, shim)
     # the shim's log is the truth: prime (36) is all the registration there was
     assert saved == 100 - shim.calls.count("register") == 64
+    assert pooled_registration_savings(pool, 100) == 64
     assert pooled_registration_savings(pool, 0, shim) == 0
 
 
