@@ -404,3 +404,155 @@ def test_new_detokenizer_handles_slots_plus_read_only_property():
     assert detok.tokens == []
     assert detok.offset == 0
     assert detok._tokenizer is tok.detokenizer._tokenizer
+
+
+def _finish(job, limit=256):
+    for _ in range(limit):
+        try:
+            next(job)
+        except StopIteration as done:
+            return done.value
+    pytest.fail("job did not finish")
+
+
+@pytest.mark.parametrize("hyper", [False, True])
+def test_warm_one_token_fast_join_emits_first_token_on_first_turn_against_pf2048(hyper):
+    adapter, calls, fences, _ = fake_backend(8, hyper)
+    adapter.clone = True
+    prefix = [4, 5]
+    _finish(adapter.generate(prefix + [1], 1, Tokenizer(), None, None))
+    assert adapter.checkpoint.tokens == tuple(prefix)
+
+    calls.clear()
+    fences.clear()
+    events = []
+    join_res = {}
+
+    def run_primary():
+        # pf2048 primary takes ceil(19/8) = 3 slices before decode.
+        res = yield from adapter.generate([0] * 2048, 1, Tokenizer(), None,
+                                          lambda t: events.append(("primary_tok", t)))
+        events.append(("primary_done", res["completion_tokens"]))
+
+    def run_join():
+        res = yield from adapter.generate(prefix + [2], 2, Tokenizer(), None,
+                                          lambda t: events.append(("join_tok", t)))
+        join_res.update(res)
+
+    admitted = False
+
+    def traced_primary():
+        gen = run_primary()
+        slices = 0
+        for item in gen:
+            slices += 1
+            events.append(("primary_slice", slices))
+            yield item
+
+    def take_join():
+        nonlocal admitted
+        if not admitted:
+            admitted = True
+            return run_join()
+        return None
+
+    mp.serve_pair(traced_primary(), take_join)
+    assert join_res["cloned_prompt_tokens"] == 2
+    assert join_res["finish_reason"] == "stop"
+    # Fast-join emitted its first token immediately after primary slice 1, NOT after all 3 slices!
+    first_join_idx = next(i for i, e in enumerate(events) if e[0] == "join_tok")
+    slices_before = [e[1] for e in events[:first_join_idx] if e[0] == "primary_slice"]
+    assert slices_before == [1]
+
+
+def test_live_serve_pair_cross_slot_clone_hits_while_primary_is_decoding():
+    adapter, _, _, _ = fake_backend(8)
+    adapter.clone = True
+    tok = _SharedTokenizer()
+    shared = [1, 2, 0]
+    primary_res, join_res = {}, {}
+    primary_tokens = []
+
+    def run_primary():
+        res = yield from adapter.generate(shared + [1], 4, tok, None, primary_tokens.append)
+        primary_res.update(res)
+
+    def run_join():
+        res = yield from adapter.generate(shared + [4], 4, tok, None, None)
+        join_res.update(res)
+
+    admitted = False
+
+    def take_join():
+        nonlocal admitted
+        # Admit the join once primary has emitted its first decode token (still decoding 3 more).
+        if not admitted and len(primary_tokens) == 1:
+            admitted = True
+            return run_join()
+        return None
+
+    mp.serve_pair(run_primary(), take_join)
+    assert admitted
+    assert primary_res["cloned_prompt_tokens"] == 0
+    assert join_res["cloned_prompt_tokens"] == len(shared)
+    assert primary_res["text"] == "[2][3][4][5]!"
+    assert join_res["text"] == "[5][6]!"
+
+
+def test_shared_system_prefix_discovers_lcp_and_reuses_across_queries_and_pf2048():
+    adapter, calls, _, _ = fake_backend(8)
+    adapter.clone = True
+    sys_prefix = [i % 6 for i in range(32)]
+
+    # Request 0: cold, no manual priming.
+    r0 = _finish(adapter.generate(sys_prefix + [1, 2, 3, 4], 1, Tokenizer(), None, None))
+    assert r0["cloned_prompt_tokens"] == 0
+
+    # Request 1: shares sys_prefix (32 >= 16), discovers LCP=32 and captures forward.
+    r1 = _finish(adapter.generate(sys_prefix + [5, 5, 5, 1], 1, Tokenizer(), None, None))
+    assert r1["cloned_prompt_tokens"] == 0
+
+    # Requests 2..7: every distinct query hits sys_prefix (32), which stays MRU across LRU evictions.
+    for q in range(6):
+        calls.clear()
+        rk = _finish(adapter.generate(sys_prefix + [q % 5, 4, 3, 2], 1, Tokenizer(), None, None))
+        assert rk["cloned_prompt_tokens"] == 32
+        # Only the 4-token suffix is processed (3 tokens prefill + 1 final token = 2 * 19 layers).
+        assert len(calls) == 38
+
+    # pf2048 prompt sharing sys_prefix also forks the 32-token checkpoint.
+    calls.clear()
+    rlong = _finish(adapter.generate(sys_prefix + [0] * 2016, 1, Tokenizer(), None, None))
+    assert rlong["cloned_prompt_tokens"] == 32
+    assert [count for _, _, count, _ in calls] == [2016] * 19
+
+    # Resetting checkpoint clears the entire pool and remembered prefixes (live-env change).
+    adapter.checkpoint = None
+    assert adapter.checkpoint is None
+    assert len(adapter._checkpoints) == 0
+    rmiss = _finish(adapter.generate(sys_prefix + [2, 2, 2, 2], 1, Tokenizer(), None, None))
+    assert rmiss["cloned_prompt_tokens"] == 0
+
+
+def test_pf2048_teaches_shared_prefix_boundary_to_subsequent_pf2048_and_fast_join():
+    adapter, calls, _, _ = fake_backend(8)
+    adapter.clone = True
+    sys_prefix = [i % 5 for i in range(64)]
+
+    # Cold pf2048 records only its 512-token prefix IDs, no cached KV/GDN yet.
+    r0 = _finish(adapter.generate(sys_prefix + [1] * 1984, 1, Tokenizer(), None, None))
+    assert r0["cloned_prompt_tokens"] == 0
+    assert len(adapter._checkpoints) == 0
+
+    # Second pf2048 discovers LCP=64, captures sys_prefix forward, then runs remaining 1984 tokens.
+    calls.clear()
+    r1 = _finish(adapter.generate(sys_prefix + [2] * 1984, 1, Tokenizer(), None, None))
+    assert r1["cloned_prompt_tokens"] == 0
+    assert [count for _, _, count, _ in calls] == [64] * 19 + [1984] * 19
+    assert adapter.checkpoint.tokens == tuple(sys_prefix)
+
+    # Fast-join immediately forks the 64-token checkpoint.
+    calls.clear()
+    r2 = _finish(adapter.generate(sys_prefix + [2], 1, Tokenizer(), None, None))
+    assert r2["cloned_prompt_tokens"] == 64
+    assert len(calls) == 19
