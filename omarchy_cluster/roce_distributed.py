@@ -338,14 +338,11 @@ class TensorDistributedGroup:
                                       timeout_s=self._timeout_s,
                                       wait_ack=True)
 
-    def _recv_bytes(self, nbytes):
+    def _recv_bytes(self, nbytes, out_mv=None):
         if not self._is_roce:
-            if nbytes == 0:
-                self._channel.recv_tensor_into(bytearray(), send_ack=True)
-                return memoryview(b"")
-            buf = self._rx_buf(nbytes)
-            out_mv = memoryview(buf)
-            if self._tcp_unchunked:
+            if out_mv is None:
+                out_mv = memoryview(self._rx_buf(nbytes) if nbytes else bytearray())
+            if nbytes == 0 or self._tcp_unchunked:
                 self._channel.recv_tensor_into(out_mv, send_ack=True)
                 return out_mv
             step = self._max_bytes
@@ -353,17 +350,17 @@ class TensorDistributedGroup:
                 self._channel.recv_tensor_into(
                     out_mv[off:off + step], send_ack=True)
             return out_mv
-        if nbytes == 0:
-            self._channel.recv_tensor(0, timeout_s=self._timeout_s,
-                                      send_ack=True, copy=False)
-            return memoryview(b"")
         step = self._max_bytes
         if nbytes <= step:
-            return self._channel.recv_tensor(
+            received = self._channel.recv_tensor(
                 nbytes, timeout_s=self._timeout_s,
                 send_ack=True, copy=False)
-        buf = self._rx_buf(nbytes)
-        out_mv = memoryview(buf)
+            if out_mv is None:
+                return received
+            out_mv[:] = received
+            return out_mv
+        if out_mv is None:
+            out_mv = memoryview(self._rx_buf(nbytes))
         for off in range(0, nbytes, step):
             cnt = min(step, nbytes - off)
             v = self._channel.recv_tensor(
@@ -410,6 +407,18 @@ class TensorDistributedGroup:
     def _ensure_open(self):
         if self._closed:
             raise roce_transport.RoceUnavailable("distributed group is closed")
+
+    def _recv_into(self, dst):
+        """Receive raw bytes from this hop's peer into a caller-owned byte view."""
+        with self._lock:
+            self._ensure_open()
+            self._sync_native_before_py_locked()
+            t0 = time.perf_counter()
+            self._recv_bytes(len(dst), dst)
+            self._sync_native_after_py_locked()
+            self.stats.comm_us += (time.perf_counter() - t0) * 1e6
+            self.stats.recvs += 1
+            self.stats.bytes_recv += len(dst)
 
     def send(self, x, dst, group=None, stream=None):
         if int(dst) != self._peer():
@@ -974,26 +983,30 @@ class PipelineGroup:
         below), rank 0 holds the total and it flows back down."""
         n = len(mv)
         r, size = self._rank, self._size
-        mine_and_below = bytes(mv)
+        full = bytearray(n * size)
+        out = memoryview(full)
+        start, end = n * r, n * (r + 1)
+        out[start:end] = mv
         if r < size - 1:
-            g, peer = self._hop(r + 1)
-            mine_and_below += bytes(g.recv_like(bytearray(n * (size - 1 - r)), peer))
+            below, below_peer = self._hop(r + 1)
+            # TCP receives straight into the result; RDMA copies each
+            # registered slot into its final offset before reusing it.
+            below._recv_into(out[end:])
         if r > 0:
-            g, peer = self._hop(r - 1)
-            g.send(mine_and_below, peer)
-            full = bytes(g.recv_like(bytearray(n * size), peer))
-        else:
-            full = mine_and_below
+            above, above_peer = self._hop(r - 1)
+            above.send(out[start:], above_peer)
+            # send() has consumed the suffix, so the broadcast can now
+            # overwrite it in place. The result never aliases hop staging.
+            above._recv_into(out)
         if r < size - 1:
-            g, peer = self._hop(r + 1)
-            g.send(full, peer)
+            below.send(out, below_peer)
         return full
 
     def all_gather(self, x, group=None, stream=None):
         mv, _nbytes, shape, dtype, _keep = _to_raw_mv(x)
         full = self._gather_bytes(mv)
         if not _is_mx_array(x):
-            return bytearray(full)
+            return full
         gshape = ((self._size,) if x.ndim == 0
                   else (self._size * shape[0],) + tuple(shape[1:]))
         return _from_raw_mv(memoryview(full), gshape, dtype, x)
