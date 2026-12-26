@@ -31,7 +31,7 @@ def test_matched_simulation_bounds_tail_and_refills_decode_slots():
     assert fixed["itl_samples"] == deadline["itl_samples"] == deadline["tokens"] - len(workload)
     assert deadline["peak_decode_batch"] == 2
     assert deadline["itl_p99_ms"] <= 60 < fixed["itl_p99_ms"]
-    assert deadline["in_budget_tokens_per_s"] > fixed["in_budget_tokens_per_s"]
+    assert deadline["itl_qualified_tokens_per_s"] > fixed["itl_qualified_tokens_per_s"]
 
 
 def test_rank_defers_score_and_drains_batch_before_live_env_changes(monkeypatch):
@@ -112,9 +112,7 @@ def test_real_hybrid_batches_unequal_cache_lengths_with_greedy_parity():
             value, self.pending = self.pending, ""
             return value
 
-    detok = Detokenizer()
-    detok.reset()
-    tok = SimpleNamespace(eos_token_ids={32}, detokenizer=detok)
+    tok = SimpleNamespace(eos_token_ids={32}, _detokenizer_class=lambda _: Detokenizer())
     worker = ContinuousBatch.load(TrackedModel(), tok, 2, 10.0)
     inputs = [([1, 2, 3], 6), ([4, 5, 6, 7, 8], 4), ([9, 10], 3)]
     jobs = deque((i, limit, False, None, queue.SimpleQueue(), False, None, prompt)
@@ -128,6 +126,7 @@ def test_real_hybrid_batches_unequal_cache_lengths_with_greedy_parity():
     while jobs:
         worker.serve(take(), take, lambda _: None)
     assert (2, 1) in widths, "parity must exercise real batched decode"
+    assert len({id(detok) for detok in worker.detokenizers}) == 2
     for result, (prompt, count) in zip(outputs, inputs):
         x, cache = mx.array([prompt]), model.make_cache()
         expected = []

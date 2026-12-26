@@ -4,7 +4,6 @@ One worker owns the model, a persistent decode batch and at most one prompt
 cache in prefill. The policy budgets non-preemptible work against the next
 batched decode deadline; a GPU/host overrun is measured, not preempted.
 """
-import copy
 import hashlib
 import math
 import os
@@ -128,7 +127,9 @@ class ContinuousBatch:
         self.slots = slots
         self.policy = DeadlinePolicy(target)
         self.prompt_batch = prompt_batch
-        self.detokenizer = detokenizer
+        # Build independent detokenizers up front: Qwen BPE initializes a
+        # vocabulary lookup, which should not run between two decode tokens.
+        self.detokenizers = [detokenizer() for _ in range(slots)]
         self.sync = sync
         self.peak_memory = peak_memory
         self.clock = clock
@@ -141,18 +142,11 @@ class ContinuousBatch:
 
         if getattr(model, "model_type", None) not in ("qwen3_next", "qwen3_5", "qwen3_5_moe"):
             raise ValueError("continuous batching requires an unsharded Qwen3-Next or Qwen3.5 text model")
-        prototype = tokenizer.detokenizer  # build the vocabulary lookup once, outside model service
+        # TokenizerWrapper's configured constructor preserves BPE/SPM options
+        # and never returns an already-active streaming state.
+        detokenizer_factory = tokenizer._detokenizer_class
         state_machine = SequenceStateMachine(
             {"normal": [([t], None) for t in tokenizer.eos_token_ids]}, initial="normal")
-
-        def detokenizer():
-            # Clone the pristine streaming state without copying the vocabulary table.
-            detok = copy.copy(prototype)
-            for name, value in vars(prototype).items():
-                if isinstance(value, (list, bytearray)) and not value:
-                    setattr(detok, name, value.copy())
-            detok.reset()
-            return detok
 
         def make_batch(uid, limit, sampler):
             return PromptProcessingBatch(
@@ -166,7 +160,8 @@ class ContinuousBatch:
                 mx.eval([cache.state for cache in changed_batch.prompt_cache])
             mx.synchronize()
 
-        return cls(slots, target, make_batch, detokenizer, fence, mx.get_peak_memory)
+        return cls(slots, target, make_batch, lambda: detokenizer_factory(tokenizer),
+                   fence, mx.get_peak_memory)
 
     def serve(self, first, take, sampler_for):
         """Run until the current cohort drains; take() never waits or skips the FIFO head."""
@@ -180,8 +175,8 @@ class ContinuousBatch:
                     if incoming is None:
                         incoming = take()
                     if incoming is not None:
-                        live[uid] = Slot(incoming, self.clock(), None)
-                        live[uid].detok = self.detokenizer()
+                        live[uid] = Slot(incoming, self.clock(), self.detokenizers.pop())
+                        live[uid].detok.reset()
                         prompt = self.prompt_batch(uid, incoming[1], sampler_for(incoming[3]))
                         tokens, offset = incoming[7], 0
                         uid += 1
@@ -217,7 +212,7 @@ class ContinuousBatch:
                     for reply in replies:
                         live[reply.uid].emit(reply, now, self.policy.target, self.peak_memory)
                         if reply.finish_reason is not None:
-                            del live[reply.uid]
+                            self.detokenizers.append(live.pop(reply.uid).detok)
                     if len(decode):
                         last_decode = now
                     else:
@@ -226,4 +221,5 @@ class ContinuousBatch:
         except Exception as exc:  # a shared decode failure invalidates every admitted cache
             error = {"error": f"{type(exc).__name__}: {exc}"}
             for slot in live.values():
+                self.detokenizers.append(slot.detok)
                 slot.item[4].put(error)

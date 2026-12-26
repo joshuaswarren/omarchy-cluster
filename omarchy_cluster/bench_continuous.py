@@ -83,6 +83,9 @@ def simulate(workload, *, slots=4, target=0.060, fixed=False):
     class Detokenizer:
         last_segment = ""
 
+        def reset(self):
+            pass
+
         def add_token(self, token):
             pass
 
@@ -111,7 +114,8 @@ def simulate(workload, *, slots=4, target=0.060, fixed=False):
     emitted = sum(map(len, timestamps))
     return {
         "tokens": emitted, "seconds": now, "tokens_per_s": emitted / now,
-        "in_budget_tokens_per_s": sum(g <= target for g in gaps) / now,
+        # A qualifying token has a predecessor and arrives within its ITL budget.
+        "itl_qualified_tokens_per_s": sum(g <= target for g in gaps) / now,
         "itl_p99_ms": p99(gaps) * 1000, "ttft_p99_ms": p99(ttft) * 1000,
         "itl_misses": sum(g > target for g in gaps), "itl_samples": len(gaps),
         "prefill_chunks": len(chunks), "peak_decode_batch": max(widths),
