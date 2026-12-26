@@ -31,6 +31,7 @@ what the sweep bench prints against its measured crossover.
 """
 
 import math
+import threading
 from array import array
 
 def F32(data=b""):
@@ -313,19 +314,47 @@ def ring_allreduce(xchg, rank, order, buf):
     return buf
 
 
+def _fan_out(fn, items):
+    """Run fn(item) for every item on its own thread and join them all.
+    A tree level's peer ops ride independent pairwise channels, so a
+    parent issuing them serially pays degree x hop where the level's
+    wall should be its slowest edge. The first error is re-raised."""
+    errs = []
+    ths = []
+
+    def run(it):
+        try:
+            fn(it)
+        except Exception as e:  # noqa: BLE001 - re-raised after the joins
+            errs.append(e)
+
+    for it in items:
+        t = threading.Thread(target=run, args=(it,), daemon=True)
+        t.start()
+        ths.append(t)
+    for t in ths:
+        t.join()
+    if errs:
+        raise errs[0]
+
+
 def tree_allreduce(xchg, rank, tree, buf):
-    """Reduce up then broadcast down the spanning tree: children send the
-    parent their whole buffer, the parent adds and, at the root, sends
-    the sum back down."""
+    """Reduce up then broadcast down the spanning tree. A parent's
+    children-peer ops run concurrently on their own channels, so every
+    level costs its slowest child edge — the 2*height*hop the estimator
+    prices — not the sum of a fan-out's serial sends and receives."""
     parent = tree["parent"]
     nbytes = len(buf) * buf.itemsize
-    for c in tree["children"].get(rank, []):
-        _add_into(buf, 0, xchg.recv(c, nbytes))
+    kids = tree["children"].get(rank, [])
+    got = {}
+    _fan_out(lambda c: got.__setitem__(c, xchg.recv(c, nbytes)), kids)
+    for c in kids:
+        _add_into(buf, 0, got[c])
     if parent[rank] is not None:
         xchg.send(parent[rank], buf.tobytes())
         buf[:] = F32(xchg.recv(parent[rank], nbytes))
-    for c in tree["children"].get(rank, []):
-        xchg.send(c, buf.tobytes())
+    payload = buf.tobytes()
+    _fan_out(lambda c: xchg.send(c, payload), kids)
     return buf
 
 

@@ -201,24 +201,27 @@ def test_planned_allreduce_matches_sums_at_both_arms():
 
 
 def test_injected_latency_makes_tree_measurably_faster_for_small():
-    """The mechanism is measured, not asserted: with a 400us injected hop
+    """The mechanism is measured, not asserted: with an 800us injected hop
     cost a 4-rank small allreduce on the tree beats the ring's sequential
     steps, and the planner's estimate tracks it."""
     ranks = [0, 1, 2, 3]
-    us = 400.0
+    us = 800.0
     m = mesh(ranks, us=us, gbps=1000.0)
     plan = plan_allreduce(1024, ranks, m)
     assert plan["kind"] == "tree"
 
-    f_t, f_r = InprocFabric(latency_s=us / 1e6), InprocFabric(latency_s=us / 1e6)
-    t0 = time.monotonic()
-    run_plan(plan, ranks, 256, fabric=f_t)
-    wall_tree = time.monotonic() - t0
+    def wall(p):
+        fabric = InprocFabric(latency_s=us / 1e6)
+        t0 = time.monotonic()
+        run_plan(p, ranks, 256, fabric=fabric)
+        return time.monotonic() - t0
+
+    # The best of a few runs prices each shape's mechanism, not a
+    # scheduler pause: a single unlucky wall can carry ~ms jitter.
     ring = {"kind": "ring", "est_us": 0.0, "order": ring_order(ranks, m)}
-    t0 = time.monotonic()
-    run_plan(ring, ranks, 256, fabric=f_r)
-    wall_ring = time.monotonic() - t0
-    # 2 height x ~200us vs 2*3 steps x ~200us, plus scheduling noise.
+    wall_tree = min(wall(plan) for _ in range(3))
+    wall_ring = min(wall(ring) for _ in range(3))
+    # 2 height x 800us vs 2*3 steps x 800us, plus scheduling noise.
     assert wall_tree < wall_ring
 
 
