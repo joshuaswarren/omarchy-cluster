@@ -53,10 +53,12 @@ def gather_project(x, mx, exchange, consume, *, rows=PANEL_ROWS, overlap=True):
         start = starts[i]
         n = min(count - start, rows)
         try:
-            # Typed bulk import copies into MLX-owned storage. Fully evaluate
-            # this panel's result before allowing the worker to reuse its slot.
-            frame = mx.array(np.frombuffer(panel, dtype=np.uint8)).reshape(2 * n, stride)
-            hidden = wire._q6_unpack(frame, (2, n, x.shape[-1]), x.dtype, mx)[:1]
+            # The wire is rank-major but only rank zero is scored. Slice
+            # before MLX import so the other rank costs neither an MLX copy
+            # nor a decode. Evaluate before the worker can reuse the slot.
+            rank_zero = panel[:n * stride]
+            frame = mx.array(np.frombuffer(rank_zero, dtype=np.uint8)).reshape(n, stride)
+            hidden = wire._q6_unpack(frame, (1, n, x.shape[-1]), x.dtype, mx)
             result = consume(hidden, start)
             if result is not None:
                 mx.eval(result)

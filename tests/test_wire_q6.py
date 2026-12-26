@@ -159,6 +159,24 @@ def test_batched_gather_matches_rankwise_q6_on_cpu_mlx(dtype_name):
                                   np.asarray(expected.astype(mx.float32)))
 
 
+@pytest.mark.skipif(os.environ.get("OMARCHY_TEST_CPU_MLX") != "1", reason="requires CPU MLX CI dependencies")
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16", "float32"])
+def test_q6_decode_keeps_bits_for_odd_stride_and_ragged_rows(dtype_name):
+    import mlx.core as mx
+
+    mx.set_default_device(mx.cpu)
+    vals = np.arange(3 * 65, dtype=np.float32).reshape(1, 3, 65) - 97
+    vals[0, 2, -1] = np.nan
+    x = mx.array(vals).astype(getattr(mx, dtype_name))
+    frame = wire.pack(x, "q6", mx)
+    # The scale bytes start at an odd offset and rows have an odd pitch.
+    padded = mx.concatenate([mx.zeros((frame.shape[0], 1), dtype=mx.uint8), frame], axis=1)
+    expected = mx.view(wire.unpack(frame, x, "q6", mx), mx.uint8)
+    actual = mx.view(wire.unpack(padded[:, 1:], x, "q6", mx), mx.uint8)
+    mx.eval(expected, actual)
+    assert np.asarray(actual).tobytes() == np.asarray(expected).tobytes()
+
+
 def test_budget_uses_tensor_slot_stride_alignment_and_chunking():
     budget = wire.rdma_budget((2, 33), "q6", 53)
     assert budget == {"payload_bytes": 104, "chunks": 2, "peak_slot_payload_bytes": 53,

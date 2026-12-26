@@ -16,6 +16,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -66,6 +67,60 @@ def test_publish_fetch_file(region, tmp_path):
                                    str(dest))
     assert (size, fsha) == (len(payload), sha)
     assert dest.read_bytes() == payload
+
+
+def test_bulk_fp_preserves_partial_line_and_detaches_snapshot():
+    mem = tract.NonCoherentMemory(bytearray(4 * tract.CACHELINE), 3)
+    start = tract.CACHELINE
+    original = b"x" * (2 * tract.CACHELINE)
+    mem.device_write(start, original)
+    assert mem.read(2, start, len(original)) == original  # stale reader cache
+    mem.write(1, start + 91, b"tail")  # writer owns adjacent bytes of the final line
+    sent = bytes(range(83))
+    before = dict(mem.stats)
+
+    mem.fp_write_owned(1, start + 3, sent)
+    expected = b"xxx" + sent + b"xxxxx" + b"tail" + b"x" * 33
+    assert len(expected) == len(original)
+    assert mem.device_read(start, len(original)) == expected
+    assert mem.read(2, start, len(original)) == original
+    assert mem.stats["flushes"] == before["flushes"] + 2
+    assert mem.stats["fences"] == before["fences"] + 2
+
+    snapshot = mem.fp_snapshot(2, start, len(original))
+    assert snapshot == expected
+    assert mem.stats["flushes"] == before["flushes"] + 3
+    assert mem.stats["fences"] == before["fences"] + 3
+    mem.device_write(start + 3, b"z" * len(sent))
+    assert snapshot == expected  # no mutable view survives a later reuse
+
+
+def test_bulk_file_handoff_republishes_and_keeps_verified_destination(region, tmp_path):
+    reg, path, _ = region
+    with ExitStack() as stack:
+        source, target = tract.Region.open(path), tract.Region.open(path)
+        for mapping in (source, target):
+            stack.callback(mapping._file.close)
+            stack.callback(mapping.mem._dev.close)
+        writer, reader = tract.Node(source, 1), tract.Node(target, 2)
+        slot = "bulk-slot.bin"
+        src, dst = tmp_path / "source.bin", tmp_path / "restored.bin"
+        # Republish through independent mappings; include an empty slot, an
+        # aligned one, and a multi-chunk slot with a partial final cacheline.
+        for payload in (b"", b"x" * reg.chunk_size, bytes(range(256)) * 48 + b"\x00tail\xff"):
+            src.write_bytes(payload)
+            sha = hashlib.sha256(payload).hexdigest()
+            assert tract.kv_publish_file(source, writer, slot, str(src)) == sha
+            assert tract.kv_fetch_file(target, reader, slot, str(dst)) == (len(payload), sha)
+            assert dst.read_bytes() == payload
+            assert tract.kv_fetch(target, reader, slot) == payload
+
+        hdr, _ = tract._kv_find(source, writer, slot)
+        ids, _, _, _ = tract._kv_read_object_index(source.mem, writer.id, source, hdr)
+        source.mem.device_write(source.chunk_off(ids[0]), b"\xff")
+        with pytest.raises(tract.TractUnavailable, match="digest mismatch"):
+            tract.kv_fetch_file(target, reader, slot, str(dst), retries=0)
+        assert dst.read_bytes() == payload  # no corrupt file was published
 
 
 def test_fetch_missing_raises_keyerror(region):

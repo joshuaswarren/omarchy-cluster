@@ -1194,3 +1194,113 @@ def test_rank_files_dir_links_only_this_ranks_shards(tmp_path):
         import shutil
         shutil.rmtree(out)
     assert (tmp_path / "s3").exists()  # the real shard is untouched
+
+
+def _post(url, body):
+    req = urllib.request.Request(url, data=json.dumps(body).encode())
+    try:
+        with urllib.request.urlopen(req, timeout=2) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def _serve(engine):
+    rank.EngineHandler.engine = engine
+    server = ThreadingHTTPServer(("127.0.0.1", 0), rank.EngineHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+@pytest.mark.parametrize("max_tokens", [0, -3, "abc", None, float("inf")])
+def test_generate_refuses_bad_max_tokens_before_calling_the_engine(max_tokens):
+    """max_tokens <= 0 used to reach _stream, which yields nothing, leaving
+    response=None -> AttributeError: a dropped connection, not an answer. A
+    non-numeric or null value died in int() the same way."""
+    asked = []
+    engine = SimpleNamespace(
+        generate=lambda *a, **kw: asked.append(kw.get("max_tokens")) or {"text": "ok"})
+    server = _serve(engine)
+    try:
+        url = "http://127.0.0.1:%d/generate" % server.server_port
+        code, body = _post(url, {"prompt": "hi", "max_tokens": max_tokens})
+        assert code == 400
+        assert asked == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_score_refuses_a_limit_past_the_float_range():
+    """w71: int(1e999) raises OverflowError, which the (TypeError, ValueError)
+    catch missed - the request died without an answer."""
+    engine = SimpleNamespace(wait_ready=lambda: None, score=lambda tokens: {"n": len(tokens)})
+    server = _serve(engine)
+    try:
+        url = "http://127.0.0.1:%d/score" % server.server_port
+        code, _ = _post(url, {"tokens": [1, 2, 3], "limit": float("inf")})
+        assert code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_generate_refuses_bad_num_draft_tokens():
+    asked = []
+    engine = SimpleNamespace(
+        generate=lambda *a, **kw: asked.append(kw) or {"text": "ok"})
+    server = _serve(engine)
+    try:
+        url = "http://127.0.0.1:%d/generate" % server.server_port
+        for bad in ("soon", float("inf")):
+            code, _ = _post(url, {"prompt": "hi", "num_draft_tokens": bad})
+            assert code == 400
+            assert asked == []
+        code, _ = _post(url, {"prompt": "hi", "num_draft_tokens": 3})
+        assert code == 200
+        assert asked and asked[-1].get("num_draft_tokens") == 3
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("body", [
+    {"tokens": 5},                 # not a list: len() died on an int
+    {"tokens": {"a": 1, "b": 2}},  # not a list
+    {"tokens": [1, 2, 3], "limit": "x"},   # int("x") died
+    {"tokens": [1, 2, 3], "limit": -1},    # sliced the tail off silently
+])
+def test_score_refuses_malformed_token_fields(body):
+    scored = []
+
+    class Tok:
+        def encode(self, text, add_special_tokens):
+            return [1, 2, 3]
+
+    engine = SimpleNamespace(wait_ready=lambda: None, tok=Tok(),
+                             model=SimpleNamespace(args=SimpleNamespace(vocab_size=100)),
+                             score=lambda tokens: scored.append(tokens) or {"scored": len(tokens)})
+    server = _serve(engine)
+    try:
+        url = "http://127.0.0.1:%d/score" % server.server_port
+        code, _ = _post(url, body)
+        assert code == 400
+        assert scored == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_prompt_wait_refuses_non_numeric_after():
+    engine = SimpleNamespace(pending_prompt=lambda after: {"id": after or 0})
+    server = _serve(engine)
+    try:
+        url = "http://127.0.0.1:%d/prompt/wait?after=abc" % server.server_port
+        try:
+            with urllib.request.urlopen(url, timeout=2) as r:
+                assert False, r.status
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
