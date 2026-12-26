@@ -1690,7 +1690,8 @@ class EngineHandler(BaseHTTPRequestHandler):
                         raise ValueError("limit must be a positive integer")
                     tokens = tokens[:lim]
                 n_tokens = len(tokens)
-            except (TypeError, ValueError) as e:
+            except (TypeError, ValueError, OverflowError) as e:
+                # a JSON `Infinity`/`1e999` limit overflows int() itself (w71)
                 return self._json(400, {"error": "bad /score request: %s" % e})
             if not isinstance(tokens, list) or n_tokens < 2:
                 return self._json(400, {"error": "need at least 2 tokens"})
@@ -1712,7 +1713,8 @@ class EngineHandler(BaseHTTPRequestHandler):
             gen_kw = {}
             if "num_draft_tokens" in req and req["num_draft_tokens"] is not None:
                 gen_kw["num_draft_tokens"] = int(req["num_draft_tokens"])
-        except (TypeError, ValueError) as e:
+        except (TypeError, ValueError, OverflowError) as e:
+            # a JSON `Infinity`/`1e999` overflows int() itself (w71)
             return self._json(400, {"error": "bad /generate request: %s" % e})
         if req.get("stream"):
             # SSE: chunk events then the final event (issue 95). The client keeps reading
