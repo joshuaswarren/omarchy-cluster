@@ -46,6 +46,46 @@ def test_parse_observation_refuses_anything_else(text):
 
 # ---- fit_chunk_overhead ----
 
+@pytest.mark.parametrize("stages,prompt,chunk", [
+    ((5.2,), 7, 64),                    # one short chunk
+    ((2.5, 0.1, 4.0), 2048, 32),        # evenly sized chunks
+    ((0.25, 7.0, 0.1, 3.5), 2051, 128), # short tail and uneven stages
+    ((0.0, 2.75, 0.125), 127, 1),       # every token is a chunk
+])
+def test_completion_only_loop_matches_trace_float_bits(stages, prompt, chunk):
+    costs = {**HOPS, "chunk_overhead_s": 0.041}
+    expected = ps.simulate(stages, prompt, chunk, **costs)["makespan_s"]
+    actual = ps._makespan(stages, prompt, chunk, **costs)
+    assert actual.hex() == expected.hex()
+
+
+def test_full_autotune_report_matches_trace_based_fit(monkeypatch):
+    prompt = 2051
+    obs = [(32, wall(32, 0.05, prompt=prompt, **HOPS)),
+           (128, wall(128, 0.06, prompt=prompt, **HOPS)),
+           (512, 1000.0)]  # deliberately clamps one observation at the upper bound
+
+    def trace_makespan(*args, **kwargs):
+        return ps.simulate(*args, **kwargs)["makespan_s"]
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(ps, "_makespan", trace_makespan)
+        expected = ps.autotune(STAGES, prompt, obs, **HOPS)
+    actual = ps.autotune(STAGES, prompt, obs, **HOPS)
+    assert actual["fit"]["clamped"] is True
+    assert json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+def test_overhead_fit_does_not_build_traces(monkeypatch):
+    obs = [(32, wall(32, 0.05, **HOPS))]
+    expected = ps.fit_chunk_overhead(STAGES, PROMPT, obs, **HOPS)
+
+    def trace_not_needed(*args, **kwargs):
+        pytest.fail("overhead fitting needs only the schedule's completion time")
+
+    monkeypatch.setattr(ps, "simulate", trace_not_needed)
+    assert ps.fit_chunk_overhead(STAGES, PROMPT, obs, **HOPS) == expected
+
 @pytest.mark.parametrize("overhead", [0.01, 0.05, 0.4])
 @pytest.mark.parametrize("chunk", [8, 32, 128, 512])
 def test_fit_recovers_the_overhead_that_made_the_wall(chunk, overhead):

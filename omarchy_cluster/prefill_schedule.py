@@ -48,12 +48,51 @@ def prefill_chunk(env=None):
                      % (CHUNK_ENV, val))
 
 
-def chunk_sizes(prompt, chunk=DEFAULT_CHUNK):
-    """The token count of each chunk of a `prompt`-token prompt: full chunks, then a short last one."""
+def _check_chunk(prompt, chunk):
     if not isinstance(prompt, int) or not isinstance(chunk, int) or prompt < 1 or chunk < 1:
         raise ValueError("prompt and chunk need a whole token count of at least one, got prompt=%r chunk=%r"
                          % (prompt, chunk))
+
+
+def chunk_sizes(prompt, chunk=DEFAULT_CHUNK):
+    """The token count of each chunk of a `prompt`-token prompt: full chunks, then a short last one."""
+    _check_chunk(prompt, chunk)
     return [min(chunk, prompt - o) for o in range(0, prompt, chunk)]
+
+
+def _check_times(stage_s, *costs):
+    # `nan < 0` fails open on NaN: a NaN or inf stage time (or a bool or
+    # non-number) from a corrupted bench report used to schedule anyway and
+    # came out as a nan makespan, a nan bubble, and nan speedups. A time is a
+    # finite non-negative number or there is no schedule.
+    times = list(stage_s or ()) + list(costs)
+    if not stage_s or any(not isinstance(v, (int, float)) or isinstance(v, bool)
+                          or not math.isfinite(v) or v < 0 for v in times):
+        raise ValueError("need at least one stage and a finite, non-negative time")
+
+
+def _makespan(stage_s, prompt, chunk, hop_s, hop_token_s, chunk_overhead_s, closing_hop_s):
+    """The schedule recurrence without chunk lists, trace events or bubble statistics."""
+    _check_times(stage_s, hop_s, hop_token_s, chunk_overhead_s, closing_hop_s)
+    _check_chunk(prompt, chunk)
+    full, tail = divmod(prompt, chunk)
+    free = [0.0] * len(stage_s)
+    for count, tokens in ((full, chunk), (bool(tail), tail)):
+        if not count:
+            continue
+        shares = tuple(enumerate(total * tokens / prompt for total in stage_s))
+        token_hop = tokens * hop_token_s
+        for _ in range(count):
+            ready = 0.0
+            for stage, share in shares:
+                previous = free[stage]
+                start = previous if previous >= ready else ready  # noqa: FURB136 - avoid a call per stage
+                # Same operation order as simulate, including both additions:
+                # an algebraic closed form would round differently.
+                end = start + chunk_overhead_s + share
+                free[stage] = end
+                ready = end + hop_s + token_hop
+    return free[-1] + closing_hop_s
 
 
 def simulate(stage_s, prompt, chunk=DEFAULT_CHUNK, hop_s=0.0, hop_token_s=0.0, chunk_overhead_s=0.0,
@@ -61,14 +100,7 @@ def simulate(stage_s, prompt, chunk=DEFAULT_CHUNK, hop_s=0.0, hop_token_s=0.0, c
     """Schedule `prompt` tokens in chunks of `chunk` across stages that each take `stage_s[i]` seconds for the
     whole prompt. Returns the makespan to the first token, the idle share of stage-time (`bubble`), the chunk
     count and every (stage, chunk) event with its start and end."""
-    # `nan < 0` fails open on NaN: a NaN or inf stage time (or a bool or
-    # non-number) from a corrupted bench report used to schedule anyway and
-    # came out as a nan makespan, a nan bubble, and nan speedups. A time is a
-    # finite non-negative number or there is no schedule.
-    times = list(stage_s or ()) + [hop_s, hop_token_s, chunk_overhead_s, closing_hop_s]
-    if not stage_s or any(not isinstance(v, (int, float)) or isinstance(v, bool)
-                          or not math.isfinite(v) or v < 0 for v in times):
-        raise ValueError("need at least one stage and a finite, non-negative time")
+    _check_times(stage_s, hop_s, hop_token_s, chunk_overhead_s, closing_hop_s)
     sizes = chunk_sizes(prompt, chunk)
     free = [0.0] * len(stage_s)  # when each stage finishes its last chunk
     events = []
@@ -162,7 +194,6 @@ def fit_chunk_overhead(stage_s, prompt, observations, hop_s=0.0, hop_token_s=0.0
     if not stage_s or min(stage_s) < 0 or not all(map(math.isfinite, stage_s)) \
             or prompt < 1 or not observations:
         raise ValueError("need finite non-negative stages, a positive prompt and at least one observation")
-    costs = {"hop_s": hop_s, "hop_token_s": hop_token_s, "closing_hop_s": closing_hop_s}
     fits, clamped = [], False
     for chunk, wall in observations:
         if chunk < 1 or not math.isfinite(wall) or wall <= 0:
@@ -172,11 +203,12 @@ def fit_chunk_overhead(stage_s, prompt, observations, hop_s=0.0, hop_token_s=0.0
                              "observe a chunked run" % (chunk, prompt))
 
         def makespan(o, chunk=chunk):
-            return simulate([s - o for s in stage_s], prompt, chunk, chunk_overhead_s=o, **costs)["makespan_s"]
+            return _makespan([s - o for s in stage_s], prompt, chunk, hop_s, hop_token_s, o, closing_hop_s)
 
         lo, hi = 0.0, min(stage_s)  # o cannot exceed the smallest stage's whole time
-        if wall <= makespan(lo) or wall >= makespan(hi):
-            fits.append(lo if wall <= makespan(lo) else hi)
+        below = wall <= makespan(lo)
+        if below or wall >= makespan(hi):
+            fits.append(lo if below else hi)
             clamped = True
             continue
         for _ in range(64):
