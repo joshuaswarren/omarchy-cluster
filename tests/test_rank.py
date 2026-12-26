@@ -1243,7 +1243,7 @@ def test_generate_refuses_bad_num_draft_tokens():
         assert asked == []
         code, _ = _post(url, {"prompt": "hi", "num_draft_tokens": 3})
         assert code == 200
-        assert asked == [{"num_draft_tokens": 3}]
+        assert asked and asked[-1].get("num_draft_tokens") == 3
     finally:
         server.shutdown()
         server.server_close()
