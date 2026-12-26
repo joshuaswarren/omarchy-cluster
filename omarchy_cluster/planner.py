@@ -656,7 +656,7 @@ def _closing_route(links, order):
 def order_ring_by_links(names, links, anchor=None, keep_last=None, anchor_at_end=False):
     """Reorder `names` for the ring a pipeline forms: the last stage sends its tokens back to
     the first, so the ring runs at its slowest hop and the closing hop costs as much as any
-    other. Enumerate the orders of the free stages and keep the one whose closed cycle has the
+    other. Search the orders of the free stages and keep the one whose closed cycle has the
     highest weakest hop (ties: highest hop total, then list order), which `order_by_links`
     cannot do - it chains each stage to its best neighbour and never weighs the hop home.
     The hop total is an exact sum (`math.fsum`): two orders that ride the same hops have the
@@ -681,31 +681,73 @@ def order_ring_by_links(names, links, anchor=None, keep_last=None, anchor_at_end
     middle = [n for n in names if n not in ends]
     if len(middle) > MAX_RING_ORDER_NAMES - len(ends):
         return list(names)
-    rates = {}
+    nodes = ([fixed_first] if fixed_first else []) + middle + ([fixed_last] if fixed_last else [])
+    size = len(nodes)
+    if size <= 3:  # every order uses the same multiset of bidirectional hops
+        return nodes
 
-    def rate(a, b):
-        # The planner uses the same measured bidirectional floor in either direction.
-        # Resolve a pin only once for this search, not once per candidate cycle.
-        if (a, b) not in rates:
-            rates[a, b] = rates[b, a] = pair_weight(links, a, b)[0]
-        return rates[a, b]
+    # Resolve each bidirectional rate once. Integer indices keep link lookups out of the search.
+    rates = [[0.0] * size for _ in nodes]
+    ceiling = 0.0
+    for i, j in itertools.combinations(range(size), 2):
+        weight = pair_weight(links, nodes[i], nodes[j])[0]
+        rates[i][j] = rates[j][i] = weight
+        ceiling = max(ceiling, weight)
 
-    best, best_key = None, None
-    for perm in itertools.permutations(middle):  # list order: the first of equal orders wins
-        order = ([fixed_first] if fixed_first else []) + list(perm) + ([fixed_last] if fixed_last else [])
-        if not order:  # nothing to weigh: the empty call falls to the names-as-given return below
-            continue
-        hops = [rate(a, b) for a, b in zip(order, order[1:] + order[:1])]
-        key = (min(hops), math.fsum(hops))
-        if best is None or key > best_key:
-            best, best_key = order, key
-    return best if best is not None else list(names)
+    # With only the tail pinned, start there so its outgoing (closing) hop can prune early.
+    # With neither end pinned, every cycle has a rotation starting with the first supplied
+    # node, and that rotation precedes all copies starting with another node in list order.
+    tail_only = bool(fixed_last and not fixed_first)
+    first = size - 1 if tail_only else 0
+    end = size - 1 if fixed_first and fixed_last else first
+    closing = rates[end][first] if end != first else None
+    free = tuple(i for i in range(size) if i not in (first, end))
+    path, hops = [first], []
+    best, best_key = [], (-math.inf, -math.inf)
+
+    def visit(previous, remaining, floor):
+        nonlocal best, best_key
+        if not remaining:
+            final_hop = rates[previous][end]
+            floor = min(floor, final_hop)
+            if floor < best_key[0]:
+                return False
+            edges = (*hops, final_hop) if closing is None else (*hops, final_hop, closing)
+            key = (floor, math.fsum(edges))
+            if key > best_key:
+                best_key = key
+                best = path.copy()
+            # Every hop is at the matrix maximum; neither score can get any higher.
+            return floor == ceiling
+
+        for offset, following in enumerate(remaining):
+            hop = rates[previous][following]
+            next_floor = min(floor, hop)
+            # A later hop can only lower a prefix's bottleneck. Equality still has to
+            # be explored: the candidate may win on total bandwidth.
+            if next_floor < best_key[0]:
+                continue
+            path.append(following)
+            hops.append(hop)
+            done = visit(following, remaining[:offset] + remaining[offset + 1:], next_floor)
+            hops.pop()
+            path.pop()
+            if done:
+                return True
+        return False
+
+    visit(first, free, ceiling if closing is None else closing)
+    if tail_only:
+        best = best[1:] + best[:1]
+    elif end != first:
+        best.append(end)
+    return [nodes[i] for i in best]
 
 
-# How many node sets get their ring ordered for one stage count: as many as weigh about this many orders
+# How many node sets get their ring ordered for one stage count, budgeted by the unpruned order count
 # (840 sets of four stages, 7 of seven) and never fewer than one. From eight stages up that is the one set
-# the planner always tried: nine stages weigh 8! orders for it, and beyond MAX_RING_ORDER_NAMES
-# order_ring_by_links takes the order as given.
+# the planner always tried: nine stages have up to 8! orders with a pinned tail, and beyond
+# MAX_RING_ORDER_NAMES order_ring_by_links takes the order as given.
 RING_ORDERS_PER_SIZE = 5040
 STAGE_SETS_PER_SIZE = 20000  # node sets looked at for one stage count: every set of a cluster of up to 16 nodes
 
