@@ -1073,7 +1073,7 @@ class RoceLink:
         if mv is not None:
             try:
                 return struct.unpack_from("<I", mv, off)[0]
-            except ValueError:
+            except (ValueError, TypeError):
                 raise RoceUnavailable("shim is closed") from None
         return struct.unpack("<I", self.shim.read(off, 4))[0]
 
@@ -1083,7 +1083,7 @@ class RoceLink:
             try:
                 struct.pack_into("<I", mv, off, val)
                 return
-            except ValueError:
+            except (ValueError, TypeError):
                 raise RoceUnavailable("shim is closed") from None
         self.shim.write_local(off, struct.pack("<I", val))
 
