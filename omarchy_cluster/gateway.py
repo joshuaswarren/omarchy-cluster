@@ -367,9 +367,9 @@ class Gateway(BaseHTTPRequestHandler):
                     raise ValueError("handoff requires /v1/chat/completions")
                 return self._handoff_reply(req)
             if isinstance(payload.get("messages"), list):
-                prepared, rs = prepare_chat_request(
-                    {"messages": payload["messages"]}, self.reasoning_cache)
-                payload["messages"] = prepared["messages"]
+                # The JSON decoder made this tree for this request, and the remaining
+                # path only reads non-message fields from req. No snapshot is needed.
+                payload, rs = prepare_chat_request(payload, self.reasoning_cache, in_place=True)
                 if not rs.get("skipped"):
                     print(structured_log("prepare", self.reasoning_cache, request_stats=rs), flush=True)
                 aid = req.get("assistant_message_id")

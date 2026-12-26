@@ -135,6 +135,25 @@ def test_prepare_chat_request_is_deep_copy(cache):
     assert out["messages"] is not body["messages"]
 
 
+def test_owned_chat_request_matches_copying_path():
+    body = {"messages": [
+        {"role": "assistant", "id": "old", "content": "restore"},
+        {"role": "assistant", "id": "new", "content": "keep", "reasoning_content": "live"},
+        {"role": "assistant", "id": "miss", "content": "no cached reasoning"},
+    ], "metadata": {"nested": ["untouched"]}}
+    a, b = ReasoningLRU(), ReasoningLRU()
+    for cache in (a, b):
+        cache.put("old", "saved reasoning")
+    expected, expected_stats = prepare_chat_request(body, a, enabled=True)
+    assert "reasoning_content" not in body["messages"][0]
+    messages, first = body["messages"], body["messages"][0]
+    actual, stats = prepare_chat_request(body, b, enabled=True, in_place=True)
+    assert actual is body and actual["messages"] is messages and messages[0] is first
+    assert actual == expected
+    assert stats == expected_stats == {"ingested": 1, "hydrated": 1, "skipped": False}
+    assert a.telemetry_snapshot() == b.telemetry_snapshot()
+
+
 def test_prepare_chat_request_disabled(cache):
     body = {"messages": [{"role": "assistant", "id": "x", "content": "hi"}]}
     cache.put("x", "stored")

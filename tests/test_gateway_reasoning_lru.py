@@ -7,10 +7,12 @@ import sys
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from omarchy_cluster import reasoning_lru
 from omarchy_cluster.gateway import Gateway
 from omarchy_cluster.reasoning_lru import ReasoningLRU
 
@@ -62,24 +64,27 @@ def _servers():
     return f"http://127.0.0.1:{gw.server_address[1]}"
 
 
-def test_gateway_hydrates_before_generate():
+def test_gateway_hydrates_before_generate_without_copying(monkeypatch):
+    def unexpected_copy(_):
+        raise AssertionError("gateway should reuse the message tree it just decoded")
+
+    monkeypatch.setattr(reasoning_lru, "copy", SimpleNamespace(deepcopy=unexpected_copy))
     url = _servers()
-    payload = json.dumps({
-        "model": "omarchy-cluster",
-        "max_tokens": 8,
-        "messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "id": "aid-1", "content": "prior"},
-        ],
-    }).encode()
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        {"role": "assistant", "id": "aid-1", "content": "prior", "tool_calls": [
+            {"id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": "{\"q\":\"hello\"}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call-1", "content": "{\"answer\":\"world\"}"},
+    ]
+    payload = json.dumps({"model": "omarchy-cluster", "max_tokens": 8, "messages": messages}).encode()
     req = urllib.request.Request(url + "/v1/chat/completions", data=payload,
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=5) as r:
         assert r.status == 200
     assert CaptureEngine.last_body is not None
-    msgs = CaptureEngine.last_body["messages"]
-    asst = next(m for m in msgs if m.get("id") == "aid-1")
-    assert asst["reasoning_content"] == "preserved-thought"
+    messages[1]["reasoning_content"] = "preserved-thought"
+    assert CaptureEngine.last_body["messages"] == messages
 
 
 def test_gateway_metrics_endpoint():
