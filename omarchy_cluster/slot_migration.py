@@ -148,7 +148,11 @@ def plan_migration(n_tokens, page_tokens, link_gbps, cold_fraction=DEFAULT_COLD_
     batches = stage_batches(staged_chunks, batch=batch, stage_len=stage_len) if hot else []
     hot_on_wire_s = hot_wire_s + 0.002 * len(batches)  # one post+poll per staged batch
 
-    cold_left_s = max(cold_wire_s - prefetch_s, 0.0)
+    # The unhidden compression remainder paces the cold tail even under a
+    # fully-streamed overlap: compressed pages cannot ship faster than the
+    # sender produces them. Without this floor a zero drain window made all
+    # compression work free (review w9Z).
+    cold_left_s = max(cold_wire_s - prefetch_s, compress_s - hidden_s, 0.0)
     stall_s = cold_left_s + hot_on_wire_s
 
     # Same slot, no compression, no prefetch: every page rides the wire.

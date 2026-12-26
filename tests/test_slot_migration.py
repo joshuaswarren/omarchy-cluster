@@ -66,6 +66,16 @@ def test_plan_migration_prefetch_hides_cold_tail_under_drain():
     assert long["stall_s"] >= 16 * (128 * 8.0) / (100.0 * 1e9)
 
 
+def test_unhidden_compression_stays_on_the_critical_path():
+    # review w9Z: a zero drain window must not make compression free — the
+    # cold tail cannot ship faster than the sender produces compressed pages
+    p = plan_migration(4096, 128, 100.0, cold_fraction=0.5, warm_ticks=0)
+    assert p["hidden_s"] == 0.0
+    assert p["stall_s"] >= p["compress_s"] - p["hidden_s"]
+    long = plan_migration(4096, 128, 100.0, cold_fraction=0.5, warm_ticks=10_000)
+    assert long["stall_s"] < p["stall_s"]
+
+
 def test_plan_migration_speedup_over_uncompressed():
     p = plan_migration(4096, 128, 100.0, cold_fraction=0.5)
     assert p["uncompressed_stall_s"] > p["stall_s"]
