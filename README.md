@@ -55,11 +55,14 @@ stay on the serial path; to use the sliced path on an
 MTP-capable model, set `--rank-env OMARCHY_MTP_DRAFT_TOKENS=0`.
 
 For a trusted, single-tenant rank, also set
-`--rank-env OMARCHY_MLX_PREFILL_CLONE=1` to retain one completed prefix (up to
-512 tokens). A later request may fork that exact token prefix, including
-attention KV and Gated DeltaNet state, only when it still has at least one
-token left to process. Clone reuse changes where prefill is split and can
-change floating-point rounding. Both features are off by default.
+`--rank-env OMARCHY_MLX_PREFILL_CLONE=1` to retain a small LRU pool of completed
+prefixes (up to 512 tokens each, published as soon as the prefix completes and
+including forward-discovered shared system prefixes without trimming GDN state).
+A later request forks the longest matching strict prefix, including attention KV
+and Gated DeltaNet state, only when it still has at least one token left to
+process; a single remaining prompt token executes in one decode-equivalent turn.
+Clone reuse changes where prefill is split and can change floating-point
+rounding. Both features are off by default.
 
 For continuous batching instead, set `--rank-env OMARCHY_MLX_CONTINUOUS_SLOTS=4`
 (2–8) on an unsharded Qwen3-Next or Qwen3.5 replica with mlx-lm 0.31.3's batch

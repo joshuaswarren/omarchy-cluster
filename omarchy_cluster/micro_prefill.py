@@ -9,6 +9,13 @@ import copy
 import os
 import time
 
+from .slot_state import (
+    DEFAULT_CHECKPOINT_SLOTS,
+    MIN_SHARED_PREFIX_TOKENS,
+    SlotCheckpoint,
+    SlotCheckpointCache,
+)
+
 PREFILL_TOKENS = 2048
 FAST_JOIN_TOKENS = 512
 LAYERS_ENV = "OMARCHY_MLX_PREFILL_LAYERS"
@@ -97,7 +104,9 @@ class SlicedPrefill:
     In particular it does not write Qwen4's model-global MTP draft buffers.
     """
 
-    def __init__(self, model, mx, make_cache, attention_mask, ssm_mask, layers, clone=False, *, clone_cache=None):
+    def __init__(self, model, mx, make_cache, attention_mask, ssm_mask, layers, clone=False, *,
+                 clone_cache=None, max_checkpoints=DEFAULT_CHECKPOINT_SLOTS,
+                 min_shared_prefix=MIN_SHARED_PREFIX_TOKENS):
         self.mx = mx
         self.model = model
         self.make_cache = make_cache
@@ -106,7 +115,11 @@ class SlicedPrefill:
         self.quantum = layers
         self.clone = clone
         self.clone_cache = clone_cache
-        self.checkpoint = None
+        self._checkpoints = SlotCheckpointCache(
+            max_entries=max_checkpoints,
+            max_prefix_tokens=FAST_JOIN_TOKENS,
+            min_shared_prefix=min_shared_prefix,
+        )
         # A checkpoint belongs to this loaded model instance, not a model name.
         self.identity = object()
         # A replica is loaded without PipelineMixin setup. Qwen3.5's outer
@@ -181,12 +194,32 @@ class SlicedPrefill:
                 yield None
         return h
 
+    @property
+    def checkpoint(self):
+        return self._checkpoints.latest
+
+    @checkpoint.setter
+    def checkpoint(self, value):
+        if value is None:
+            self._checkpoints.clear()
+        else:
+            self._checkpoints.put(value)
+
     def _copy_array(self, value):
         # MLX arrays have value semantics: cache updates replace an array
         # handle, and donation cannot mutate a buffer with another live owner.
         # A separate handle keeps snapshots independent without a device-wide
         # buffer copy or synchronizing the whole model at a scheduling boundary.
         return copy.copy(value)
+
+    def _capture_checkpoint(self, prefix_tokens, cache):
+        checkpoint = SlotCheckpoint.capture(
+            self.identity, prefix_tokens, cache, self._copy_array,
+            clone_cache=self.clone_cache,
+        )
+        if checkpoint is not None:
+            self._checkpoints.put(checkpoint)
+        return checkpoint
 
     def generate(self, prompt, max_tokens, tokenizer, sampler, on_text):
         """Yield at each layer slice and between tokens, then return response data."""
@@ -196,33 +229,44 @@ class SlicedPrefill:
         started = time.perf_counter()
         offset = 0
         cache = None
-        if self.clone and self.checkpoint is not None:
-            cache = self.checkpoint.fork(self.identity, prompt, self._copy_array)
-            if cache is not None:
-                offset = len(self.checkpoint.tokens)
+        if self.clone:
+            cache, offset = self._checkpoints.fork(self.identity, prompt, self._copy_array)
         if cache is None:
             cache = self.make_cache(self.model)
         if len(cache) < len(self.layers):
             raise ValueError("hybrid cache missing layer state")
         cache = cache[:len(self.layers)]  # do not retain the optional MTP tail
-        checkpoint = None
-        if self.clone and 0 < len(prompt) - 1 <= FAST_JOIN_TOKENS and len(prompt) - 1 != offset:
-            from .slot_state import SlotCheckpoint
 
-            yield from self.prefill(prompt[offset:-1], cache)
-            checkpoint = SlotCheckpoint.capture(self.identity, prompt[:-1], cache, self._copy_array,
-                                                clone_cache=self.clone_cache)
-            offset_for_prefill = len(prompt) - 1
-            yield None
+        offset_for_prefill = offset
+        if self.clone:
+            split_at = self._checkpoints.shared_split(self.identity, prompt, offset_for_prefill)
+            self._checkpoints.remember(self.identity, prompt)
+            if split_at is not None:
+                yield from self.prefill(prompt[offset_for_prefill:split_at], cache)
+                self._capture_checkpoint(prompt[:split_at], cache)
+                offset_for_prefill = split_at
+                yield None
+            if 0 < len(prompt) - 1 <= FAST_JOIN_TOKENS and len(prompt) - 1 != offset_for_prefill:
+                yield from self.prefill(prompt[offset_for_prefill:-1], cache)
+                self._capture_checkpoint(prompt[:-1], cache)
+                offset_for_prefill = len(prompt) - 1
+                yield None
+
+        if len(prompt) - offset_for_prefill == 1:
+            # A single remaining prompt token (warm exact-prefix clone hit or
+            # post-capture final token) is one decode-equivalent quantum: run
+            # all layers + logit projection in one turn rather than slicing one
+            # token across ceil(L/quantum) fences.
+            h = None
         else:
-            offset_for_prefill = offset
-        h = yield from self.prefill(prompt[offset_for_prefill:], cache)
+            h = yield from self.prefill(prompt[offset_for_prefill:], cache)
 
         detokenizer = _new_detokenizer(tokenizer)
         parts = []
         reason = "length"
+        input_token = prompt[offset_for_prefill]
         for index in range(max_tokens):
-            if index:
+            if index or h is None:
                 ids, h, mask, conv = self._prepare([input_token], cache)
                 h = self._layers(ids, h, mask, conv, cache, 0, len(self.layers))
             # Only the final prompt position needs a vocabulary projection.
@@ -250,8 +294,6 @@ class SlicedPrefill:
                 break
             yield None
         decode_s = time.perf_counter() - first
-        if checkpoint is not None:
-            self.checkpoint = checkpoint
         return {"text": "".join(parts), "prompt_tokens": len(prompt),
                 "completion_tokens": index + 1, "finish_reason": reason,
                 "prefill_ms": round(1000 * (first - started), 1),
