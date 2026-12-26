@@ -180,6 +180,67 @@ def frame_chunk(payload, seq, total):
                            seq, total) + payload
 
 
+def frame_bytes_into(dst_mv, payload, seq, total):
+    """Pack `payload` into `dst_mv` in place with zero intermediate frame copy.
+    Returns total framed byte length (FRAME_HEAD.size + len(payload))."""
+    src = memoryview(payload)
+    if src.ndim != 1 or src.format != "B":
+        src = src.cast("B")
+    n = len(src)
+    need = FRAME_HEAD.size + n
+    if len(dst_mv) < need:
+        raise ValueError("destination buffer %d too small for %d-byte frame"
+                         % (len(dst_mv), need))
+    dst_mv[FRAME_HEAD.size:need] = src
+    crc = zlib.crc32(src) & 0xFFFFFFFF
+    FRAME_HEAD.pack_into(dst_mv, 0, n, crc, seq, total)
+    return need
+
+
+def frame_chunk_into(dst_mv, f, max_payload, seq, total):
+    """Read up to `max_payload` bytes directly from binary file `f` into
+    `dst_mv` past the header, compute the CRC32 in place, and pack the frame
+    header. Loops over `readinto` so `BufferedReader` short reads still fill
+    a complete chunk. Returns the payload byte count read."""
+    if len(dst_mv) < FRAME_HEAD.size + max_payload:
+        raise ValueError("destination buffer %d too small for %d-byte payload"
+                         % (len(dst_mv), max_payload))
+    payload_buf = dst_mv[FRAME_HEAD.size:FRAME_HEAD.size + max_payload]
+    n = 0
+    while n < max_payload:
+        got = f.readinto(payload_buf[n:])
+        if not got:
+            break
+        n += got
+    crc = zlib.crc32(payload_buf[:n]) & 0xFFFFFFFF
+    FRAME_HEAD.pack_into(dst_mv, 0, n, crc, seq, total)
+    return n
+
+
+def unframe_chunk_view(buf):
+    """Zero-copy inverse of frame_chunk returning `(payload_memoryview, seq, total)`.
+    ValueError on truncation, crc mismatch, or a header whose transfer cannot
+    contain the chunk it declares."""
+    mv = memoryview(buf)
+    if mv.ndim != 1 or mv.format != "B":
+        mv = mv.cast("B")
+    if len(mv) < FRAME_HEAD.size:
+        raise ValueError("frame truncated: %d bytes" % len(mv))
+    n, crc, seq, total = FRAME_HEAD.unpack_from(mv, 0)
+    if total == 0:
+        raise ValueError("frame declares a 0-chunk transfer")
+    if seq >= total:
+        raise ValueError("chunk %d outside the %d-chunk transfer" % (seq, total))
+    avail = len(mv) - FRAME_HEAD.size
+    if n > avail:
+        raise ValueError("frame truncated: %d of %d payload bytes"
+                         % (avail, n))
+    payload = mv[FRAME_HEAD.size:FRAME_HEAD.size + n]
+    if zlib.crc32(payload) & 0xFFFFFFFF != crc:
+        raise ValueError("chunk %d crc mismatch" % seq)
+    return payload, seq, total
+
+
 def unframe_chunk(buf):
     """Inverse of frame_chunk; ValueError on truncation, crc mismatch, or a
     header whose transfer cannot contain the chunk it declares. A sender
@@ -188,20 +249,8 @@ def unframe_chunk(buf):
     WireGroup a total of 0 would otherwise end recv_file early and return
     the partial file as success, and a seq at or past total would write its
     payload at an offset outside the transfer."""
-    if len(buf) < FRAME_HEAD.size:
-        raise ValueError("frame truncated: %d bytes" % len(buf))
-    n, crc, seq, total = FRAME_HEAD.unpack_from(buf, 0)
-    if total == 0:
-        raise ValueError("frame declares a 0-chunk transfer")
-    if seq >= total:
-        raise ValueError("chunk %d outside the %d-chunk transfer" % (seq, total))
-    payload = bytes(buf[FRAME_HEAD.size:FRAME_HEAD.size + n])
-    if len(payload) != n:
-        raise ValueError("frame truncated: %d of %d payload bytes"
-                         % (len(payload), n))
-    if zlib.crc32(payload) & 0xFFFFFFFF != crc:
-        raise ValueError("chunk %d crc mismatch" % seq)
-    return payload, seq, total
+    payload, seq, total = unframe_chunk_view(buf)
+    return payload.tobytes(), seq, total
 
 
 def chunk_len(buf_len):
@@ -974,6 +1023,8 @@ class RoceLink:
             buf_len = RING_BUF_LEN
         shim.register(buf_len)
         self.buf_len = shim.buf_len()
+        self._mr = (shim.buffer_view(0, self.buf_len)
+                    if hasattr(shim, "buffer_view") else None)
         self.flag_off = self.buf_len - 4   # peer's tail: sender writes it
         self.ack_off = self.buf_len - 8    # our tail: receiver writes it
         self.chunk = chunk_len(self.buf_len)
@@ -985,6 +1036,37 @@ class RoceLink:
                      "vaddr": shim.vaddr(), "buf_len": shim.buf_len(),
                      "path_mtu": path_mtu, "gid_index": self.gid_index,
                      "ring": self.ring}
+
+    def _mr_slice(self, off, n):
+        """Writable slice of the registered MR, or None on shims without
+        buffer_view. Translates a released view after shim.close() into
+        RoceUnavailable so fallback handling stays uniform."""
+        mv = self._mr
+        if mv is None:
+            return None
+        try:
+            return mv[off:off + n]
+        except ValueError:
+            raise RoceUnavailable("shim is closed") from None
+
+    def _read_u32(self, off):
+        mv = self._mr
+        if mv is not None:
+            try:
+                return struct.unpack_from("<I", mv, off)[0]
+            except ValueError:
+                raise RoceUnavailable("shim is closed") from None
+        return struct.unpack("<I", self.shim.read(off, 4))[0]
+
+    def _write_u32(self, off, val):
+        mv = self._mr
+        if mv is not None:
+            try:
+                struct.pack_into("<I", mv, off, val)
+                return
+            except ValueError:
+                raise RoceUnavailable("shim is closed") from None
+        self.shim.write_local(off, struct.pack("<I", val))
 
     def connect(self, peer):
         if int(peer.get("buf_len") or 0) != self.buf_len:
@@ -1006,7 +1088,7 @@ class RoceLink:
         return RING_ACK_BASE + self.wire_index * 4
 
     def _ack_count(self):
-        return struct.unpack("<I", self.shim.read(self._w_ack_off(), 4))[0]
+        return self._read_u32(self._w_ack_off())
 
     def _post_chunk(self, chunk, seq, total, local_idx=None):
         """Frame chunk `seq` into its ring slot and post the data write and
@@ -1019,13 +1101,42 @@ class RoceLink:
         has not consumed."""
         idx = seq if local_idx is None else local_idx
         off = (idx % RING_SLOTS) * RING_SLOT_BYTES
-        frame = frame_chunk(chunk, seq, total)
-        self.shim.write_local(off, frame)
-        self.shim.post_write(off, len(frame))
+        slot_mv = self._mr_slice(off, RING_SLOT_BYTES)
+        if slot_mv is not None:
+            frame_len = frame_bytes_into(slot_mv, chunk, seq, total)
+        else:
+            frame = frame_chunk(chunk, seq, total)
+            self.shim.write_local(off, frame)
+            frame_len = len(frame)
+        self.shim.post_write(off, frame_len)
         foff = self._w_flag_off(idx % RING_SLOTS)
-        self.shim.write_local(foff, struct.pack("<I", idx + COMMIT_STEP))
+        self._write_u32(foff, idx + COMMIT_STEP)
         self.shim.post_write_to(foff, foff, 4)
         return len(chunk)
+
+    def _post_chunk_from_file(self, f, seq, total, file_size, local_idx=None):
+        """Read directly from `f` into the ring slot's MR slice, frame in
+        place, and post data + commit flag with zero payload copies. Returns
+        payload bytes posted, or None at EOF."""
+        idx = seq if local_idx is None else local_idx
+        off = (idx % RING_SLOTS) * RING_SLOT_BYTES
+        slot_mv = self._mr_slice(off, RING_SLOT_BYTES)
+        if slot_mv is not None:
+            n = frame_chunk_into(slot_mv, f, RING_PAYLOAD, seq, total)
+            if n == 0 and not (seq == 0 and file_size == 0):
+                return None
+            self.shim.post_write(off, FRAME_HEAD.size + n)
+            foff = self._w_flag_off(idx % RING_SLOTS)
+            self._write_u32(foff, idx + COMMIT_STEP)
+            self.shim.post_write_to(foff, foff, 4)
+            return n
+        chunk = f.read(RING_PAYLOAD)
+        if not chunk:
+            if seq == 0 and file_size == 0:
+                chunk = b""
+            else:
+                return None
+        return self._post_chunk(chunk, seq, total, local_idx=local_idx)
 
     def _send_windowed(self, path, deadline_s=600.0):
         """Credit-paced ring stream: keep RING_WINDOW chunks in flight, wait
@@ -1034,11 +1145,10 @@ class RoceLink:
         chunk."""
         if self.role != "sender":
             raise RoceUnavailable("send on a receiver link")
-        shim = self.shim
         # a reused QP carries the previous transfer's consumed count in our
         # ack word; clear it before the first post or the credit wait passes
         # on stale state
-        shim.write_local(self._w_ack_off(), struct.pack("<I", 0))
+        self._write_u32(self._w_ack_off(), 0)
         size = os.path.getsize(path)
         total = max(1, -(-max(size, 1) // RING_PAYLOAD))
         if total >= (1 << 31):
@@ -1057,13 +1167,10 @@ class RoceLink:
                             raise RoceUnavailable("receiver credit timeout")
                         _spin_pause(now - t_wait)
                     ack_wait_s += time.monotonic() - t_wait
-                chunk = f.read(RING_PAYLOAD)
-                if not chunk:
-                    if seq == 0 and size == 0:
-                        chunk = b""  # one zero-length frame for an empty file
-                    else:
-                        break
-                sent += self._post_chunk(chunk, seq, total)
+                n = self._post_chunk_from_file(f, seq, total, size)
+                if n is None:
+                    break
+                sent += n
                 seq += 1
         # drain: the receiver consumed every chunk
         t_wait = time.monotonic()
@@ -1090,7 +1197,7 @@ class RoceLink:
         # a reused QP carries the PREVIOUS transfer's consumed-count ack in
         # our tail; clear it before the first flag write or the flow-control
         # wait passes on stale state while the peer still reads old data
-        self.shim.write_local(self.ack_off, struct.pack("<I", 0))
+        self._write_u32(self.ack_off, 0)
         size = os.path.getsize(path)
         # an empty payload still ships one zero-length frame so the
         # receiver's flag poll terminates instead of stalling
@@ -1100,24 +1207,33 @@ class RoceLink:
         deadline = time.monotonic() + deadline_s
         ack_wait_s = 0.0
         write_s = None
+        frame_cap = FRAME_HEAD.size + self.chunk
         with open(path, "rb") as f:
             while True:
-                chunk = f.read(self.chunk)
-                if not chunk:
-                    if seq == 0 and size == 0:
-                        chunk = b""  # one zero-length frame for an empty file
-                    else:
+                slot_mv = self._mr_slice(0, frame_cap)
+                if slot_mv is not None:
+                    n = frame_chunk_into(slot_mv, f, self.chunk, seq, total)
+                    if n == 0 and not (seq == 0 and size == 0):
                         break
-                frame = frame_chunk(chunk, seq, total)
-                self.shim.write_local(0, frame)
-                self.shim.post_write(0, len(frame))
-                self.shim.write_local(self.flag_off,
-                                      struct.pack("<I", seq + COMMIT_STEP))
+                    frame_len = FRAME_HEAD.size + n
+                else:
+                    chunk = f.read(self.chunk)
+                    if not chunk:
+                        if seq == 0 and size == 0:
+                            chunk = b""  # one zero-length frame for an empty file
+                        else:
+                            break
+                    frame = frame_chunk(chunk, seq, total)
+                    self.shim.write_local(0, frame)
+                    n = len(chunk)
+                    frame_len = len(frame)
+                self.shim.post_write(0, frame_len)
+                self._write_u32(self.flag_off, seq + COMMIT_STEP)
                 t_post = time.monotonic()
                 self.shim.post_write_to(self.flag_off, self.flag_off, 4)
                 took = time.monotonic() - t_post
                 write_s = took if write_s is None else min(write_s, took)
-                sent += len(chunk)
+                sent += n
                 seq += 1
                 # flow control: the ack word lives in OUR tail and only
                 # the receiver writes it - wait until it consumed this
@@ -1125,8 +1241,7 @@ class RoceLink:
                 # moment send_file returns, which would kill an in-flight
                 # ack otherwise).
                 t_wait = time.monotonic()
-                while struct.unpack("<I", self.shim.read(
-                        self.ack_off, 4))[0] != seq:
+                while self._read_u32(self.ack_off) != seq:
                     now = time.monotonic()
                     if now > deadline:
                         raise RoceUnavailable("receiver ack timeout")
@@ -1161,6 +1276,7 @@ class RoceLink:
         expect = 0
         total = None
         written = 0
+        frame_cap = FRAME_HEAD.size + self.chunk
         # the flag tail must start at the idle sentinel: a reused or fresh
         # MR can carry a stale frame flag that would satisfy the first poll
         # and return the previous file's payload as this one. A link that
@@ -1169,7 +1285,7 @@ class RoceLink:
         # landed since, and that chunk's sender then waits out its deadline
         # for an ack that never comes.
         if not getattr(self, "_w_armed", False):
-            self.shim.write_local(self.flag_off, struct.pack("<I", 0))
+            self._write_u32(self.flag_off, 0)
         try:
             with whole_file(dst_path) as f:
                 t_wait = time.monotonic()
@@ -1178,18 +1294,21 @@ class RoceLink:
                     if now > deadline:
                         raise RoceUnavailable("chunk %d never arrived within %ss"
                                               % (expect, deadline_s))
-                    consumed = struct.unpack("<I",
-                                             self.shim.read(self.flag_off, 4))[0]
+                    consumed = self._read_u32(self.flag_off)
                     if consumed != expect + COMMIT_STEP:
                         if abort is not None and abort.is_set():
                             raise RoceUnavailable("hop aborted")
                         _spin_pause(now - t_wait)
                         continue
                     t_wait = time.monotonic()
-                    head = self.shim.read(0, FRAME_HEAD.size)
-                    payload, seq, frame_total = unframe_chunk(
-                        head + self.shim.read(FRAME_HEAD.size,
-                                              struct.unpack_from("<Q", head)[0]))
+                    slot_mv = self._mr_slice(0, frame_cap)
+                    if slot_mv is not None:
+                        payload, seq, frame_total = unframe_chunk_view(slot_mv)
+                    else:
+                        head = self.shim.read(0, FRAME_HEAD.size)
+                        payload, seq, frame_total = unframe_chunk(
+                            head + self.shim.read(FRAME_HEAD.size,
+                                                  struct.unpack_from("<Q", head)[0]))
                     if total is None:
                         total = frame_total
                     elif frame_total != total:
@@ -1213,8 +1332,7 @@ class RoceLink:
                     # ack: RDMA-WRITE the consumed count into the sender's tail
                     # slot (its ack word; the sender's flag word lives in ours -
                     # one writer per word, no lost acks).
-                    self.shim.write_local(self.ack_off,
-                                          struct.pack("<I", expect))
+                    self._write_u32(self.ack_off, expect)
                     self.shim.post_write_to(self.ack_off, self.ack_off, 4)
         finally:
             self._w_armed = False
@@ -1225,14 +1343,14 @@ class RoceLink:
         flag from a prior transfer would satisfy the first poll and replay
         the old payload) and zero the per-wire counters."""
         for slot in range(RING_SLOTS):
-            self.shim.write_local(self._w_flag_off(slot),
-                                  struct.pack("<I", 0))
+            self._write_u32(self._w_flag_off(slot), 0)
         self._w_consumed = 0
         self._w_expect = 0
         self._w_total = None
         self._w_wait_start = time.monotonic()
 
-    def _recv_step(self, sink, deadline, abort=None, local_total=None):
+    def _recv_step(self, sink, deadline, abort=None, local_total=None,
+                   zero_copy=False):
         """Consume this wire's next ring chunk when its flag has landed.
         `sink(payload, seq)` files the payload away (sequential write or a
         seeked multi-wire write). Returns the frame's total chunk count when
@@ -1240,7 +1358,9 @@ class RoceLink:
         every RING_CREDIT_BATCH consumed chunks and at the final chunk -
         `local_total` is this WIRE's chunk count (a WireGroup wire owns a
         fraction of the file; None falls back to the frame's global total,
-        exact on a single-wire link)."""
+        exact on a single-wire link). When `zero_copy=True`, `sink` must
+        consume `payload` synchronously before returning so the MR slot may
+        be reused once acked."""
         # _w_expect counts THIS wire's chunks: the slot and the commit flag
         # key on that per-wire index, while the sink addresses the file by
         # the global seq = wire_index + n * wire_stride
@@ -1251,17 +1371,21 @@ class RoceLink:
         if now > deadline:
             raise RoceUnavailable("chunk %d never arrived within the deadline"
                                   % self._w_expect)
-        if (struct.unpack("<I", self.shim.read(self._w_flag_off(slot), 4))[0]
-                != self._w_expect + COMMIT_STEP):
+        if self._read_u32(self._w_flag_off(slot)) != self._w_expect + COMMIT_STEP:
             if abort is not None and abort.is_set():
                 raise RoceUnavailable("hop aborted")
             _spin_pause(now - self._w_wait_start)
             return None
         self._w_wait_start = time.monotonic()
-        head = self.shim.read(off, FRAME_HEAD.size)
-        payload, seq, total = unframe_chunk(
-            head + self.shim.read(off + FRAME_HEAD.size,
-                                  struct.unpack_from("<Q", head)[0]))
+        slot_mv = self._mr_slice(off, RING_SLOT_BYTES)
+        if slot_mv is not None:
+            payload_mv, seq, total = unframe_chunk_view(slot_mv)
+            payload = payload_mv if zero_copy else payload_mv.tobytes()
+        else:
+            head = self.shim.read(off, FRAME_HEAD.size)
+            payload, seq, total = unframe_chunk(
+                head + self.shim.read(off + FRAME_HEAD.size,
+                                      struct.unpack_from("<Q", head)[0]))
         if self._w_total is not None and total != self._w_total:
             # As in recv_file: the header is outside the payload CRC, and a
             # shrunken total would shrink this wire's chunk count in
@@ -1288,7 +1412,7 @@ class RoceLink:
         """Post the consumed count now (credit batch reached, the wire's
         final chunk, or a WireGroup flush once the group size is known)."""
         aoff = self._w_ack_off()
-        self.shim.write_local(aoff, struct.pack("<I", self._w_expect))
+        self._write_u32(aoff, self._w_expect)
         self.shim.post_write_to(aoff, aoff, 4)
         self._w_consumed = 0
 
@@ -1309,7 +1433,7 @@ class RoceLink:
         KV transport runs on a thread it starts just before it tells the
         sender to go, so the sender's first chunk could land first and be
         wiped."""
-        self.shim.write_local(self.flag_off, struct.pack("<I", 0))
+        self._write_u32(self.flag_off, 0)
         if self.ring is not None:
             self._recv_begin()
         self._w_armed = True
@@ -1332,7 +1456,7 @@ class RoceLink:
                     written += len(payload)
                 while (self._w_total is None
                        or self._w_expect < self._w_total):
-                    self._recv_step(sink, deadline, abort)
+                    self._recv_step(sink, deadline, abort, zero_copy=True)
         finally:
             self._w_armed = False
         return written
