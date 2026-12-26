@@ -3,6 +3,43 @@
 How `place` and `serve` decide which node runs which layers, for the MLX engine and
 the llama.cpp engine.
 
+## Ling-3.3-flash TP/PP estimate
+
+```sh
+omarchy-cluster place inclusionAI/Ling-3.3-flash --tp 2 --stages 3 --ctx 131072 --json
+```
+
+This estimates text-decoder placement from checkpoint metadata and discovered node/link facts;
+it does not run the model. The example asks for three contiguous pipeline stages, each with
+two TP ranks, if the inventory fits. Apple Silicon and DGX Spark can be in different pipeline
+stages. Each TP group must share a reported GPU backend and have measured links between its
+members; the stage leaders need a measured pipeline ring. The search tries fewer stages
+first unless `--stages` is given. Weights and disk bytes are estimates based on checkpoint
+size, with separate dense and FP8 MoE layer costs and unsharded source weights on each
+rank's model volume. The output is not a throughput estimate or a launch recipe.
+
+The [pinned release config](https://huggingface.co/inclusionAI/Ling-3.3-flash/blob/dc830a57e4d00d675978946b7a48f33115a6af6c/config.json)
+places CSA at zero-based layers 7, 15, …, 71 of the 72-layer decoder. The remaining 63 layers
+use KDA. The model card reports about 560B total and 25B active parameters; memory is priced
+from the stored checkpoint, not from the number of parameters active for one token.
+
+- **KDA:** A fixed FP32 recurrent matrix and three BF16 short-convolution histories per
+  local attention head and resident sequence. TP shards these states by head. Use
+  `--prefix-snapshots N` to budget for N extra complete recurrent-state snapshots per
+  sequence on the same rank. Each such snapshot is independent of context length.
+- **CSA:** A full-context BF16 MLA latent and rotary channels, replicated within each TP group.
+  The default `--csa-index-cache reference` adds the raw indexer feature row from the
+  [reference implementation](https://huggingface.co/inclusionAI/Ling-3.3-flash/blob/dc830a57e4d00d675978946b7a48f33115a6af6c/modeling_bailing_moe_v3_3.py).
+  `--csa-index-cache pooled` models the [packed index](https://github.com/sgl-project/sglang/blob/0ba1f097cecca3af66e8764554bf53c53b0cca4c/python/sglang/srt/mem_cache/ling_csa_cache.py):
+  one key plus a scale word per complete compression block and a raw pending block per
+  sequence. Compression and top-k selection do not reduce the MLA history itself.
+
+`--sequences` multiplies the logical cache charges, and `--ctx` is the number of tokens the
+decoder actually sees per sequence, after any upstream visual-token processing (for example,
+a RePAC pipeline). The estimate does not invent a RePAC compression ratio or implement its
+runtime. Page rounding, engine workspaces and vision-encoder peak memory are not modeled.
+`omarchy-cluster serve` cannot launch this placement.
+
 ## MLX engine
 
 ### Automatic placement

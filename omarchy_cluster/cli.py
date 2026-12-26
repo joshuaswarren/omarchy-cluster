@@ -527,7 +527,10 @@ def cmd_place(args):
         sys.exit("model not found locally or in HF cache: %s" % args.model)
     nodes = planner.credit_local_copy(nodes, platform.node().split(".")[0], info)
     plan = planner.plan_placement(nodes, links, info, ctx_tokens=args.ctx,
-                                  no_decode=args.no_decode, max_stages=args.stages)
+                                  no_decode=args.no_decode, max_stages=args.stages, tp=getattr(args, "tp", 1),
+                                  sequences=getattr(args, "sequences", 1),
+                                  prefix_snapshots=getattr(args, "prefix_snapshots", 0),
+                                  index_cache=getattr(args, "csa_index_cache", "reference"))
     print(planner.plan_table(plan))
     if getattr(args, "json", False):
         print(json.dumps(plan, indent=2))
@@ -535,6 +538,8 @@ def cmd_place(args):
 
 
 # ---- serve ----
+
+_LING_PLACEMENT_ONLY = "Ling-3.3-flash is placement-only; no omarchy-cluster serve backend implements its KDA + CSA layout"
 
 def _launch_rank_via_agent(node, rank, model, layers, hostfile_content, args, facts_os):
     py = args.python_mac if "macOS" in (facts_os or "") else args.python_linux
@@ -702,6 +707,8 @@ def _explicit_plan(args):
     info = planner.model_info_or_hub(args.model)
     if not info:
         sys.exit("model not found locally or in HF cache: %s" % args.model)
+    if info.get("ling33"):
+        sys.exit(_LING_PLACEMENT_ONLY)
     if sum(counts) != info["layers"] or min(counts) < 1:
         sys.exit("--split %s does not cover the model's %d layers" % (args.split, info["layers"]))
     stages = []
@@ -774,6 +781,9 @@ def _validate_rank_features(args, world):
 
 
 def cmd_serve(args):
+    from . import planner
+    if args.engine == "mlx" and planner.ling_placement_only(args.model):
+        sys.exit(_LING_PLACEMENT_ONLY)
     if getattr(args, "prefill_chunk_from", None):
         _apply_tuned_chunk(args)
     if getattr(args, "adaptive_concurrency", False):
@@ -799,6 +809,8 @@ def cmd_serve(args):
     plan = _explicit_plan(args) if explicit else cmd_place(args)
     if plan["mode"] == "none":
         sys.exit("no feasible plan")
+    if plan.get("placement_only"):
+        sys.exit(_LING_PLACEMENT_ONLY)
     stages = plan["stages"]
     _validate_rank_features(args, len(stages))
     if plan["mode"] == "stream" and not explicit:
@@ -1636,7 +1648,7 @@ def main(argv=None):
     p.add_argument("--hub", default=None, help="hub base URL for heartbeat liveness")
     p.set_defaults(fn=cmd_status)
 
-    p = sub.add_parser("place", help="choose pipeline nodes and check they hold the model")
+    p = sub.add_parser("place", help="choose pipeline nodes and estimate Ling-3.3 TP/PP memory fit")
     p.add_argument("model")
     p.add_argument("--ctx", type=_at_least_one, default=2048)
     p.add_argument("--links", default=None)
@@ -1646,6 +1658,12 @@ def main(argv=None):
                    help="use exactly these discovered nodes (default: every node found)")
     p.add_argument("--stages", type=int, default=None,
                    help="force an exact pipeline stage count")
+    p.add_argument("--tp", type=_at_least_one, default=1, help="Ling placement: ranks per same-backend TP group")
+    p.add_argument("--sequences", type=_at_least_one, default=1, help="Ling placement: resident sequences per rank")
+    p.add_argument("--prefix-snapshots", type=int, default=0,
+                   help="Ling placement: extra recurrent-state snapshots per sequence")
+    p.add_argument("--csa-index-cache", choices=("reference", "pooled"), default="reference",
+                   help="Ling placement: raw reference features or packed pooled index keys")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_place)
 
