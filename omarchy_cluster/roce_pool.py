@@ -212,17 +212,19 @@ class ConnectionPool:
         a live link handed out against a dead peer fails on its next op, the
         same way the direct path does. Returns the count."""
         live = {self.peer_key(r) for r in live_records}
-        dropped = 0
+        total = 0
         with self._lock:
             for key in list(self._idle):
                 if key not in live:
+                    dropped = 0
                     for link in self._idle.pop(key):
                         lease = self._leases.pop(id(link), None)
                         if lease is not None:
                             lease.release()
                         dropped += 1
                     self.stats["evicted_stale"] += dropped
-        return dropped
+                    total += dropped
+        return total
 
 
 def pooled_registration_savings(pool, hops, shim=None):
