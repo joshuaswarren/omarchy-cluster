@@ -188,7 +188,7 @@ _C_ADD_SYMS = {
 
 
 # Below this size the scalar loop is cheaper than setting up NumPy views.
-_F32_NUMPY_MIN_BYTES = 512
+_NUMPY_MIN_BYTES = 512
 
 
 @functools.lru_cache(maxsize=1)
@@ -199,6 +199,28 @@ def _numpy():
     except ImportError:
         return None
     return numpy
+
+
+def _add_bf16_inplace(dst_buf, src_ba):
+    np = _numpy() if len(dst_buf) >= _NUMPY_MIN_BYTES else None
+    if np is not None:
+        dst = np.frombuffer(dst_buf, dtype=np.uint16)
+        src = np.frombuffer(src_ba, dtype=np.uint16)
+        bits = np.left_shift(dst, 16, dtype=np.uint32)
+        right = np.left_shift(src, 16, dtype=np.uint32).view(np.float32)
+        total = bits.view(np.float32)
+        with np.errstate(over="ignore", invalid="ignore"):
+            np.add(total, right, out=total)
+        # NumPy SIMD and scalar Python can pick different NaN payloads.
+        if not np.isnan(total).any():
+            rounding = bits >> 16
+            rounding &= 1
+            rounding += 0x7FFF
+            bits += rounding
+            bits >>= 16
+            dst[:] = bits
+            return
+    dst_buf[:] = roce_transport._add_bf16_bytes_py(dst_buf, src_ba)
 
 
 def _add_typed_inplace(dst_buf, src_ba, dtype_code, shim_or_lib=None):
@@ -218,7 +240,7 @@ def _add_typed_inplace(dst_buf, src_ba, dtype_code, shim_or_lib=None):
         fn(ctypes.addressof(d_arr), ctypes.addressof(s_arr), count)
         return
     if dtype_code == roce_transport.DTYPE_F32:
-        np = _numpy() if nbytes >= _F32_NUMPY_MIN_BYTES else None
+        np = _numpy() if nbytes >= _NUMPY_MIN_BYTES else None
         if np is not None:
             dst = np.frombuffer(dst_buf, dtype=np.float32)
             src = np.frombuffer(src_ba, dtype=np.float32)
@@ -234,8 +256,7 @@ def _add_typed_inplace(dst_buf, src_ba, dtype_code, shim_or_lib=None):
             a[i] += b[i]
         dst_buf[:] = a.tobytes()
     elif dtype_code == roce_transport.DTYPE_BF16:
-        dst_buf[:] = roce_transport._add_bf16_bytes_py(
-            bytes(dst_buf), bytes(src_ba))
+        _add_bf16_inplace(dst_buf, src_ba)
     elif dtype_code == roce_transport.DTYPE_F16:
         dst_buf[:] = roce_transport._add_f16_bytes_py(
             bytes(dst_buf), bytes(src_ba))

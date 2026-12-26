@@ -1778,12 +1778,13 @@ def test_tensor_channel_ring_allreduce_bf16_and_f16_direct_and_ring(direct_thres
 
 
 @pytest.mark.parametrize("direct_threshold", [32768, 0])
-def test_tcp_tensor_channel_bf16_and_f16_match_roce_bit_for_bit(direct_threshold):
+def test_tcp_tensor_channel_bf16_and_f16_match_roce_bit_for_bit(direct_threshold, monkeypatch):
     """TcpTensorChannel bf16/f16 allreduce must match RoceTensorChannel
     bit-for-bit on both 1-RTT direct and 2-step ring paths."""
     import socket as _socket
     from omarchy_cluster import roce_bench
 
+    monkeypatch.setattr(roce_transport, "load_shim_lib", lambda: None)
     srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
     srv.listen(1)
@@ -1795,8 +1796,8 @@ def test_tcp_tensor_channel_bf16_and_f16_match_roce_bit_for_bit(direct_threshold
         ch0 = roce_bench.TcpTensorChannel(s0)
         ch1 = roce_bench.TcpTensorChannel(s1)
 
-        v0 = [1.5, -2.25, 0.5, 16.0, -0.25, 3.0, 7.5, -1.0] * 3
-        v1 = [0.5, 2.25, 1.5, -15.5, 0.75, 4.0, -7.5, 9.0] * 3
+        v0 = [1.5, -2.25, 0.5, 16.0, -0.25, 3.0, 7.5, -1.0] * 64
+        v1 = [0.5, 2.25, 1.5, -15.5, 0.75, 4.0, -7.5, 9.0] * 64
 
         b0, b1 = _pack_bf16(v0), _pack_bf16(v1)
         want_bf16 = roce_transport._add_bf16_bytes_py(bytes(b0), bytes(b1))

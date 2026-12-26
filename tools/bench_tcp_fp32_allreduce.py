@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bit-exact ABBA of the two-rank FP32 collective over real loopback TCP.
+"""Bit-exact ABBA of the two-rank FP32 or BF16 collective over real loopback TCP.
 
 Run from the candidate checkout. Both arms use the checkout's distributed
 wrapper; --baseline supplies the reference TCP channel module via git show.
@@ -26,6 +26,10 @@ from omarchy_cluster import roce_bench, roce_transport
 from omarchy_cluster.roce_distributed import TensorDistributedGroup
 
 
+class BFloat16(array.array):
+    dtype = "bfloat16"
+
+
 def tcp_pair():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -45,10 +49,15 @@ def rank_run(rank, sock, unused, baseline, cfg, barrier, report, stream):
     try:
         for kib in cfg.kib:
             rng = random.Random(kib)
-            a, b = (array.array("f", (rng.uniform(-64, 64) for _ in range(kib * 256)))
-                    for _ in range(2))
+            if cfg.dtype == "bf16":
+                a, b = (BFloat16("H", (roce_transport._f32_to_bf16_py(rng.uniform(-64, 64))
+                                       for _ in range(kib * 512))) for _ in range(2))
+                expected = roce_transport._add_bf16_bytes_py(a.tobytes(), b.tobytes())
+            else:
+                a, b = (array.array("f", (rng.uniform(-64, 64) for _ in range(kib * 256)))
+                        for _ in range(2))
+                expected = array.array("f", (x + y for x, y in zip(a, b))).tobytes()
             src = (a, b)[rank]
-            expected = array.array("f", (x + y for x, y in zip(a, b))).tobytes()
             for block in range(cfg.blocks):
                 for arm in "ABBA":
                     group = groups[arm]
@@ -64,7 +73,7 @@ def rank_run(rank, sock, unused, baseline, cfg, barrier, report, stream):
                         out = group.all_sum(src)
                         samples.append((time.perf_counter_ns() - t0) / 1e3)
                         if out != expected:
-                            raise AssertionError(f"FP32 parity failed: {arm}, {kib} KiB, rank {rank}")
+                            raise AssertionError(f"{cfg.dtype} parity failed: {arm}, {kib} KiB, rank {rank}")
                     if profiler is not None:
                         profiler.disable()
                     report.send((kib, block, arm, samples))
@@ -83,6 +92,7 @@ def pct(samples, p):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--baseline", required=True)
+    ap.add_argument("--dtype", choices=("fp32", "bf16"), default="fp32")
     ap.add_argument("--kib", type=int, nargs="+", default=[16, 256, 1024])
     ap.add_argument("--blocks", type=int, default=5)
     ap.add_argument("--iters", type=int, default=32)

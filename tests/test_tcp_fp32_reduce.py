@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from omarchy_cluster import roce_bench
+from omarchy_cluster import roce_bench, roce_transport
 
 
 def test_fp32_numpy_reduction_matches_scalar_on_buffer_slice(monkeypatch):
@@ -35,6 +35,28 @@ def test_fp32_numpy_reduction_matches_scalar_on_buffer_slice(monkeypatch):
     assert calls == [True]
     assert buf == b"before" + reference + b"after"
     assert src == b.tobytes()
+
+
+@pytest.mark.parametrize("nonfinite", [False, True])
+def test_bf16_numpy_reduction_preserves_scalar_bits_on_buffer_slice(nonfinite):
+    np = pytest.importorskip("numpy")
+    rng = random.Random(31)
+    left = [0x3F80, 0x3F81, 0x7F7F, 0x0080, 0x8000, 0x7F80]
+    right = [0x3B80, 0x3B80, 0x7F7F, 0x807F, 0x8000, 0x3F80]
+    if nonfinite:
+        left += [0x7F81, 0xFFC3, 0x7F80]
+        right += [0xFFC2, 0x7FC4, 0xFF80]
+    for _ in range(4096):
+        left.append(rng.randrange(0x7F80) | rng.getrandbits(1) << 15)
+        right.append(rng.randrange(0x7F80) | rng.getrandbits(1) << 15)
+    lhs, rhs = (array.array("H", vals).tobytes() for vals in (left, right))
+    src = bytearray(rhs)
+    dst = bytearray(b"[" + lhs + b"]")
+    expected = roce_transport._add_bf16_bytes_py(lhs, rhs)
+    with np.errstate(all="raise"):
+        roce_bench._add_typed_inplace(memoryview(dst)[1:-1], src, roce_transport.DTYPE_BF16)
+    assert dst == b"[" + expected + b"]"
+    assert src == rhs
 
 
 def test_tiny_fp32_reduction_skips_numpy(monkeypatch):
