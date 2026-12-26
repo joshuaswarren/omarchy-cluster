@@ -12,10 +12,12 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import concurrent.futures
 import hashlib
 import hmac
 import ipaddress
 import json
+import os
 import sys
 import threading
 import time
@@ -150,8 +152,11 @@ def edge_cfg(
     block_size: int = spec.DEFAULT_BLOCK_SIZE,
     model: Optional[str] = None,
     draft_fn: Optional[DraftFn] = None,
+    overlap: Optional[bool] = None,
 ) -> Dict[str, Any]:
     layers = spec.parse_tap_layers(tap_layers)
+    if overlap is None:
+        overlap = os.environ.get("OMARCHY_DFLASH_OVERLAP", "1") != "0"
     return {
         "hub_verify_url": hub_verify_url.rstrip("/"),
         "tap_layers": layers,
@@ -162,6 +167,7 @@ def edge_cfg(
         "drafter_bytes": spec.DFLASH2_FP8_BYTES,
         "tap_bytes_per_token": spec.tap_bytes_per_token(len(layers), hidden_dim),
         "draft_fn": draft_fn or simulate_draft,
+        "overlap": bool(overlap),
     }
 
 
@@ -282,41 +288,91 @@ def edge_generate(cfg: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
             int.from_bytes(prompt_digest[:2], "big") & 0xFFFF,
         ]
         out_tokens: List[int] = []
-        while len(out_tokens) < max_tokens:
-            n_draft = min(n_spec, max_tokens - len(out_tokens))
-            if n_draft <= 0:
-                break
+        # Pipelined draft/verify (default on; OMARCHY_DFLASH_OVERLAP=0 or
+        # edge_cfg(overlap=False) restores the serial loop): the verify POST
+        # runs on a worker thread while the edge drafts the NEXT block on the
+        # optimistic all-accepted context. A verify whose committed tokens are
+        # exactly the drafted ones keeps the prefetched block (the hub round
+        # trip overlaps draft compute instead of idling the edge); any partial
+        # accept or corrected token list discards it and the next block drafts
+        # on the true context — the output stream is identical to the serial
+        # loop either way, since only verified tokens are ever committed.
+        overlap = bool(cfg.get("overlap", True))
+        tel["overlap"] = overlap
+        tel["prefetch_drafts"] = 0
+        tel["prefetch_hits"] = 0
+        tel["prefetch_misses"] = 0
+        prefetch: Optional[Dict[str, Any]] = None  # optimistic next draft_out
+        prefetch_ok = overlap  # adaptive gate: only while the last draft landed verbatim
+        pool = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            if overlap else None
+        )
+        verify_url = cfg["hub_verify_url"] + "/verify"
+
+        def _draft(committed: List[int], n_draft: int) -> Dict[str, Any]:
             t_d0 = time.perf_counter()
-            draft_out = draft_fn(cfg, prefix_ids + out_tokens, n_draft)
-            tel["phases"].setdefault("draft_ms", 0.0)
-            tel["phases"]["draft_ms"] += round((time.perf_counter() - t_d0) * 1e3, 3)
-            draft_tokens = list(draft_out["draft_tokens"])
-            tap_blob = draft_out.get("tap_blob") or b""
-            tap_b64 = base64.b64encode(tap_blob).decode("ascii")
-            tel["tap_bytes_sent"] += len(tap_blob)
-            verify_body = {
-                "prompt_hash": prompt_hash,
-                "prefix_len": len(prefix_ids) + len(out_tokens),
-                "block_index": tel["draft_blocks"],
-                "draft_tokens": draft_tokens,
-                "tap_blob_b64": tap_b64,
-                "block_size": block_size,
-            }
-            t_v0 = time.perf_counter()
-            vres = _post(
-                cfg["hub_verify_url"] + "/verify",
-                verify_body,
-                use_cluster_bearer=True,
-            )
-            tel["phases"].setdefault("verify_ms", 0.0)
-            tel["phases"]["verify_ms"] += round((time.perf_counter() - t_v0) * 1e3, 3)
-            tel["draft_blocks"] += 1
-            accepted, verified = _parse_verify_response(vres, draft_tokens)
-            tel["accepted_tokens"] += accepted
-            tel["rejected_tokens"] += len(draft_tokens) - accepted
-            out_tokens.extend(verified[: max_tokens - len(out_tokens)])
-            if accepted == 0:
-                break
+            out = draft_fn(cfg, prefix_ids + committed, n_draft)
+            tel["phases"]["draft_ms"] = tel["phases"].get("draft_ms", 0.0) + round(
+                (time.perf_counter() - t_d0) * 1e3, 3)
+            return out
+
+        try:
+            while len(out_tokens) < max_tokens:
+                if prefetch is not None:
+                    draft_out = prefetch
+                    prefetch = None
+                else:
+                    n_draft = min(n_spec, max_tokens - len(out_tokens))
+                    if n_draft <= 0:
+                        break
+                    draft_out = _draft(out_tokens, n_draft)
+                draft_tokens = list(draft_out["draft_tokens"])
+                tap_blob = draft_out.get("tap_blob") or b""
+                tap_b64 = base64.b64encode(tap_blob).decode("ascii")
+                tel["tap_bytes_sent"] += len(tap_blob)
+                verify_body = {
+                    "prompt_hash": prompt_hash,
+                    "prefix_len": len(prefix_ids) + len(out_tokens),
+                    "block_index": tel["draft_blocks"],
+                    "draft_tokens": draft_tokens,
+                    "tap_blob_b64": tap_b64,
+                    "block_size": block_size,
+                }
+                if pool is not None:
+                    fut = pool.submit(
+                        _post, verify_url, verify_body, use_cluster_bearer=True)
+                    if prefetch_ok:
+                        n_next = min(
+                            n_spec, max_tokens - len(out_tokens) - len(draft_tokens))
+                        if n_next > 0:
+                            prefetch = _draft(out_tokens + draft_tokens, n_next)
+                            tel["prefetch_drafts"] += 1
+                    t_v0 = time.perf_counter()
+                    vres = fut.result()
+                else:
+                    t_v0 = time.perf_counter()
+                    vres = _post(verify_url, verify_body, use_cluster_bearer=True)
+                tel["phases"]["verify_ms"] = tel["phases"].get("verify_ms", 0.0) + round(
+                    (time.perf_counter() - t_v0) * 1e3, 3)
+                tel["draft_blocks"] += 1
+                accepted, verified = _parse_verify_response(vres, draft_tokens)
+                tel["accepted_tokens"] += accepted
+                tel["rejected_tokens"] += len(draft_tokens) - accepted
+                out_tokens.extend(verified[: max_tokens - len(out_tokens)])
+                # The prefetch assumed the committed continuation is exactly
+                # this draft block; keep it only when it is.
+                prefetch_ok = verified == draft_tokens
+                if prefetch is not None and not prefetch_ok:
+                    tel["prefetch_misses"] += 1
+                    prefetch = None
+                elif prefetch is not None:
+                    tel["prefetch_hits"] += 1
+                if accepted == 0:
+                    break
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
         text = " ".join("t%d" % t for t in out_tokens) if out_tokens else ""
         elapsed = time.perf_counter() - t0
         tel["ttft_ms"] = round(elapsed * 1e3, 1)
@@ -500,6 +556,8 @@ def main(argv=None):
     ap.add_argument("--hidden-dim", type=int, default=spec.DEFAULT_HIDDEN_DIM)
     ap.add_argument("--block-size", type=int, default=spec.DEFAULT_BLOCK_SIZE)
     ap.add_argument("--model", default=None)
+    ap.add_argument("--no-overlap", action="store_true",
+                    help="edge: serial draft->verify rounds (default pipelines them)")
     args = ap.parse_args(argv)
     if args.role == "edge":
         if not args.hub_verify_url:
@@ -510,6 +568,7 @@ def main(argv=None):
             hidden_dim=args.hidden_dim,
             block_size=args.block_size,
             model=args.model,
+            overlap=not args.no_overlap,
         )
         serve_edge(cfg, args.host, args.port)
     else:

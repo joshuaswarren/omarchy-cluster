@@ -366,3 +366,121 @@ def test_edge_generate_refuses_verified_tokens_that_are_not_ids(edge_hub_pair):
     assert "verified_tokens" in res["error"]
     assert res["telemetry"]["errors"][0]["phase"] == "verify"
     assert res["telemetry"]["draft_blocks"] == 1
+
+
+def _full_accept(cfg, body):
+    draft = list(body.get("draft_tokens") or [])
+    return {"accepted": len(draft), "verified_tokens": draft}
+
+
+def _run_edge(overlap, verify_fn, draft_fn=None, max_tokens=8, block_size=4):
+    port_holder = {}
+    hub = _Srv("hub", port_holder, deh.hub_cfg(verify_fn=verify_fn))
+    hub.start()
+    try:
+        cfg = deh.edge_cfg(
+            hub_verify_url=f"http://127.0.0.1:{port_holder['port']}",
+            block_size=block_size,
+            draft_fn=draft_fn,
+            overlap=overlap,
+        )
+        return deh.edge_generate(
+            cfg, {"prompt": "hello", "max_tokens": max_tokens,
+                  "block_size": block_size})
+    finally:
+        hub.stop()
+
+
+def test_overlap_prefetch_hits_on_full_accept():
+    res = _run_edge(True, _full_accept)
+    assert res["completion_tokens"] == 8
+    tel = res["telemetry"]
+    assert tel["overlap"] is True
+    assert tel["prefetch_drafts"] >= 1
+    assert tel["prefetch_hits"] >= 1
+    assert tel["prefetch_misses"] == 0
+
+
+def test_overlap_parity_serial_vs_pipelined():
+    def mixed(cfg, body):
+        draft = list(body.get("draft_tokens") or [])
+        if body.get("block_index") in (1, 3):
+            keep = max(1, len(draft) - 1)
+            return {"accepted": keep, "verified_tokens": draft[:keep]}
+        return _full_accept(cfg, body)
+
+    serial = _run_edge(False, mixed, max_tokens=10)
+    piped = _run_edge(True, mixed, max_tokens=10)
+    assert piped["text"] == serial["text"]
+    assert piped["completion_tokens"] == serial["completion_tokens"]
+    assert piped["telemetry"]["prefetch_misses"] >= 1
+    assert piped["telemetry"]["errors"] == []
+
+
+def test_overlap_discards_prefetch_on_partial_accept():
+    contexts = []
+
+    def draft_fn(cfg, prefix_ids, n_draft):
+        contexts.append(list(prefix_ids))
+        return deh.simulate_draft(cfg, prefix_ids, n_draft)
+
+    def partial_first(cfg, body):
+        draft = list(body.get("draft_tokens") or [])
+        if body.get("block_index") == 0:
+            keep = max(1, len(draft) - 1)
+            return {"accepted": keep, "verified_tokens": draft[:keep]}
+        return _full_accept(cfg, body)
+
+    res = _run_edge(True, partial_first,
+                    draft_fn=draft_fn, max_tokens=8)
+    tel = res["telemetry"]
+    assert res["completion_tokens"] == 8
+    assert tel["prefetch_drafts"] >= 1
+    assert tel["prefetch_misses"] >= 1
+    # The third draft context is the TRUE committed continuation (seed +
+    # one verified token), not the optimistic seed+block the prefetch used.
+    assert len(contexts) >= 3
+    seed_plus_block = contexts[1]           # optimistic prefetch context
+    true_ctx = contexts[2]                  # re-draft after the partial accept
+    assert len(seed_plus_block) == 1 + 3    # seed + full 3-token block
+    assert len(true_ctx) == 1 + 2           # seed + the two kept tokens
+    assert true_ctx != seed_plus_block      # discarded, not reused
+
+
+def test_overlap_prefetch_drafts_while_verify_in_flight():
+    saw_prefetch_in_flight = []
+    prefetch_done = threading.Event()
+
+    def draft_fn(cfg, prefix_ids, n_draft):
+        if len(prefix_ids) > 1:
+            prefetch_done.set()
+        return deh.simulate_draft(cfg, prefix_ids, n_draft)
+
+    def verify_fn(cfg, body):
+        saw_prefetch_in_flight.append(prefetch_done.wait(5))
+        return _full_accept(cfg, body)
+
+    res = _run_edge(True, verify_fn,
+                    draft_fn=draft_fn, max_tokens=8)
+    assert res["telemetry"]["errors"] == []
+    assert res["completion_tokens"] == 8
+    # The first verify observed the block-2 draft already running.
+    assert saw_prefetch_in_flight and saw_prefetch_in_flight[0] is True
+
+
+def test_overlap_verify_error_propagates():
+    def dead_hub(cfg, body):
+        raise deh.EdgeHubError("verify", "hub down")
+
+    res = _run_edge(True, dead_hub)
+    assert res.get("error")
+    assert res["telemetry"]["errors"]
+
+
+def test_overlap_env_off_is_serial(monkeypatch):
+    monkeypatch.setenv("OMARCHY_DFLASH_OVERLAP", "0")
+    cfg = deh.edge_cfg(hub_verify_url="http://127.0.0.1:1")
+    assert cfg["overlap"] is False
+    monkeypatch.setenv("OMARCHY_DFLASH_OVERLAP", "1")
+    cfg = deh.edge_cfg(hub_verify_url="http://127.0.0.1:1")
+    assert cfg["overlap"] is True
