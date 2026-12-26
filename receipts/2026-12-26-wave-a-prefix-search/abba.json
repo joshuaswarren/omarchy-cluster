@@ -1,0 +1,268 @@
+{
+  "baseline": "a1e0b0a",
+  "candidate": "58ed55a29fc8e96b6d467fa86e8f30a65494f12f",
+  "python": "3.13.15",
+  "lookups_per_cell": 4000,
+  "workloads": {
+    "shared_system": {
+      "splits": [
+        383,
+        383,
+        381,
+        376
+      ],
+      "blocks": [
+        [
+          {
+            "arm": "A",
+            "wall_us": 233.04572375,
+            "thread_cpu_us": 118.02803599999999
+          },
+          {
+            "arm": "B",
+            "wall_us": 122.99440625,
+            "thread_cpu_us": 63.923164750000005
+          },
+          {
+            "arm": "B",
+            "wall_us": 109.0484905,
+            "thread_cpu_us": 61.855173
+          },
+          {
+            "arm": "A",
+            "wall_us": 362.02191825,
+            "thread_cpu_us": 129.808606
+          }
+        ],
+        [
+          {
+            "arm": "B",
+            "wall_us": 208.6221315,
+            "thread_cpu_us": 71.07421249999999
+          },
+          {
+            "arm": "A",
+            "wall_us": 221.52028049999998,
+            "thread_cpu_us": 123.72157725
+          },
+          {
+            "arm": "A",
+            "wall_us": 272.09422850000004,
+            "thread_cpu_us": 122.085867
+          },
+          {
+            "arm": "B",
+            "wall_us": 103.93052250000001,
+            "thread_cpu_us": 64.1398925
+          }
+        ],
+        [
+          {
+            "arm": "A",
+            "wall_us": 182.2765825,
+            "thread_cpu_us": 120.8215465
+          },
+          {
+            "arm": "B",
+            "wall_us": 237.84560925,
+            "thread_cpu_us": 78.35639725
+          },
+          {
+            "arm": "B",
+            "wall_us": 378.75154100000003,
+            "thread_cpu_us": 105.68655375
+          },
+          {
+            "arm": "A",
+            "wall_us": 461.50368725000004,
+            "thread_cpu_us": 170.87977725000002
+          }
+        ],
+        [
+          {
+            "arm": "B",
+            "wall_us": 273.228434,
+            "thread_cpu_us": 94.1749055
+          },
+          {
+            "arm": "A",
+            "wall_us": 269.68028325,
+            "thread_cpu_us": 141.64150750000002
+          },
+          {
+            "arm": "A",
+            "wall_us": 329.1852925,
+            "thread_cpu_us": 135.99185
+          },
+          {
+            "arm": "B",
+            "wall_us": 171.35939199999999,
+            "thread_cpu_us": 75.09873925
+          }
+        ],
+        [
+          {
+            "arm": "A",
+            "wall_us": 408.24987400000003,
+            "thread_cpu_us": 135.99949475000003
+          },
+          {
+            "arm": "B",
+            "wall_us": 242.0625495,
+            "thread_cpu_us": 69.3569465
+          },
+          {
+            "arm": "B",
+            "wall_us": 316.93105825,
+            "thread_cpu_us": 69.38557425
+          },
+          {
+            "arm": "A",
+            "wall_us": 274.30884275,
+            "thread_cpu_us": 115.8921725
+          }
+        ]
+      ],
+      "medians": {
+        "A": {
+          "wall_us": 273.201535625,
+          "thread_cpu_us": 126.765091625
+        },
+        "B": {
+          "wall_us": 223.23387037499998,
+          "thread_cpu_us": 70.22989337499999
+        }
+      }
+    },
+    "unrelated": {
+      "splits": [
+        null,
+        null,
+        null,
+        null
+      ],
+      "blocks": [
+        [
+          {
+            "arm": "A",
+            "wall_us": 73.94053100000001,
+            "thread_cpu_us": 31.274307
+          },
+          {
+            "arm": "B",
+            "wall_us": 76.12884075000001,
+            "thread_cpu_us": 32.09963125
+          },
+          {
+            "arm": "B",
+            "wall_us": 68.23442775000001,
+            "thread_cpu_us": 30.920996
+          },
+          {
+            "arm": "A",
+            "wall_us": 72.51515524999999,
+            "thread_cpu_us": 31.72492875
+          }
+        ],
+        [
+          {
+            "arm": "B",
+            "wall_us": 86.864905,
+            "thread_cpu_us": 32.821159
+          },
+          {
+            "arm": "A",
+            "wall_us": 93.06598175,
+            "thread_cpu_us": 32.1465455
+          },
+          {
+            "arm": "A",
+            "wall_us": 63.392002500000004,
+            "thread_cpu_us": 32.755271
+          },
+          {
+            "arm": "B",
+            "wall_us": 65.44847075,
+            "thread_cpu_us": 29.794071250000002
+          }
+        ],
+        [
+          {
+            "arm": "A",
+            "wall_us": 49.09661,
+            "thread_cpu_us": 31.95243425
+          },
+          {
+            "arm": "B",
+            "wall_us": 45.263768750000004,
+            "thread_cpu_us": 30.36295325
+          },
+          {
+            "arm": "B",
+            "wall_us": 50.69982925,
+            "thread_cpu_us": 30.742117750000002
+          },
+          {
+            "arm": "A",
+            "wall_us": 64.61682499999999,
+            "thread_cpu_us": 30.9298075
+          }
+        ],
+        [
+          {
+            "arm": "B",
+            "wall_us": 56.048047749999995,
+            "thread_cpu_us": 30.8657365
+          },
+          {
+            "arm": "A",
+            "wall_us": 60.888833250000005,
+            "thread_cpu_us": 31.1066455
+          },
+          {
+            "arm": "A",
+            "wall_us": 72.56921224999999,
+            "thread_cpu_us": 34.06218175
+          },
+          {
+            "arm": "B",
+            "wall_us": 67.89217049999999,
+            "thread_cpu_us": 33.17050375
+          }
+        ],
+        [
+          {
+            "arm": "A",
+            "wall_us": 70.07758749999999,
+            "thread_cpu_us": 32.364194
+          },
+          {
+            "arm": "B",
+            "wall_us": 81.64842025,
+            "thread_cpu_us": 33.9220725
+          },
+          {
+            "arm": "B",
+            "wall_us": 94.08806824999999,
+            "thread_cpu_us": 31.76826675
+          },
+          {
+            "arm": "A",
+            "wall_us": 88.69571025,
+            "thread_cpu_us": 33.5342545
+          }
+        ]
+      ],
+      "medians": {
+        "A": {
+          "wall_us": 71.29637137499999,
+          "thread_cpu_us": 32.049489875
+        },
+        "B": {
+          "wall_us": 68.063299125,
+          "thread_cpu_us": 31.344631375
+        }
+      }
+    }
+  }
+}
