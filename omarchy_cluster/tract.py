@@ -548,18 +548,14 @@ def _kv_read_object_index(mem, k, reg, first_off):
 def _kv_free_object(reg, node, alloc, first_off):
     mem, k = reg.mem, node.id
     try:
-        size, nch, mt, sha, nxt = _kv_read_header(mem, k, first_off)
         ids, _, _, _ = _kv_read_object_index(mem, k, reg, first_off)
-        hdrs = [first_off]
-        while nxt:
-            hdrs.append(nxt)
-            _, _, _, _, nxt = _kv_read_header(mem, k, nxt)
+        off = first_off
+        while off:
+            ids.append((off - reg.chunks_off) // reg.chunk_size)
+            _, _, _, _, off = _kv_read_header(mem, k, off)
     except TractUnavailable:
         return  # a half-published object leaks its chunks rather than freeing live ones
-    for cid in ids:
-        alloc.free(cid)
-    for h in hdrs:
-        alloc.free((h - reg.chunks_off) // reg.chunk_size)
+    alloc._free_chunks(ids)
 
 
 def _dir_find(mem, k, reg, name):
@@ -615,14 +611,11 @@ def _kv_publish_stream(reg, node, name, blocks, nbytes):
     n_hdr = max(1, (need + n_per - 1) // n_per)
     try:
         with lock_guard(node, KV_LOCK_ID):
-            ids, hdrs = [], []
             try:
-                for _ in range(need):
-                    ids.append(alloc.allocate())
-                for _ in range(n_hdr):
-                    hdrs.append(alloc.allocate())
+                chunks = alloc._allocate_chunks(need + n_hdr)
             except MemoryError as e:
                 raise TractUnavailable("region full: %s" % e)
+            ids, hdrs = chunks[:need], chunks[need:]
             digest = hashlib.sha256()
             buf = bytearray()
             w = 0
@@ -649,8 +642,7 @@ def _kv_publish_stream(reg, node, name, blocks, nbytes):
                     raise TractUnavailable("stream wrote %d of %d chunks"
                                            % (w, need))
             except Exception:
-                for cid in ids + hdrs:
-                    alloc.free(cid)
+                alloc._free_chunks(chunks)
                 raise
             sha = digest.hexdigest()
             _kv_write_headers(mem, k, reg, hdrs, ids, nbytes, sha, time.time())
@@ -804,25 +796,43 @@ class ChunkAllocator:
                                     self.reg.bitmap_size)
 
     def allocate(self):
-        with lock_guard(self.node, ALLOC_LOCK_ID, self.reg.bitmap_off,
-                        self.reg.bitmap_size):
+        return self._allocate_chunks(1)[0]
+
+    def _allocate_chunks(self, count):
+        """Reserve the lowest free IDs together; exhaustion changes nothing."""
+        reg = self.reg
+        with lock_guard(self.node, ALLOC_LOCK_ID, reg.bitmap_off, reg.bitmap_size):
             bm = bytearray(self._bitmap())
-            for i in range(self.reg.n_chunks):
-                if not _get_bit(bm, i):
-                    self.reg.mem.fp_write(
-                        self.node.id, self.reg.bitmap_off,
-                        bytes(_set_bit(bm, i)))
-                    return i
+            ids = []
+            for byte in range((reg.n_chunks + 7) // 8):
+                if bm[byte] == 0xff:
+                    continue
+                start = byte * 8
+                for idx in range(start, min(start + 8, reg.n_chunks)):
+                    mask = 1 << (idx - start)
+                    if bm[byte] & mask:
+                        continue
+                    bm[byte] |= mask
+                    ids.append(idx)
+                    if len(ids) == count:
+                        reg.mem.fp_write(self.node.id, reg.bitmap_off, bm)
+                        return ids
         raise MemoryError("shared region exhausted")
 
     def free(self, idx):
-        with lock_guard(self.node, ALLOC_LOCK_ID, self.reg.bitmap_off,
-                        self.reg.bitmap_size):
-            bm = self._bitmap()
-            if not _get_bit(bm, idx):
-                raise ValueError("double free of chunk %d" % idx)
-            self.reg.mem.fp_write(self.node.id, self.reg.bitmap_off,
-                                  bytes(_clr_bit(bytearray(bm), idx)))
+        self._free_chunks((idx,))
+
+    def _free_chunks(self, ids):
+        reg = self.reg
+        with lock_guard(self.node, ALLOC_LOCK_ID, reg.bitmap_off, reg.bitmap_size):
+            bm = bytearray(self._bitmap())
+            for idx in ids:
+                byte, bit = divmod(idx, 8)
+                mask = 1 << bit
+                if not bm[byte] & mask:
+                    raise ValueError("double free of chunk %d" % idx)
+                bm[byte] &= ~mask
+            reg.mem.fp_write(self.node.id, reg.bitmap_off, bm)
 
 
 class LocalHeap:

@@ -139,6 +139,24 @@ def test_republish_replaces_and_frees(region):
     assert len(rows) == 1 and rows[0]["bytes"] == 400
 
 
+def test_out_of_space_replacement_preserves_slot_and_free_chunks(region):
+    reg, _, _ = region
+    writer, reader = tract.Node(reg, 1), tract.Node(reg, 2)
+    tract.kv_publish(reg, writer, "slot.bin", b"original")
+    with pytest.raises(tract.TractUnavailable, match="region full"):
+        tract.kv_publish(reg, writer, "slot.bin",
+                         b"x" * ((reg.n_chunks - 2) * reg.chunk_size))
+    assert tract.kv_fetch(reg, reader, "slot.bin") == b"original"
+
+    replacement = b"y" * ((reg.n_chunks - 3) * reg.chunk_size)
+    tract.kv_publish(reg, writer, "slot.bin", replacement)
+    assert tract.kv_fetch(reg, reader, "slot.bin") == replacement
+    assert tract.kv_evict(reg, writer, "slot.bin")
+    whole_region = replacement + bytes(2 * reg.chunk_size)
+    tract.kv_publish(reg, writer, "slot.bin", whole_region)
+    assert tract.kv_fetch(reg, reader, "slot.bin") == whole_region
+
+
 def test_evict(region):
     reg, _, _ = region
     n = tract.Node(reg, 1)
@@ -175,8 +193,13 @@ def test_chained_headers(tmp_path):
         n_per = (reg.chunk_size - 64) // 4
         data = os.urandom((n_per + 7) * reg.chunk_size)  # needs 2 headers
         sha = tract.kv_publish(reg, n, "big.bin", data)
-        assert tract.kv_fetch(reg, tract.Node(reg, 2), "big.bin") == data
+        reader = tract.Node(reg, 2)
+        assert tract.kv_fetch(reg, reader, "big.bin") == data
         assert sha == hashlib.sha256(data).hexdigest()
+        assert tract.kv_evict(reg, n, "big.bin")
+        full = bytes((reg.n_chunks - 2) * reg.chunk_size)
+        tract.kv_publish(reg, n, "big.bin", full)
+        assert tract.kv_fetch(reg, reader, "big.bin") == full
     finally:
         mgr.stop()
         mgr.join(timeout=5)
