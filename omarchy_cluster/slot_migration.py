@@ -55,9 +55,13 @@ COMPRESS_WORK_FRACTION = 1.5
 PREFETCH_BUDGET_SHARE = 0.9
 
 
+def _is_count(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def slot_pages(n_tokens, page_tokens):
     """Whole pages a slot's KV occupies for `n_tokens` tokens at `page_tokens` tokens/page."""
-    if not isinstance(n_tokens, int) or not isinstance(page_tokens, int) or n_tokens < 1 or page_tokens < 1:
+    if not _is_count(n_tokens) or not _is_count(page_tokens) or n_tokens < 1 or page_tokens < 1:
         raise ValueError("n_tokens and page_tokens need whole token counts of at least one")
     return -(-n_tokens // page_tokens)
 
@@ -68,7 +72,7 @@ def split_pages(pages, cold_fraction=DEFAULT_COLD_SPLIT_FRACTION):
     The cold tail is the *oldest* `cold_fraction` of the slot (fraction in
     [0, 1]); a fraction of 0 keeps the whole slot hot, of 1 makes it all cold.
     """
-    if not isinstance(pages, int) or pages < 1:
+    if not _is_count(pages) or pages < 1:
         raise ValueError("pages needs a whole page count of at least one")
     if not isinstance(cold_fraction, (int, float)) or isinstance(cold_fraction, bool) \
             or not math.isfinite(cold_fraction) or not 0.0 <= cold_fraction <= 1.0:
@@ -86,9 +90,9 @@ def drain_window(hot_page_s, hot_pages, replacement_warm_ticks):
     hide compression and prefetch inside, which is exactly the trade the
     planner weighs cold-split against.
     """
-    if not isinstance(hot_pages, int) or hot_pages < 0:
+    if not _is_count(hot_pages) or hot_pages < 0:
         raise ValueError("hot_pages needs a whole page count of zero or more")
-    if not isinstance(replacement_warm_ticks, int) or replacement_warm_ticks < 0:
+    if not _is_count(replacement_warm_ticks) or replacement_warm_ticks < 0:
         raise ValueError("replacement_warm_ticks needs a whole tick count of zero or more")
     if not isinstance(hot_page_s, (int, float)) or isinstance(hot_page_s, bool) \
             or not math.isfinite(hot_page_s) or hot_page_s <= 0:
@@ -119,16 +123,16 @@ def plan_migration(n_tokens, page_tokens, link_gbps, cold_fraction=DEFAULT_COLD_
     if not isinstance(link_gbps, (int, float)) or isinstance(link_gbps, bool) \
             or not math.isfinite(link_gbps) or link_gbps <= 0:
         raise ValueError("link_gbps must be a positive finite Gb/s figure")
-    if not isinstance(warm_ticks, int) or warm_ticks < 0:
+    if not _is_count(warm_ticks) or warm_ticks < 0:
         raise ValueError("warm_ticks needs a whole tick count of zero or more")
 
     pages = slot_pages(n_tokens, page_tokens)
     cold, hot = split_pages(pages, cold_fraction)
 
-    # Wire bytes: the cold tail ships compressed (exact halves), the hot head
-    # ships full rate. The per-page byte figure folds page_tokens and the
-    # link into one wire-time constant the plan charges everything against.
-    page_wire_s = (page_tokens * 8.0) / (link_gbps * 1e9)  # 8 B/token/page-side floor for the model
+    # The model prices 8 bytes per token on the wire. Convert bytes to bits
+    # for the Gb/s calculation, but keep the reported wire volume in bytes.
+    page_bytes = page_tokens * 8
+    page_wire_s = (page_bytes * 8) / (link_gbps * 1e9)
     cold_wire_s = cold * page_wire_s * COLD_COMPRESSION_RATIO
     hot_wire_s = hot * page_wire_s
 
@@ -162,7 +166,7 @@ def plan_migration(n_tokens, page_tokens, link_gbps, cold_fraction=DEFAULT_COLD_
     speedup = uncompressed_stall_s / stall_s if stall_s else 1.0
 
     return {"pages": pages, "cold_pages": cold, "hot_pages": hot,
-            "wire_bytes": (cold * COLD_COMPRESSION_RATIO + hot) * page_tokens * 8,
+            "wire_bytes": (cold * COLD_COMPRESSION_RATIO + hot) * page_bytes,
             "stages": len(batches), "stall_s": stall_s,
             "uncompressed_stall_s": uncompressed_stall_s, "speedup": speedup,
             "prefetch_s": prefetch_s, "compress_s": compress_s,

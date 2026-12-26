@@ -55,6 +55,26 @@ def test_plan_migration_compression_shrinks_wire_bytes():
     assert p["wire_bytes"] < 32 * 128 * 8  # strictly less than the raw slot
 
 
+def test_plan_migration_prices_wire_bytes_at_bits_per_second():
+    # 128 tokens x 8 B = 1024 B, which takes 1.024 ms at 8 Mb/s.
+    # A single hot page additionally pays the 2 ms stage overhead.
+    p = plan_migration(128, 128, 0.008, cold_fraction=0)
+    assert p["wire_bytes"] == 1024
+    assert p["stages"] == 1
+    assert p["stall_s"] == pytest.approx(0.003024)
+    assert p["uncompressed_stall_s"] == pytest.approx(0.003024)
+
+    # With one cold and one hot page, one warm tick budgets one full page.
+    # There are 0.768 ms of compression and 90% of the remaining 0.256 ms
+    # can prefetch the half-size cold page.
+    warm = plan_migration(256, 128, 0.008, warm_ticks=1)
+    assert warm["wire_bytes"] == 1536
+    assert warm["drain_s"] == pytest.approx(0.001024)
+    assert warm["compress_s"] == pytest.approx(0.000768)
+    assert warm["prefetch_s"] == pytest.approx(0.0002304)
+    assert warm["stall_s"] == pytest.approx(0.0033056)
+
+
 def test_plan_migration_prefetch_hides_cold_tail_under_drain():
     # a long drain window (many warm ticks) absorbs compression work and
     # prefetches the compressed cold tail: only the hot head stays critical
@@ -63,7 +83,7 @@ def test_plan_migration_prefetch_hides_cold_tail_under_drain():
     assert long["prefetch_s"] > 0.0
     assert long["stall_s"] < short["stall_s"]
     # the hot head (16 pages) is always on the wire, so the floor holds
-    assert long["stall_s"] >= 16 * (128 * 8.0) / (100.0 * 1e9)
+    assert long["stall_s"] >= 16 * 128 * 8 * 8 / (100.0 * 1e9)
 
 
 def test_unhidden_compression_stays_on_the_critical_path():
@@ -103,6 +123,19 @@ def test_plan_migration_refuses_bogus_links_and_tokens():
         plan_migration(4096, 128, True)
     with pytest.raises(ValueError):
         plan_migration(4096, 128, 100.0, warm_ticks=-1)
+
+
+@pytest.mark.parametrize("fn,args,kwargs", [
+    (slot_pages, (True, 128), {}),
+    (slot_pages, (128, True), {}),
+    (split_pages, (True,), {}),
+    (drain_window, (0.001, False, 1), {}),
+    (drain_window, (0.001, 1, False), {}),
+    (plan_migration, (128, 128, 100.0), {"warm_ticks": False}),
+])
+def test_integer_counts_do_not_accept_boolean_values(fn, args, kwargs):
+    with pytest.raises(ValueError, match="whole"):
+        fn(*args, **kwargs)
 
 
 def test_plan_slots_sums_the_wave():
