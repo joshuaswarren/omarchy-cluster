@@ -142,57 +142,30 @@ class WireGroup:
                 f.seek(seq * RING_PAYLOAD)
                 f.write(payload)
                 written += len(payload)
-            while True:
+            total = counts = remaining = None
+            while remaining != 0:
                 stepped = False
-                # every frame carries the file's total chunk count; each wire
-                # owns count range(k, total, wires)
-                total = next((l._w_total for l in self.links
-                              if l._w_total is not None), None)
-                # the wires must agree on it too: _recv_step pins each wire
-                # against its own first frame, but a wire that consistently
-                # declares a different total than its peers still satisfies
-                # that check. The sender stamps one total on every frame of
-                # every wire; a disagreement is not this transfer, and taking
-                # the first wire's count could end the receive early with the
-                # file short of what the sender framed.
-                if len({l._w_total for l in self.links
-                        if l._w_total is not None}) > 1:
-                    raise ValueError(
-                        "wires declare different transfer chunk counts: %s"
-                        % sorted(l._w_total for l in self.links
-                                 if l._w_total is not None))
-                counts = self._chunk_count(total) if total is not None \
-                    else None
                 for k, link in enumerate(self.links):
-                    if counts is not None and link._w_expect >= counts[k]:
-                        continue  # this wire's share is fully consumed
-                    t = link._recv_step(sink, deadline, abort,
-                                        local_total=(counts[k]
-                                                     if counts else None),
-                                        zero_copy=True)
-                    if t is not None:
-                        stepped = True
-                        # every frame of the transfer carries the file's one
-                        # chunk count; _recv_step keeps each wire consistent
-                        # with itself, but the group also derives the whole
-                        # file's counts from the first wire that spoke - a
-                        # wire declaring a different total is not this
-                        # transfer, else its share would be short-counted and
-                        # the truncated file could pass as complete
-                        if total is not None and t != total:
-                            raise ValueError(
-                                "wire %d declares a %d-chunk transfer inside"
-                                " a %d-chunk one" % (k, t, total))
-                        total = t
-                if counts is not None:
-                    for k, link in enumerate(self.links):
-                        # a chunk consumed while total was still unknown may
-                        # have been the wire's last: flush its credit now
-                        if link._w_consumed and link._w_expect >= counts[k]:
+                    local_total = counts[k] if counts is not None else None
+                    if local_total is not None and link._w_expect >= local_total:
+                        continue
+                    t = link._recv_step(sink, deadline, abort, local_total,
+                                        zero_copy=True, backoff=False)
+                    if t is None:
+                        continue
+                    stepped = True
+                    if total is None:
+                        # Pin the group geometry on the first frame, regardless
+                        # of which wire arrived first.
+                        total = remaining = t
+                        counts = self._chunk_count(total)
+                        if link._w_consumed and link._w_expect == counts[k]:
                             link._recv_flush_ack()
-                    if all(link._w_expect >= counts[k]
-                           for k, link in enumerate(self.links)):
-                        break
+                    elif t != total:
+                        raise ValueError(
+                            "wire %d declares a %d-chunk transfer inside"
+                            " a %d-chunk one" % (k, t, total))
+                    remaining -= 1
                 if stepped:
                     idle_start = None
                 else:
