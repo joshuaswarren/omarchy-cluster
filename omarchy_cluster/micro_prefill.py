@@ -61,6 +61,23 @@ def serve_pair(primary, take_join):
             join.close()
 
 
+def _new_detokenizer(tokenizer):
+    """Return a fresh, isolated detokenizer for one generation.
+
+    mlx-lm's TokenizerWrapper.detokenizer returns one shared stateful instance;
+    interleaved primary/join jobs in serve_pair would otherwise mix tokens and
+    finalize() across responses, and sequential jobs would carry stale state.
+    """
+    detok = copy.copy(tokenizer.detokenizer)
+    if hasattr(detok, "__dict__"):
+        for k, v in list(detok.__dict__.items()):
+            if isinstance(v, (list, bytearray)):
+                setattr(detok, k, v.copy())
+    if hasattr(detok, "reset"):
+        detok.reset()
+    return detok
+
+
 class SlicedPrefill:
     """The text forward prefix for supported unsharded hybrid Qwen models.
 
@@ -184,7 +201,7 @@ class SlicedPrefill:
             offset_for_prefill = offset
         h = yield from self.prefill(prompt[offset_for_prefill:], cache)
 
-        detokenizer = tokenizer.detokenizer
+        detokenizer = _new_detokenizer(tokenizer)
         parts = []
         reason = "length"
         for index in range(max_tokens):
