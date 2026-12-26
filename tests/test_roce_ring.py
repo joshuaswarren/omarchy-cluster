@@ -391,6 +391,47 @@ def _f32(buf):
     return array.array("f", buf)
 
 
+@pytest.mark.parametrize("kind, elem, sample", [
+    ("f32", 4, struct.pack("<f", 1.5)),
+    ("bf16", 2, bytes.fromhex("c03f")),
+    ("f16", 2, struct.pack("<e", 1.5)),
+])
+def test_ring_stream_qp_forwards_from_receive_slot(kind, elem, sample, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    channels = _channel_pair(256)
+    elems = 403 * 2  # multiple wraps and a short tail
+    inputs = [bytearray(sample * elems), bytearray(sample * elems)]
+    forwarded = []
+    for ch in channels:
+        original = ch.shim.exchange_buf
+
+        def exchange(tx_off, rx_off, flag_rel, nbytes, seq, timeout_us,
+                     src=None, *, ch=ch, original=original):
+            if src is None:
+                assert tx_off in ch.rx_slots and rx_off in ch.rx_slots
+                assert tx_off != rx_off
+                forwarded.append((seq, nbytes))
+            original(tx_off, rx_off, flag_rel, nbytes, seq, timeout_us, src=src)
+
+        monkeypatch.setattr(ch.shim, "exchange_buf", exchange)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(ch.ring_stream_qp, memoryview(buf), rank, kind, elem,
+                        ch.max_bytes, 2)
+            for rank, (ch, buf) in enumerate(zip(channels, inputs))
+        ]
+        for future in futures:
+            future.result(timeout=5)
+
+    doubled = {"f32": struct.pack("<f", 3), "f16": struct.pack("<e", 3),
+               "bf16": bytes.fromhex("4040")}[kind]
+    assert inputs == [doubled * elems] * 2
+    assert len(forwarded) > 4
+    assert min(size for _, size in forwarded) < max(size for _, size in forwarded)
+
+
 def test_multiwire_allreduce_f32_exact():
     wires = 2
     count_per_wire = 8
