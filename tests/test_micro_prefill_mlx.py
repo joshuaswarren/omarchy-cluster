@@ -107,13 +107,13 @@ def test_mlx_hybrid_fork_keeps_kv_capacity_and_siblings_isolated(quantized):
     assert backing(first[0][0]) is not backing(source[0])
 
     source[0].update_and_fetch(next_k * 4, next_v * 4)
-    gdn[0][...] = 7
+    gdn[0][:] = mx.full(gdn[0].shape, 7, dtype=gdn[0].dtype)
     for cache in (plain, first):
         for kv in cache[0].caches:
             kv.update_and_fetch(next_k, next_v)
             assert kv.offset == prefix + 1
     assert backing(first[0][0]).shape[-2] == 512  # first append consumed reserved capacity
     assert bits(first) == bits(plain)
-    first[1][1][...] = 11
+    first[1][1][:] = mx.full(first[1][1].shape, 11, dtype=first[1][1].dtype)
     assert bits(sibling) == prefix_bits
     assert bits(saved.fork(identity, prompt, copy.copy)) == prefix_bits
