@@ -256,3 +256,151 @@ def test_worker_only_joins_eligible_head_and_keeps_deferred_fifo(monkeypatch, co
                        [("long", 0), ("long", 1), ("long", "closed")])
     assert [name for name, step in log if step == 0] == ["long", "head", "later"]
     assert worker._status["running"] == 0
+
+
+class _SharedStatefulDetokenizer:
+    """A shared stateful detokenizer - the wrapper pattern _new_detokenizer
+    defends against; supports both rebinding reset() and in-place clear()."""
+
+    def __init__(self, *, clear_in_place=False):
+        self._clear_in_place = clear_in_place
+        self.tokens = []
+        self.buf = bytearray()
+        self.offset = 0
+        self._finalized = False
+
+    def reset(self):
+        if self._clear_in_place:
+            self.tokens.clear()
+            self.buf.clear()
+        else:
+            self.tokens = []
+            self.buf = bytearray()
+        self.offset = 0
+        self._finalized = False
+
+    def add_token(self, token):
+        self.tokens.append(token)
+        self.buf.extend(f"[{token}]".encode())
+
+    def finalize(self):
+        self._finalized = True
+        self.buf.extend(b"!")
+
+    @property
+    def last_segment(self):
+        seg = self.buf[self.offset:].decode()
+        self.offset = len(self.buf)
+        return seg
+
+
+class _SharedTokenizer:
+    eos_token_ids = {7}
+
+    def __init__(self, *, clear_in_place=False):
+        self._detokenizer = _SharedStatefulDetokenizer(clear_in_place=clear_in_place)
+
+    @property
+    def detokenizer(self):
+        return self._detokenizer
+
+
+@pytest.mark.parametrize("clear_in_place", [False, True])
+def test_interleaved_serve_pair_isolates_shared_tokenizer_detokenizer(clear_in_place):
+    """Two interleaved generate() jobs sharing one TokenizerWrapper must not cross-talk
+    through a shared detokenizer or wipe each other's buffers on reset()."""
+    adapter, _, _, _ = fake_backend(8)
+    tok = _SharedTokenizer(clear_in_place=clear_in_place)
+    # Seed stale state on the shared detokenizer as if a previous request left it dirty.
+    tok.detokenizer.add_token(99)
+
+    primary_chunks, join_chunks = [], []
+    primary_res, join_res = {}, {}
+
+    def run_primary():
+        res = yield from adapter.generate([0, 0, 1], 4, tok, None, primary_chunks.append)
+        primary_res.update(res)
+
+    def run_join():
+        res = yield from adapter.generate([0, 0, 4], 4, tok, None, join_chunks.append)
+        join_res.update(res)
+
+    admitted = False
+
+    def take_join():
+        nonlocal admitted
+        if not admitted:
+            admitted = True
+            return run_join()
+        return None
+
+    mp.serve_pair(run_primary(), take_join)
+
+    # fake_backend predicts next_id = last_prompt_tok + 1, then +1 per step; EOS is 7.
+    # Primary prompt ends in 1 -> tokens 2, 3, 4, 5 (max_tokens=4, length).
+    assert primary_chunks == ["[2]", "[3]", "[4]", "[5]!"]
+    assert primary_res["text"] == "[2][3][4][5]!"
+    assert primary_res["finish_reason"] == "length"
+    # Join prompt ends in 4 -> tokens 5, 6, 7 (EOS -> stop).
+    assert join_chunks == ["[5]", "[6]", "!"]
+    assert join_res["text"] == "[5][6]!"
+    assert join_res["finish_reason"] == "stop"
+    # The shared instance on tok itself was never corrupted by either generation.
+    assert tok.detokenizer.tokens == [99]
+
+
+def test_sequential_generate_resets_dirty_shared_detokenizer_even_on_immediate_eos():
+    """A request that hits EOS on its first token must not emit leftover bytes from an
+    earlier request on a shared detokenizer."""
+    adapter, _, _, _ = fake_backend(8)
+    tok = _SharedTokenizer()
+    tok.detokenizer.add_token(42)
+
+    emitted = []
+    job = adapter.generate([0, 0, 6], 4, tok, None, emitted.append)
+    with pytest.raises(StopIteration) as done:
+        for _ in range(16):
+            next(job)
+    assert emitted == ["!"]
+    assert done.value.value["text"] == "!"
+    assert done.value.value["finish_reason"] == "stop"
+    assert done.value.value["completion_tokens"] == 1
+
+
+class _SlotsBase:
+    """Parent declaring __slots__, like mlx-lm's StreamingDetokenizer."""
+
+    __slots__ = ("text", "tokens", "offset")
+
+    def reset(self):
+        self.offset = 0
+        self.tokens = []
+
+
+class _SlotsPropertyDetokenizer(_SlotsBase):
+    """Like mlx-lm 0.31.3's NaiveStreamingDetokenizer: inherits a `text` slot
+    but shadows it with a read-only property, so copy.copy's __setstate__
+    raises AttributeError on setattr(obj, 'text', ...)."""
+
+    def __init__(self):
+        self._tokenizer = object()
+        self.reset()
+
+    @property
+    def text(self):
+        return ""
+
+    def reset(self):
+        super().reset()
+        self._text = ""
+
+
+def test_new_detokenizer_handles_slots_plus_read_only_property():
+    """copy.copy fails on classes that shadow a slot with a read-only property;
+    _new_detokenizer must fall back to a fresh instance, not raise."""
+    tok = SimpleNamespace(detokenizer=_SlotsPropertyDetokenizer())
+    detok = mp._new_detokenizer(tok)
+    assert detok is not tok.detokenizer
+    assert detok.tokens == []
+    assert detok.offset == 0
+    assert detok._tokenizer is tok.detokenizer._tokenizer
