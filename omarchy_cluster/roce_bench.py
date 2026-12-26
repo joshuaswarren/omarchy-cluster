@@ -27,6 +27,7 @@ import argparse
 import array
 import ctypes
 import errno
+import functools
 import json
 import socket
 import struct
@@ -143,6 +144,20 @@ _C_ADD_SYMS = {
 }
 
 
+# Below this size the scalar loop is cheaper than setting up NumPy views.
+_F32_NUMPY_MIN_BYTES = 512
+
+
+@functools.lru_cache(maxsize=1)
+def _numpy():
+    # TCP also ships on minimal hosts with neither the shim nor NumPy.
+    try:
+        import numpy
+    except ImportError:
+        return None
+    return numpy
+
+
 def _add_typed_inplace(dst_buf, src_ba, dtype_code, shim_or_lib=None):
     """Add dst_buf += src_ba in-place using the exact same C fp32-accumulate
     RNE kernel as RoCE when libroce_shim is available so TCP vs RoCE allreduce
@@ -160,6 +175,14 @@ def _add_typed_inplace(dst_buf, src_ba, dtype_code, shim_or_lib=None):
         fn(ctypes.addressof(d_arr), ctypes.addressof(s_arr), count)
         return
     if dtype_code == roce_transport.DTYPE_F32:
+        np = _numpy() if nbytes >= _F32_NUMPY_MIN_BYTES else None
+        if np is not None:
+            dst = np.frombuffer(dst_buf, dtype=np.float32)
+            src = np.frombuffer(src_ba, dtype=np.float32)
+            # Match Python float addition's non-signalling IEEE behavior.
+            with np.errstate(all="ignore"):
+                np.add(dst, src, out=dst)
+            return
         a = array.array("f")
         b = array.array("f")
         a.frombytes(dst_buf)
