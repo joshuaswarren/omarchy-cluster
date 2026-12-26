@@ -5,6 +5,7 @@ file hops through each fake's slot-save dir the way --slot-save-path would, so
 the whole phase chain runs on loopback without hardware.
 """
 import hashlib
+import io
 import json
 import os
 import sys
@@ -175,6 +176,12 @@ def test_a_kv_dir_shared_by_both_servers_keeps_the_slot_file(tmp_path):
     assert tr["sha_verified"] is True
 
 
+class _SlotResponse(io.BytesIO):
+    def __init__(self, body, length):
+        super().__init__(body)
+        self.length = length
+
+
 def test_a_two_agent_hop_reports_a_verified_digest(monkeypatch, llama_pair):
     """The cross-node shape: the prefill node's agent publishes the slot, the
     decode node's agent stores it in the dir its llama-server restores from.
@@ -202,14 +209,14 @@ def test_a_two_agent_hop_reports_a_verified_digest(monkeypatch, llama_pair):
         query = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
         name = query.get("name", [""])[0]
         if req.get_method() == "POST":
-            body = req.data.read()  # urllib sends the body
+            body = b"".join(map(bytes, req.data))  # consume each reused view as urllib does
             stored[name] = body
             with open(os.path.join(decode.slot_dir, name), "wb") as f:
                 f.write(body)  # the decode agent's kv dir IS the decode server's slot dir
             return _Resp(json.dumps({"bytes": len(body),
                                      "sha256": hashlib.sha256(body).hexdigest()}).encode())
         if name:
-            return _Resp(source)  # the prefill agent serves the slot it published
+            return _SlotResponse(source, len(source))  # the prefill agent serves its slot
         rows = [{"name": n, "bytes": len(b), "mtime_s": 1.0} for n, b in stored.items()]
         return _Resp(json.dumps({"kv": rows}).encode())
 
@@ -222,6 +229,8 @@ def test_a_two_agent_hop_reports_a_verified_digest(monkeypatch, llama_pair):
     assert res["telemetry"]["kv_sha256"] == hashlib.sha256(source).hexdigest()
     assert res["telemetry"]["kv_sha256_ok"] is True
     assert res["telemetry"]["kv_visible"]["checked"] is True
+    with open(os.path.join(decode.slot_dir, "joint-kv.bin"), "rb") as restored:
+        assert restored.read() == source
 
 
 def test_a_two_agent_hop_fails_on_a_digest_mismatch(monkeypatch, llama_pair):
@@ -248,10 +257,10 @@ def test_a_two_agent_hop_fails_on_a_digest_mismatch(monkeypatch, llama_pair):
         query = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
         name = query.get("name", [""])[0]
         if req.get_method() == "POST":
-            body = req.data.read()
+            body = b"".join(map(bytes, req.data))
             return _Resp(json.dumps({"bytes": len(body), "sha256": "wrong"}).encode())
         if name:
-            return _Resp(source)
+            return _SlotResponse(source, len(source))
         return _Resp(json.dumps({"kv": []}).encode())
 
     monkeypatch.setattr(je.client, "urlopen", fake_urlopen)
@@ -260,6 +269,62 @@ def test_a_two_agent_hop_fails_on_a_digest_mismatch(monkeypatch, llama_pair):
                   decode_kv=je.AgentKv("10.0.0.10", 8025))
     res = je.joint_generate(cfg, {"prompt": "x", "max_tokens": 4})
     assert "hashing to wrong" in res["error"]
+
+
+@pytest.mark.parametrize("framed", [True, False], ids=["streamed", "lengthless-source"])
+def test_agent_relay_preserves_a_multichunk_slot(monkeypatch, framed):
+    block = 1024
+    data = bytes(range(256)) * 3 + b"A" * 256 + b"B" * block + b"\x00\xfftail"
+    source = _SlotResponse(data, len(data) if framed else None)
+    hops = []
+
+    def open_slot(req, timeout):
+        hops.append(req.get_method())
+        if req.get_method() == "GET":
+            return source
+        assert req.get_header("Content-length") == str(len(data))
+        if framed:
+            assert source.tell() == 0  # the POST opens without staging the GET
+            chunks = [bytes(chunk) for chunk in req.data]
+            assert list(map(len, chunks)) == [block, block, 6]
+            actual = b"".join(chunks)
+        else:
+            actual = req.data.read()  # fixed-length POST after spooling one GET
+        assert actual == data
+        return io.BytesIO(json.dumps({
+            "bytes": len(actual), "sha256": hashlib.sha256(actual).hexdigest(),
+        }).encode())
+
+    monkeypatch.setattr(je, "_CHUNK", block)
+    monkeypatch.setattr(je.client, "urlopen", open_slot)
+    monkeypatch.setattr(je.client, "_headers", lambda extra=None: extra or {})
+    src, dst = (je.AgentKv("127.0.0.1", port) for port in (8025, 8026))
+    result = je.transport_kv("slot.bin", src, dst)
+    assert hops == ["GET", "POST"]
+    assert result["path"] == "lan"
+    assert result["bytes"] == len(data)
+    assert result["sha256"] == hashlib.sha256(data).hexdigest()
+    assert result["sha_verified"] is True
+
+
+def test_agent_relay_aborts_instead_of_finishing_a_truncated_post(monkeypatch):
+    source = _SlotResponse(b"abcde", 8)
+    sent = []
+
+    def open_slot(req, timeout):
+        if req.get_method() == "GET":
+            return source
+        for chunk in req.data:
+            sent.append(bytes(chunk))
+        pytest.fail("POST completed despite a short GET")
+
+    monkeypatch.setattr(je, "_CHUNK", 4)
+    monkeypatch.setattr(je.client, "urlopen", open_slot)
+    monkeypatch.setattr(je.client, "_headers", lambda extra=None: extra or {})
+    src, dst = (je.AgentKv("127.0.0.1", port) for port in (8025, 8026))
+    with pytest.raises(je.JointError, match="source slot ended at 5 of 8 bytes"):
+        je.transport_kv("slot.bin", src, dst)
+    assert sent == [b"abcd"]
 
 
 def test_a_copied_loopback_transport_carries_the_source_digest(tmp_path):
