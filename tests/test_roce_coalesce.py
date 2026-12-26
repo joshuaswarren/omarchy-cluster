@@ -183,16 +183,29 @@ class TestSecondStreamCreditReset:
         """A second stream on a reused QP starts with a cleared consumed
         count: the credit wait must actually block again (w71: the old
         sender posted 39 batches past a window of 4 on stream two)."""
-        s1, r1, _ = _stream()
-        got = run_burst([b"a", b"b", b"c", b"d"], s1, r1)[1]
-        assert got == [b"a", b"b", b"c", b"d"]
-        # second stream: fresh sender/receiver objects over the same links
-        s2, r2, _ = _stream.__wrapped__() if hasattr(_stream, "__wrapped__") else (None, None, None)
-        tx, rx, tx_link, rx_link = _pair()
-        s2 = CoalesceSender(tx_link)
-        r2 = CoalesceReceiver(rx_link); r2.arm()
-        got2 = run_burst([b"e", b"f"], s2, r2)[1]
-        assert got2 == [b"e", b"f"]
+        _tx, _rx, tx_link, rx_link = _pair()
+        s1 = CoalesceSender(tx_link)
+        r1 = CoalesceReceiver(rx_link)
+        msgs = [b"a", b"b", b"c", b"d"]
+        assert run_burst(msgs, s1, r1, deadline_s=5.0) == (len(msgs), msgs)
+        assert tx_link._ack_count() == s1.batches + 1  # includes EOS
+        # Reuse both links, including the sender's previous consumed count.
+        s2 = CoalesceSender(tx_link, linger_s=None)
+        r2 = CoalesceReceiver(rx_link)
+        r2.arm()
+        second = [str(i).encode() for i in range(RING_WINDOW + 1)]
+        for msg in second[:-1]:
+            s2.send(msg)
+            assert s2.flush() == 1
+        s2.send(second[-1])
+        with pytest.raises(roce_transport.RoceUnavailable, match="receiver credit timeout"):
+            s2.flush(deadline_s=0.0)
+        assert s2.batches == RING_WINDOW
+        assert tx_link._ack_count() == 0
+        assert r2.poll(deadline_s=5.0, max_msgs=1) == second[:1]
+        assert tx_link._ack_count() == 1
+        assert s2.flush(deadline_s=5.0) == 1
+        assert r2.poll(deadline_s=5.0, max_msgs=RING_WINDOW) == second[1:]
 
 
 class TestPollPartialReturn:
@@ -222,6 +235,16 @@ class TestTunerNearFullGrowth:
 
 
 class TestDueTimer:
+    def test_due_without_linger_uses_only_the_fill_target(self):
+        _tx, _rx, tx_link, _rx_link = _pair()
+        sender = CoalesceSender(tx_link, linger_s=None)
+        sender.send(b"queued")
+        assert not sender.due()
+        sender.tuner.target = MSG_LEN.size + len(b"queued")
+        assert sender.due()
+        assert sender.flush() == 1
+        assert not sender.due()
+
     def test_due_reports_linger_owed_without_new_send(self):
         """The linger bound needs a callable timer: due() is true once
         the oldest queued message has waited linger_s, with no new

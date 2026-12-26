@@ -193,12 +193,14 @@ class CoalesceSender:
         """True when a pending batch is owed a post: the fill target is
         reached, or the oldest queued message has waited linger_s — the
         timer half of the linger bound, callable without a new arrival
-        (send() checks it only on the next message)."""
+        (send() checks it only on the next message). When linger_s is
+        None, only the fill target can make a batch due."""
         if not self._pending:
             return False
         if self._pending_bytes >= self.tuner.target:
             return True
-        return (self._first_at is not None
+        return (self.linger_s is not None
+                and self._first_at is not None
                 and time.monotonic() - self._first_at >= self.linger_s)
 
     def flush(self, deadline_s=600.0):
