@@ -262,6 +262,11 @@ free memory, and all stages together must hold every layer. Prints each node's l
 cap and the per-boundary route cost. Model sizing details and KV reservations:
 [placement.md](placement.md).
 
+For [Ling-3.3-flash placement](placement.md#ling-33-flash-tppp-estimate), `--tp N` sets the
+ranks per stage, `--sequences N` sets the resident sequence count, `--prefix-snapshots N`
+budgets extra KDA state copies per sequence, and `--csa-index-cache reference|pooled`
+selects the CSA index storage model. The report is placement-only, not a `serve` plan.
+
 ### `serve MODEL [options]`
 Plans, launches a pipeline rank on each node through its token-authed agent (no
 node-to-node ssh), and starts the OpenAI-compatible gateway on `:8020`. Each rank
