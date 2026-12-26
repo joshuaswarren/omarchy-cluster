@@ -200,7 +200,7 @@ def unpack(wire, like, dtype, mx):
     if dtype == "q6":
         if not _q6_quantizes(like, mx):
             return wire
-        return _q6_unpack(wire, like, mx)
+        return _q6_unpack(wire, like.shape, like.dtype, mx)
     if dtype != "int8":
         raise ValueError("wire dtype %r" % dtype)
     g = _groups(like.shape[-1])
@@ -212,12 +212,12 @@ def unpack(wire, like, dtype, mx):
     return out.reshape(like.shape).astype(like.dtype)
 
 
-def _q6_unpack(wire, like, mx):
+def _q6_unpack(wire, shape, dtype, mx):
     """Inverse of _q6_pack; check the agreed byte layout before decoding."""
-    g = _groups(like.shape[-1])
+    g = _groups(shape[-1])
     stride = g * (Q6_PAYLOAD + Q6_SCALE_BYTES)
     if wire.dtype != mx.uint8 or wire.ndim != 2 or wire.shape[-1] != stride or (
-            wire.shape[0] * stride != wire_nbytes(like.shape, "q6")):
+            wire.shape[0] * stride != wire_nbytes(shape, "q6")):
         raise ValueError("Q6 buffer does not match activation shape")
     flat = wire
     scale = mx.view(mx.flatten(flat[:, : g * 2]), mx.float16).reshape(-1, g).astype(mx.float32)
@@ -231,21 +231,17 @@ def _q6_unpack(wire, like, mx):
     q = (u.astype(mx.int8) - Q6_BIAS).astype(mx.float32)
     cells = mx.where(u.reshape(-1, g, GROUP) == 63, float("nan"),
                      q.reshape(-1, g, GROUP) * scale[..., None])
-    out = cells.reshape(-1, g * GROUP)[:, : like.shape[-1]]
-    if like.dtype == mx.float16:
+    out = cells.reshape(-1, g * GROUP)[:, : shape[-1]]
+    if dtype == mx.float16:
         out = mx.clip(out, -Q6_SCALE_MAX, Q6_SCALE_MAX)
-    return out.reshape(like.shape).astype(like.dtype)
+    return out.reshape(shape).astype(dtype)
 
 
 def wrap(name, op, dtype, mx):
     """Wrap one ring op with the codec. send() packs; recv_like() receives
-    into a packed template and unpacks; all_gather gathers packed tensors and
-    unpacks each rank's slice (uniform packed shape across ranks by
-    construction, so the gathered rows must be a whole number of packed
-    buffers). fp32 returns the op untouched. q6's passthrough payloads
-    (token ids, integer control tensors) flow through the same slicing: the
-    packed and raw layouts share the row-major leading axis, so gather needs
-    no special case."""
+    into a packed template and unpacks. all_gather requires a whole number of
+    rank buffers. It decodes Q6 activations in one batch; other payloads
+    retain per-rank slicing. fp32 returns the op untouched."""
     if dtype == "fp32":
         return op
 
@@ -277,8 +273,16 @@ def wrap(name, op, dtype, mx):
                 raise ValueError(
                     f"gathered {g.shape[0]} rows is not a whole number of "
                     f"{per}-row packed buffers")
+            nranks = g.shape[0] // per
+            if dtype == "q6" and _q6_quantizes(x, mx):
+                # Each packed row has its own scales and codes, so the
+                # rank-major gather is already a valid larger Q6 buffer.
+                # Decode it once instead of building a graph per rank and
+                # concatenating full-size float activations afterward.
+                shape = (nranks * x.shape[0],) + tuple(x.shape[1:])
+                return _q6_unpack(g, shape, x.dtype, mx)
             slices = [unpack(g[i * per:(i + 1) * per], x, dtype, mx)
-                      for i in range(g.shape[0] // per)]
+                      for i in range(nranks)]
             return mx.concatenate(slices, axis=0)
         return gather
 
