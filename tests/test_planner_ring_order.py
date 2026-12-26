@@ -6,6 +6,10 @@ closed cycle has the highest weakest hop.
 Offline: synthetic node names and link-local addresses only. The link weights are the ones
 `test_planner_stream_telemetry.LINKS` uses, under generic names, so the chain order and the
 ring order can be compared on the same graph."""
+import itertools
+import math
+import random
+
 import pytest
 
 from omarchy_cluster import planner
@@ -139,8 +143,8 @@ def test_order_ring_by_links_moves_nothing_when_the_chain_is_already_the_best_cy
     assert planner.ring_bottleneck(links, planner.order_by_links(["y", "x", "h"], links, anchor="h")) == 80.0
 
 
-def test_three_node_ring_resolves_each_bidirectional_pair_once(monkeypatch):
-    names = ["head", "a", "b"]
+def test_ring_search_resolves_each_bidirectional_pair_once(monkeypatch):
+    names = ["head", "a", "b", "c"]
     weights = planner.pair_weight
     measured = []
 
@@ -149,10 +153,55 @@ def test_three_node_ring_resolves_each_bidirectional_pair_once(monkeypatch):
         return weights(links, first, second)
 
     monkeypatch.setattr(planner, "pair_weight", count)
-    assert planner.order_ring_by_links(names, LINKS, anchor="head") == names
-    assert len(measured) == len(set(measured)) == 3
-    assert planner.order_ring_by_links(names, LINKS, anchor="head") == names
-    assert len(measured) == 6  # a later plan must re-resolve the current table
+    expected = ["head", "b", "a", "c"]
+    assert planner.order_ring_by_links(names, LINKS, anchor="head") == expected
+    assert len(measured) == len(set(measured)) == 6
+    assert planner.order_ring_by_links(names, LINKS, anchor="head") == expected
+    assert measured[:6] == measured[6:]  # a later plan must re-resolve the current table
+
+
+def _exhaustive_order(names, links, first, last):
+    free = [n for n in names if n not in (first, last)]
+    weights = {}
+    for a, b in itertools.combinations(names, 2):
+        weights[a, b] = weights[b, a] = planner.pair_weight(links, a, b)[0]
+
+    def score(order):
+        hops = [weights[a, b] for a, b in zip(order, order[1:] + order[:1])]
+        return min(hops), math.fsum(hops)
+
+    start = (first,) if first is not None else ()
+    end = (last,) if last is not None else ()
+    return list(max((start + rest + end for rest in itertools.permutations(free)), key=score))
+
+
+@pytest.mark.parametrize(("size", "seed"), [(2, 1), (3, 2), (4, 4), (6, 18), (7, 64), (8, 93)])
+@pytest.mark.parametrize("fabric", ["mixed", "sparse", "uniform"])
+def test_pruned_search_preserves_exact_order_of_exhaustive_search(size, seed, fabric):
+    rng = random.Random(seed)
+    names = [f"n{i}" for i in range(size)]
+    rng.shuffle(names)
+    pairs = []
+    for a, b in itertools.combinations(names, 2):
+        if fabric == "sparse" and rng.random() < 0.35:
+            continue
+        gbps = 22.5 if fabric == "uniform" else rng.choice((2.3, 2.3, 10.1, 22.5, 22.5, 80.0))
+        pin = route(gbps, 10.0)
+        pin["gbps_a2b"] += 5.0  # use the bidirectional floor, not the faster direction
+        pairs.append({"a": a, "b": b, "pinned": pin})
+    links = {"pairs": pairs}
+    first, last = names[-1], names[0]
+    pin_modes = (
+        ({}, None, None),
+        ({"anchor": first}, first, None),
+        ({"anchor": last, "anchor_at_end": True}, None, last),
+        ({"keep_last": last}, None, last),
+        ({"anchor": first, "keep_last": last}, first, last),
+    )
+    for options, left, right in pin_modes:
+        expected = _exhaustive_order(names, links, left, right)
+        assert planner.order_ring_by_links(names, links, **options) == expected
+
 
 def test_ring_bottleneck_counts_an_unmeasured_hop_as_zero():
     """A pair with no pinned route is 0 Gb/s, so an order that needs one ranks below every
