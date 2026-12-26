@@ -717,6 +717,11 @@ def build_sender_link(shim, buf_len, recv_info, sender_ip):
         local_ip=sender_ip)
 
 
+def receiver_id(info):
+    """Which receiver a wire's info names: its queue pair, and the buffer that a sender writes into."""
+    return tuple(info[k] for k in ("gid", "qp_num", "psn", "rkey", "vaddr"))
+
+
 def wait_seconds(value, default, low, high):
     """How long a request says to wait, held to [low, high]; `default` when it names none. A value that is not
     a number is ValueError (the caller's 400), and so is NaN: every comparison with it is false, so it passes
@@ -976,8 +981,10 @@ class Handler(BaseHTTPRequestHandler):
                         # parse before anything is registered: a bad buf_len
                         # must 400 without leaking the freshly loaded shim
                         buf_len = int(recv_info["buf_len"])
-                        links.append(build_sender_link(
-                            shim, buf_len, recv_info, req.get("sender_ip")))
+                        link = build_sender_link(
+                            shim, buf_len, recv_info, req.get("sender_ip"))
+                        link.receiver = receiver_id(recv_info)
+                        links.append(link)
                     except BaseException:
                         shim.close()
                         shims.pop()
@@ -1027,26 +1034,15 @@ class Handler(BaseHTTPRequestHandler):
                 # one critical section from lookup to send: the TTL reaper or a superseding arm closes the shim it
                 # pops, so a lookup released before the send would write through a closed shim
                 with self.roce_lock:
-                    armed = self.roce_armed.get(req["name"])
-                    if armed is None:
-                        # a connected persistent link group serves any name;
-                        # the file path comes from THIS request
-                        armed = next(
-                            (e for e in self.roce_armed.values()
-                             if getattr(e[1][0], "connected", False)), None)
-                        if armed is not None:
-                            armed = (armed[0], armed[1],
-                                     kv_file_path(req["name"]), armed[3])
-                    if armed is None:
+                    named = self.roce_armed.get(req["name"])
+                    if named is None and not any(
+                            getattr(e[1][0], "connected", False)
+                            for e in self.roce_armed.values()):
                         return self._json(404, {"error": "no armed link for %r"
                                                 % req["name"]})
-                    _shims, links, path, _armed_at = armed
                     wire_reqs = req["wires"] if "wires" in req else [req]
-                    if (not isinstance(wire_reqs, list)
-                            or len(wire_reqs) != len(links)):
-                        return self._json(
-                            400, {"error": "wires count does not match the "
-                                          "armed link count"})
+                    if not isinstance(wire_reqs, list):
+                        return self._json(400, {"error": "wires must be a list"})
                     recv_infos = []
                     for w in wire_reqs:
                         info = {k: w[k] for k in ("qp_num", "psn", "gid",
@@ -1054,6 +1050,21 @@ class Handler(BaseHTTPRequestHandler):
                                                   "path_mtu")}
                         info["ring"] = w.get("ring")
                         recv_infos.append(info)
+                    # A link group serves any name, but only for the receiver
+                    # it was armed for: a WRITE lands in that receiver's
+                    # memory, and several receivers can keep a group here.
+                    # The file path comes from THIS request.
+                    asking = [receiver_id(info) for info in recv_infos]
+                    armed = next(
+                        (e for e in (named, *self.roce_armed.values())
+                         if e is not None
+                         and [link.receiver for link in e[1]] == asking), None)
+                    if armed is None:
+                        return self._json(404, {"error": "no link is armed for "
+                                                "the receiver that asks for %r"
+                                                % req["name"]})
+                    links = armed[1]
+                    path = kv_file_path(req["name"])
                     if len(links) == 1:
                         link = links[0]
                         if not getattr(link, "connected", False):
