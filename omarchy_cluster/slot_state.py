@@ -14,12 +14,21 @@ DEFAULT_MAX_PREFIX_TOKENS = 512
 MIN_SHARED_PREFIX_TOKENS = 16
 
 
-def _lcp_len(a, b):
-    limit = min(len(a), len(b))
-    for i in range(limit):
-        if a[i] != b[i]:
-            return i
-    return limit
+def _extend_lcp(a, b, best):
+    """Improve `best` if these token tuples (both longer than it) agree further."""
+    lo = best + 1
+    if a[:lo] != b[:lo]:
+        return best
+    hi = min(len(a), len(b))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        # Compare whole blocks in tuple equality; never rescan the part we
+        # already know matches. The remaining interval halves each probe.
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
 
 
 def _copy_state(value, copy_array):
@@ -228,19 +237,15 @@ class SlotCheckpointCache:
         best = 0
         for key, cp in self._entries.items():
             if key[0] == ident_id and cp.identity is identity and len(cp.tokens) > best:
-                n = _lcp_len(head, cp.tokens)
-                if n > best:
-                    best = n
-                    if best == limit:
-                        break
+                best = _extend_lcp(head, cp.tokens, best)
+                if best == limit:
+                    break
         if best < limit:
             for (rec_id, prefix), ident in self._recent.items():
                 if rec_id == ident_id and ident is identity and len(prefix) > best:
-                    n = _lcp_len(head, prefix)
-                    if n > best:
-                        best = n
-                        if best == limit:
-                            break
+                    best = _extend_lcp(head, prefix, best)
+                    if best == limit:
+                        break
         if (best - offset < self.min_shared_prefix
                 or best >= last_boundary
                 or best > self.max_prefix_tokens):

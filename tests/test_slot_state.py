@@ -146,6 +146,20 @@ def test_checkpoint_cache_prefers_longest_prefix_and_pins_hot_shared_entry():
     assert len(pool) == 0 and pool.latest is None
 
 
+def test_prefix_search_matches_scalar_reference_at_each_divergence():
+    from omarchy_cluster.slot_state import _extend_lcp
+
+    head = tuple(range(1000, 1512))
+    for boundary in range(513):
+        same = tuple(int(str(token)) for token in head)
+        for candidate in (same[:boundary], same[:boundary] + (0,) + same[boundary + 1:]):
+            span = min(len(head), len(candidate))
+            expected = next((i for i in range(span) if head[i] != candidate[i]), span)
+            for best in (0, max(boundary - 1, 0), boundary, boundary + 1):
+                if best < span:
+                    assert _extend_lcp(head, candidate, best) == max(best, expected)
+
+
 def test_checkpoint_cache_shared_split_discovers_lcp_without_trimming_gdn():
     model = object()
     other = object()
