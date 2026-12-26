@@ -1369,7 +1369,7 @@ class RoceLink:
         self._w_wait_start = time.monotonic()
 
     def _recv_step(self, sink, deadline, abort=None, local_total=None,
-                   zero_copy=False):
+                   zero_copy=False, *, backoff=True):
         """Consume this wire's next ring chunk when its flag has landed.
         `sink(payload, seq)` files the payload away (sequential write or a
         seeked multi-wire write). Returns the frame's total chunk count when
@@ -1379,7 +1379,8 @@ class RoceLink:
         fraction of the file; None falls back to the frame's global total,
         exact on a single-wire link). When `zero_copy=True`, `sink` must
         consume `payload` synchronously before returning so the MR slot may
-        be reused once acked."""
+        be reused once acked. WireGroup disables per-wire backoff and
+        waits only after a sweep finds no ready work on any wire."""
         # _w_expect counts THIS wire's chunks: the slot and the commit flag
         # key on that per-wire index, while the sink addresses the file by
         # the global seq = wire_index + n * wire_stride
@@ -1393,9 +1394,11 @@ class RoceLink:
         if self._read_u32(self._w_flag_off(slot)) != self._w_expect + COMMIT_STEP:
             if abort is not None and abort.is_set():
                 raise RoceUnavailable("hop aborted")
-            _spin_pause(now - self._w_wait_start)
+            if backoff:
+                _spin_pause(now - self._w_wait_start)
             return None
-        self._w_wait_start = time.monotonic()
+        if backoff:
+            self._w_wait_start = time.monotonic()
         slot_mv = self._mr_slice(off, RING_SLOT_BYTES)
         if slot_mv is not None:
             payload_mv, seq, total = unframe_chunk_view(slot_mv)

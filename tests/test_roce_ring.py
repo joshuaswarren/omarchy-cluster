@@ -284,6 +284,34 @@ def test_wiregroup_checks_the_global_sequence_before_publishing(tmp_path, seq):
     assert list(tmp_path.iterdir()) == [dst]
 
 
+def test_wiregroup_drains_ready_wires_before_waiting_for_a_late_wire(tmp_path, monkeypatch):
+    la, lb = _wire_pair_set(4)
+    roce_ring.WireGroup(la)
+    rx = roce_ring.WireGroup(lb)
+    rx.arm()
+    dst = tmp_path / "out.bin"
+    chunks = [bytes([i]) * RING_PAYLOAD for i in range(5)] + [b"tail"]
+    for i in (1, 2, 3, 5):
+        la[i % 4]._post_chunk(chunks[i], i, len(chunks), local_idx=i // 4)
+
+    def pause_group(_elapsed):
+        # The one-chunk wires, and both chunks of wire 1, already have
+        # credit even though wire 0 has not delivered its first frame.
+        assert [link._ack_count() for link in la] == [0, 2, 1, 1]
+        for i in (0, 4):
+            la[0]._post_chunk(chunks[i], i, len(chunks), local_idx=i // 4)
+
+    def pause_wire(_elapsed):
+        pytest.fail("a missing frame must not delay polling other wires")
+
+    monkeypatch.setattr(roce_ring, "_spin_pause", pause_group)
+    monkeypatch.setattr(roce_transport, "_spin_pause", pause_wire)
+    expected = b"".join(chunks)
+    assert rx.recv_file(str(dst), 2.0) == len(expected)
+    assert dst.read_bytes() == expected
+    assert [link._ack_count() for link in la] == [2, 2, 1, 1]
+
+
 def test_wiregroup_two_wires_byte_exact(tmp_path):
     wires = 2
     size = 5 * (1 << 20)  # 10 chunks spread across both wires
