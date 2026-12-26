@@ -15,6 +15,18 @@ from omarchy_cluster.roce_transport import (FakeShim, RoceUnavailable,
                                            stage_gather_write)
 
 
+def test_stage_batches_refuses_a_negative_chunk_offset():
+    # the length was validated but not the offset: a corrupted chunk list
+    # with a negative src_off staged a batch that reads before the source
+    # buffer (the same out-of-bounds-read-before-base class the exo_pair
+    # mock-server bound closed)
+    with pytest.raises(ValueError, match="negative chunk offset -8"):
+        stage_batches([(-8, 16)])
+    # a zero offset is the base and stays legal
+    batches = stage_batches([(0, 16)])
+    assert batches == [{"chunks": [(0, 16)], "total": 16}]
+
+
 def test_stage_batches_caps_at_16_chunks():
     chunks = [(i * 64, 64) for i in range(40)]
     batches = stage_batches(chunks)
