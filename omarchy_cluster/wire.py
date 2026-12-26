@@ -219,9 +219,10 @@ def _q6_unpack(wire, shape, dtype, mx):
     if wire.dtype != mx.uint8 or wire.ndim != 2 or wire.shape[-1] != stride or (
             wire.shape[0] * stride != wire_nbytes(shape, "q6")):
         raise ValueError("Q6 buffer does not match activation shape")
-    flat = wire
-    scale = mx.view(mx.flatten(flat[:, : g * 2]), mx.float16).reshape(-1, g).astype(mx.float32)
-    payload = mx.flatten(flat[:, g * 2:]).reshape(-1, g, 8, 3)
+    # Keep the row axis. Flattening either slice would first pack all rows
+    # into a contiguous temporary, even though groups never cross rows.
+    scale = mx.view(wire[:, :g * Q6_SCALE_BYTES], mx.float16).astype(mx.float32)
+    payload = wire[:, g * Q6_SCALE_BYTES:].reshape(-1, g, 8, 3)
     b0, b1, b2 = payload[..., 0], payload[..., 1], payload[..., 2]
     u0 = mx.bitwise_and(b0, 63)
     u1 = mx.right_shift(b0, 6) + mx.left_shift(mx.bitwise_and(b1, 15), 2)
