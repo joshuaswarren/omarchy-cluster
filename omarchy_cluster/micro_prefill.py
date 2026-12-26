@@ -61,6 +61,35 @@ def serve_pair(primary, take_join):
             join.close()
 
 
+def _new_detokenizer(tokenizer):
+    """Return a fresh, isolated detokenizer for one generation.
+
+    Defensive copy: a wrapper that caches or shares its detokenizer cannot
+    cross-talk between interleaved serve_pair jobs or carry stale state
+    between sequential ones. mlx-lm's TokenizerWrapper.detokenizer already
+    yields a new instance per access (0.31.3) or a copy+reset (0.32.2), but
+    the property's contract is a stateful instance, not a fresh one.
+    """
+    src = tokenizer.detokenizer
+    try:
+        detok = copy.copy(src)
+    except (AttributeError, TypeError):
+        # mlx-lm 0.31.3's NaiveStreamingDetokenizer declares `text` as a
+        # read-only property while inheriting a `text` slot; copy.copy's
+        # __setstate__ setattr()s the slot name and hits the property.
+        # __new__ + __dict__ copy + reset() gives the same fresh state
+        # without touching the slot or the property.
+        detok = type(src).__new__(type(src))
+        detok.__dict__.update(src.__dict__)
+    if hasattr(detok, "__dict__"):
+        for k, v in list(detok.__dict__.items()):
+            if isinstance(v, (list, bytearray)):
+                setattr(detok, k, v.copy())
+    if hasattr(detok, "reset"):
+        detok.reset()
+    return detok
+
+
 class SlicedPrefill:
     """The text forward prefix for supported unsharded hybrid Qwen models.
 
@@ -184,7 +213,7 @@ class SlicedPrefill:
             offset_for_prefill = offset
         h = yield from self.prefill(prompt[offset_for_prefill:], cache)
 
-        detokenizer = tokenizer.detokenizer
+        detokenizer = _new_detokenizer(tokenizer)
         parts = []
         reason = "length"
         for index in range(max_tokens):

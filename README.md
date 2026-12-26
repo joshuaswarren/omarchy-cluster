@@ -61,6 +61,18 @@ attention KV and Gated DeltaNet state, only when it still has at least one
 token left to process. Clone reuse changes where prefill is split and can
 change floating-point rounding. Both features are off by default.
 
+For continuous batching instead, set `--rank-env OMARCHY_MLX_CONTINUOUS_SLOTS=4`
+(2–8) on an unsharded Qwen3-Next or Qwen3.5 replica with mlx-lm 0.31.3's batch
+APIs. Leave layer-sliced prefill off. Ready requests share one decode forward;
+the worker refills released slots in FIFO order and uses measured slack to
+choose the next prompt chunk (up to 128 tokens). Set `OMARCHY_MLX_ITL_TARGET_MS`
+(default 60) to budget the time between decode tokens. Responses report
+`itl_p99_ms` and `itl_budget_misses`, measured at token readiness, not client
+arrival. This is not a hard GPU latency guarantee: an individual operation
+cannot be preempted. Keep memory headroom for the configured number of live
+caches. The matched synthetic comparison is
+`python -m omarchy_cluster.bench_continuous`; it does not estimate fleet tok/s.
+
 ### Opt-in Q6 activation wire format
 
 Set `--rank-env MLX_OMARCHY_WIRE_DTYPE=q6` on **every** rank of an MLX

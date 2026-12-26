@@ -527,7 +527,10 @@ def cmd_place(args):
         sys.exit("model not found locally or in HF cache: %s" % args.model)
     nodes = planner.credit_local_copy(nodes, platform.node().split(".")[0], info)
     plan = planner.plan_placement(nodes, links, info, ctx_tokens=args.ctx,
-                                  no_decode=args.no_decode, max_stages=args.stages)
+                                  no_decode=args.no_decode, max_stages=args.stages, tp=getattr(args, "tp", 1),
+                                  sequences=getattr(args, "sequences", 1),
+                                  prefix_snapshots=getattr(args, "prefix_snapshots", 0),
+                                  index_cache=getattr(args, "csa_index_cache", "reference"))
     print(planner.plan_table(plan))
     if getattr(args, "json", False):
         print(json.dumps(plan, indent=2))
@@ -535,6 +538,8 @@ def cmd_place(args):
 
 
 # ---- serve ----
+
+_LING_PLACEMENT_ONLY = "Ling-3.3-flash is placement-only; no omarchy-cluster serve backend implements its KDA + CSA layout"
 
 def _launch_rank_via_agent(node, rank, model, layers, hostfile_content, args, facts_os):
     py = args.python_mac if "macOS" in (facts_os or "") else args.python_linux
@@ -702,6 +707,8 @@ def _explicit_plan(args):
     info = planner.model_info_or_hub(args.model)
     if not info:
         sys.exit("model not found locally or in HF cache: %s" % args.model)
+    if info.get("ling33"):
+        sys.exit(_LING_PLACEMENT_ONLY)
     if sum(counts) != info["layers"] or min(counts) < 1:
         sys.exit("--split %s does not cover the model's %d layers" % (args.split, info["layers"]))
     stages = []
@@ -774,6 +781,11 @@ def _validate_rank_features(args, world):
 
 
 def cmd_serve(args):
+    if args.engine == "spec-split" and not getattr(args, "spec_profile", None):
+        sys.exit("--engine spec-split requires --spec-profile")
+    from . import planner
+    if args.engine == "mlx" and planner.ling_placement_only(args.model):
+        sys.exit(_LING_PLACEMENT_ONLY)
     if getattr(args, "prefill_chunk_from", None):
         _apply_tuned_chunk(args)
     if getattr(args, "adaptive_concurrency", False):
@@ -795,10 +807,14 @@ def cmd_serve(args):
         return _serve_joint(args)
     if args.engine == "edge-draft":
         return _serve_edge_draft(args)
+    if args.engine == "spec-split":
+        return _serve_spec_split(args)
     explicit = bool(args.split and getattr(args, "nodes", None))
     plan = _explicit_plan(args) if explicit else cmd_place(args)
     if plan["mode"] == "none":
         sys.exit("no feasible plan")
+    if plan.get("placement_only"):
+        sys.exit(_LING_PLACEMENT_ONLY)
     stages = plan["stages"]
     _validate_rank_features(args, len(stages))
     if plan["mode"] == "stream" and not explicit:
@@ -1120,6 +1136,25 @@ def _serve_joint(args):
     except (TimeoutError, RuntimeError) as e:
         sys.exit("joint engine failed (log: %s): %s" % (log, e))
     print("joint engine pid %s (log: %s)" % (engine.pid, log))
+    _start_gateway(state, args.port, engine_url, args.max_concurrent)
+
+
+def _serve_spec_split(args):
+    """Serve a calibrated split over already provisioned inference adapters."""
+    from . import llamacpp_engine
+
+    state = {"engine": "spec-split", "stages": [], "local_pids": [], "gateway_port": args.port,
+             "engine_port": args.engine_port}
+    argv = [sys.executable, "-m", "omarchy_cluster.speculative_split",
+            os.path.abspath(os.path.expanduser(args.spec_profile)), args.model, "--port", str(args.engine_port)]
+    engine, log = _spawn(argv, "spec-split.log")
+    state["local_pids"].append(engine.pid)
+    _write_state(state)
+    engine_url = "http://127.0.0.1:%d" % args.engine_port
+    try:
+        llamacpp_engine.wait_http(engine_url + "/health", proc=engine)
+    except (TimeoutError, RuntimeError) as e:
+        sys.exit("spec-split engine failed (log: %s): %s" % (log, e))
     _start_gateway(state, args.port, engine_url, args.max_concurrent)
 
 
@@ -1636,7 +1671,7 @@ def main(argv=None):
     p.add_argument("--hub", default=None, help="hub base URL for heartbeat liveness")
     p.set_defaults(fn=cmd_status)
 
-    p = sub.add_parser("place", help="choose pipeline nodes and check they hold the model")
+    p = sub.add_parser("place", help="choose pipeline nodes and estimate Ling-3.3 TP/PP memory fit")
     p.add_argument("model")
     p.add_argument("--ctx", type=_at_least_one, default=2048)
     p.add_argument("--links", default=None)
@@ -1646,18 +1681,26 @@ def main(argv=None):
                    help="use exactly these discovered nodes (default: every node found)")
     p.add_argument("--stages", type=int, default=None,
                    help="force an exact pipeline stage count")
+    p.add_argument("--tp", type=_at_least_one, default=1, help="Ling placement: ranks per same-backend TP group")
+    p.add_argument("--sequences", type=_at_least_one, default=1, help="Ling placement: resident sequences per rank")
+    p.add_argument("--prefix-snapshots", type=int, default=0,
+                   help="Ling placement: extra recurrent-state snapshots per sequence")
+    p.add_argument("--csa-index-cache", choices=("reference", "pooled"), default="reference",
+                   help="Ling placement: raw reference features or packed pooled index keys")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_place)
 
     p = sub.add_parser("serve", help="plan, launch ranks, serve OpenAI on :8020")
     p.add_argument("model", help="MLX model (HF id or path), or a .gguf file with --engine llamacpp; "
                                  "with --engine sushi it is a label only (the pack is --sushi-model)")
-    p.add_argument("--engine", choices=("mlx", "llamacpp", "sushi", "joint", "edge-draft"), default="mlx",
+    p.add_argument("--engine", choices=("mlx", "llamacpp", "sushi", "joint", "edge-draft", "spec-split"), default="mlx",
                    help="mlx: pipeline ranks across nodes; llamacpp: llama-server on this "
                         "host, plus a USB iPhone RPC device when the model does not fit here; "
                         "joint: a remote llama-server prefills, this host's llama-server "
                         "decodes from its saved slot KV; "
-                        "edge-draft: local DFlash2 FP8 drafter, hub verifier over the network")
+                        "edge-draft: local DFlash2 FP8 drafter, hub verifier over the network; "
+                        "spec-split: calibrated remote draft and verifier adapters")
+    p.add_argument("--spec-profile", metavar="JSON", help="spec-split calibration, topology and adapter endpoints")
     p.add_argument("--llama-server", default="llama-server", help="llama-server binary (llamacpp)")
     p.add_argument("--sushi", default="sushi", help="sushi binary (sushi)")
     p.add_argument("--sushi-model", default=None,

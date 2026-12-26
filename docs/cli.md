@@ -262,6 +262,11 @@ free memory, and all stages together must hold every layer. Prints each node's l
 cap and the per-boundary route cost. Model sizing details and KV reservations:
 [placement.md](placement.md).
 
+For [Ling-3.3-flash placement](placement.md#ling-33-flash-tppp-estimate), `--tp N` sets the
+ranks per stage, `--sequences N` sets the resident sequence count, `--prefix-snapshots N`
+budgets extra KDA state copies per sequence, and `--csa-index-cache reference|pooled`
+selects the CSA index storage model. The report is placement-only, not a `serve` plan.
+
 ### `serve MODEL [options]`
 Plans, launches a pipeline rank on each node through its token-authed agent (no
 node-to-node ssh), and starts the OpenAI-compatible gateway on `:8020`. Each rank
@@ -275,6 +280,59 @@ Engine selection:
 | `--engine llamacpp` | GGUF through llama-server on the gateway, layers spread over llama.cpp RPC servers |
 | `--engine sushi` | single-host Sushi-format model (`EXL3` experts); fronts a stand-alone `sushi serve` with `--sushi`, `--sushi-model`, `--sushi-url`, `--sushi-port`, `--sushi-arg` |
 | `--engine joint` | phase separation: a llama-server on another host runs prefill, its slot KV hops through the node agents, and this host's llama-server runs every decode token |
+
+#### Speculative split across provisioned adapters
+
+`omarchy-cluster serve MODEL --engine spec-split --spec-profile PROFILE.json` runs a split
+scheduler behind the local gateway. It selects one already-running verifier deployment and,
+when the calibrated cost justifies it, a compatible remote draft adapter. Request greedy
+decoding with `"temperature": 0`; other sampling goes to the target's normal `/generate`.
+The engine returns a completed response rather than incremental tokens.
+
+The [synthetic profile](spec-split-synthetic.json) describes 2B/9B draft choices for a
+35B target and a target-state draft for a 560B target. Its timing, capacities, and addresses
+are fictional. Run the offline latency simulation without contacting any model service:
+
+```sh
+python -m omarchy_cluster.speculative_split docs/spec-split-synthetic.json synthetic/35b --simulate --tokens 128
+python -m omarchy_cluster.speculative_split docs/spec-split-synthetic.json synthetic/560b --simulate --tokens 128
+```
+
+For live deployment, supply real adapters implementing the contract below. This feature does
+not load model weights, start a distributed verifier, implement DSpark kernels, or convert
+the existing DFlash HTTP simulator into a real backend. A reported RoCEv2 path is the
+**verifier's internal fabric**: candidate traffic uses HTTP/TCP and is priced only against
+the probe route for the adapter URL's actual IP, not the RoCE verbs latency. Use operator-owned
+endpoints on a protected network; the scheduler does not forward client credentials.
+
+**Calibration.** Give pre-deployment per-node `budgets` and each adapter's resident bytes,
+a measured `links` table in `probe` format, and an already deployed verifier ring in `nodes`
+(the last node is the reachable adapter leader). `decode_ms` and `verify_ms[width]` are warm
+target-only and batched verifier service times, respectively, including internal PP/TP
+transport but excluding the scheduler's HTTP network legs. Match each draft's `verifier`
+ID, target model, tokenizer revision and optional `state_format` exactly. Each width supplies
+a `draft_ms` and `accepted_prefix_counts` histogram (entry `i` counts rounds that accepted
+exactly `i` proposed tokens). Use comparable prompt lengths and workload; set `prompt_tokens`
+to the calibrated upper bound and `prompt_wire_bytes` to the corresponding wire budget.
+`state_wire_bytes` is the encoded verifier state size, and setup costs account for extra
+adapter setup/finalization versus direct decoding. The model prices a bonus/correction token
+on each ordinary round and compares against native target-only generation. Live requests
+stay on one verifier session; two consecutive observed slow rounds switch the remainder
+to target-only decode. Simulation reports seeded mean/p95 latency against a target-only
+baseline, not measured throughput or TTFT.
+
+**Adapter contract.** Endpoints use JSON POSTs. Treat sessions as isolated and expire abandoned
+ones. Do not retry a mutation after a lost response.
+
+| Adapter / path | Request and reply |
+|---|---|
+| Target `/generate` | Normal cluster engine request and reply. Provides the target-only path, including non-greedy sampling. |
+| Target `/spec/start` | Receives `model`, the original gateway `request` (messages or text, greedy settings, and output budget), and nullable `state_format`. Prefills once using the same tokenizer/template as `/generate`; returns an opaque `session`, `prompt_ids`, and any requested encoded `state`. |
+| Draft `/spec/draft-start` | Receives `draft`, `target`, `prompt_ids`; returns its own opaque `session`. |
+| Draft `/spec/propose` | Receives `session`, `width`, the previous round's authoritative `committed` delta (empty initially), and optional verifier `state`. Roll back rejected draft KV and reconcile that delta before returning exactly `width` candidate token IDs as `tokens`. |
+| Target `/spec/verify` | Receives `session` and candidate `tokens`. Run one batched greedy verification, then **commit only** the longest matching prefix (`accepted`) and one authoritative `next_token` (correction or bonus). The reply includes optional next `state` and `stop`; when stopping, the next token is optional. Use the deployed target's own EOS rules. |
+| Target `/spec/finish` | Receives `session` and `remaining`. Decode that many additional tokens greedily on the **same** KV session (or stop earlier at EOS). Return target-detokenized text and standard `/generate` usage for the entire completion, including previously committed tokens. |
+| Both `/spec/close` | Receives `session`; releases resources. Also expire sessions if a client disconnects or loses the open reply. |
 
 MLX pipeline flags:
 

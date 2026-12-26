@@ -1,0 +1,44 @@
+{
+  "schema": "omarchy-cluster/spec-split/v1",
+  "provenance": "synthetic; fictional service addresses and calibration, not hardware measurements",
+  "coordinator": "studio",
+  "prompt_tokens": 512,
+  "prompt_wire_bytes": 2100,
+  "budgets": {"studio": 420000000000, "spark-a": 112000000000, "spark-b": 112000000000, "m6": 24000000000, "m5-max": 80000000000},
+  "links": {"pairs": [
+    {"a": "studio", "b": "spark-a", "pinned": {"a_ip": "192.0.2.1", "b_ip": "192.0.2.2", "gbps_a2b": 93, "gbps_b2a": 92, "rdma_capable": true, "latency_us": 8, "rtt_tcp_ms": 0.24}},
+    {"a": "spark-a", "b": "spark-b", "pinned": {"a_ip": "192.0.2.2", "b_ip": "192.0.2.3", "gbps_a2b": 94, "gbps_b2a": 92, "rdma_capable": true, "latency_us": 7, "rtt_tcp_ms": 0.22}},
+    {"a": "spark-b", "b": "studio", "pinned": {"a_ip": "192.0.2.3", "b_ip": "192.0.2.1", "gbps_a2b": 92, "gbps_b2a": 91, "rdma_capable": true, "latency_us": 9, "rtt_tcp_ms": 0.25}},
+    {"a": "studio", "b": "m6", "pinned": {"a_ip": "192.0.2.1", "b_ip": "192.0.2.4", "gbps_a2b": 21, "gbps_b2a": 20, "rtt_tcp_ms": 0.12}},
+    {"a": "studio", "b": "m5-max", "pinned": {"a_ip": "192.0.2.1", "b_ip": "192.0.2.5", "gbps_a2b": 22, "gbps_b2a": 21, "rtt_tcp_ms": 0.19}}
+  ]},
+  "targets": [
+    {"id": "35b-two-stage", "model": "synthetic/35b", "tokenizer": "35b-tokenizer-rev1",
+     "nodes": ["spark-a", "studio"], "fabric": "rocev2", "url": "http://127.0.0.1:8040",
+     "resident_bytes": {"spark-a": 18000000000, "studio": 22000000000},
+     "decode_ms": 12, "spec_setup_ms": 1, "verify_ms": {"2": 13, "4": 16, "8": 23}},
+    {"id": "560b-three-stage", "model": "synthetic/560b", "tokenizer": "560b-tokenizer-rev1",
+     "state_format": "synthetic-dspark-state-v1", "state_wire_bytes": 24576,
+     "nodes": ["spark-a", "spark-b", "studio"], "fabric": "rocev2", "url": "http://127.0.0.1:8041",
+     "resident_bytes": {"spark-a": 106000000000, "spark-b": 106000000000, "studio": 365000000000},
+     "decode_ms": 47, "spec_setup_ms": 2, "verify_ms": {"4": 52, "8": 61}}
+  ],
+  "drafts": [
+    {"id": "2b", "verifier": "35b-two-stage", "target": "synthetic/35b", "tokenizer": "35b-tokenizer-rev1",
+     "node": "m6", "url": "http://192.0.2.4:8050", "resident_bytes": 5000000000, "setup_ms": 4,
+     "widths": [
+       {"width": 2, "draft_ms": 3, "accepted_prefix_counts": [3, 7, 90]},
+       {"width": 4, "draft_ms": 5, "accepted_prefix_counts": [2, 4, 9, 15, 70]}
+     ]},
+    {"id": "9b", "verifier": "35b-two-stage", "target": "synthetic/35b", "tokenizer": "35b-tokenizer-rev1",
+     "node": "m5-max", "url": "http://192.0.2.5:8051", "resident_bytes": 16000000000, "setup_ms": 12,
+     "widths": [{"width": 8, "draft_ms": 18, "accepted_prefix_counts": [1, 2, 3, 4, 5, 10, 15, 20, 40]}]},
+    {"id": "dspark", "verifier": "560b-three-stage", "target": "synthetic/560b", "tokenizer": "560b-tokenizer-rev1",
+     "state_format": "synthetic-dspark-state-v1", "node": "m5-max", "url": "http://192.0.2.5:8052",
+     "resident_bytes": 9000000000, "setup_ms": 7,
+     "widths": [
+       {"width": 4, "draft_ms": 6, "accepted_prefix_counts": [4, 8, 12, 20, 56]},
+       {"width": 8, "draft_ms": 10, "accepted_prefix_counts": [3, 5, 8, 9, 12, 13, 15, 16, 19]}
+     ]}
+  ]
+}

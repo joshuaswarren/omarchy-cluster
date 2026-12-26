@@ -33,6 +33,17 @@ def serve_args(model, **kw):
     return argparse.Namespace(**base)
 
 
+def test_ling_placement_only_release_does_not_stop_existing_serve(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    prev = tmp_path / ".local" / "state" / "omarchy-cluster" / "serve.json"
+    prev.parent.mkdir(parents=True)
+    prev.write_text("{}")
+    monkeypatch.setattr(cli, "cmd_stop", lambda args: pytest.fail("placement-only model tried to stop the current serve"))
+    with pytest.raises(SystemExit, match="Ling-3.3-flash is placement-only"):
+        cli.cmd_serve(serve_args("inclusionAI/Ling-3.3-flash"))
+    assert prev.read_text() == "{}"
+
+
 def test_preflight_requires_identical_q6_settings():
     args = serve_args("demo", rank_env=["MLX_OMARCHY_WIRE_DTYPE=q6"])
     cli._validate_rank_features(args, 2)

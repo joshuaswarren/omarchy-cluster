@@ -35,9 +35,7 @@ _LIVE_ENV_FILE = os.environ.get("OMARCHY_LIVE_ENV") or os.path.expanduser("~/.lo
 _live_applied = {}
 
 
-def _apply_live_env():
-    """Apply the NAME=VALUE lines of the live-env file to this process before a job; a name dropped from the file is unset.
-    A route flag that the backend reads at dispatch time can then differ between two requests of one loaded ring."""
+def _read_live_env():
     want = {}
     try:
         with open(_LIVE_ENV_FILE) as f:
@@ -48,6 +46,12 @@ def _apply_live_env():
                     want[key.strip()] = value.strip()
     except OSError:
         pass
+    return want
+
+
+def _apply_live_env():
+    """Apply the live-env snapshot before a job; a removed name is unset."""
+    want = _read_live_env()
     if want == _live_applied:
         return dict(_live_applied)
     for key in set(_live_applied) - set(want):
@@ -99,6 +103,28 @@ def _host_recv():
         dist.recv_like, dist.all_gather, dist.send = dist_recv, dist_gather, dist_send
 
 
+def _score_q6_panels(model, x, tokens, cache, want_nll, exchange, mx):
+    """Qwen3's stock row-wise norm and tied/untied head, before full logits exist."""
+    from .q6_score import gather_project
+
+    inner = model.model
+    consume = None
+    if want_nll:
+        head = inner.embed_tokens.as_linear if model.args.tie_word_embeddings else model.lm_head
+        targets = mx.array(tokens[1:])
+
+        def consume(hidden, start):
+            stop = min(start + hidden.shape[1], targets.shape[0])
+            if stop == start:
+                return None  # no next-token target for the last prompt row
+            lp = head(inner.norm(hidden[:, :stop - start]))[0].astype(mx.float32)
+            picked = mx.take_along_axis(lp, targets[start:stop, None], axis=-1)[:, 0]
+            return mx.logsumexp(lp, axis=-1) - picked
+
+    return inner(x, cache=cache,
+                 score_finish=lambda h: gather_project(h, mx, exchange, consume))
+
+
 def _score_forward(model, tokens, want_nll):
     """One full forward over `tokens` on every rank (the ring collectives stay in lockstep). Rank 0 (want_nll) returns the
     per-token negative log-likelihood of tokens[1:] given the prefix, in nats. The other ranks run the layers and the ring
@@ -107,9 +133,19 @@ def _score_forward(model, tokens, want_nll):
     the 6-bit matmul alone at 48 rows runs, so the cause is not found."""
     import mlx.core as mx
     from mlx_lm.models.cache import make_prompt_cache
+    from .q6_score import PANEL_ROWS
+    from .wire import wire_dtype
+
     cache = make_prompt_cache(model)
     x = mx.array(tokens)[None]
+    exchange = getattr(mx.distributed, "_omarchy_q6_score_exchange", None)
     with _host_recv():
+        if (exchange is not None and wire_dtype() == "q6" and len(tokens) > PANEL_ROWS
+                and getattr(model, "model_type", None) == "qwen3"
+                and getattr(model.model, "_omarchy_score_panels", False)
+                and not getattr(mx.distributed, "_omarchy_bcast", False)):
+            pieces = _score_q6_panels(model, x, tokens, cache, want_nll, exchange, mx)
+            return mx.concatenate(pieces).tolist() if want_nll else None
         if not want_nll:
             mx.eval(model.model(x, cache=cache))
             return None
@@ -1279,6 +1315,7 @@ class Engine:
         self.tok = None
         self.model = None
         self._sliced = None
+        self._continuous = None
         self._prefill_env = None
         self._tokenize_lock = threading.Lock()
         self._jobs = queue.SimpleQueue()  # one worker owns all model work
@@ -1301,11 +1338,15 @@ class Engine:
 
     def _boot(self):
         try:
+            from .continuous_batch import ContinuousBatch, config as batch_config
             from .micro_prefill import SlicedPrefill, config as prefill_config
 
             layers, clone = prefill_config()
+            batch = batch_config()
             if layers is not None and self.world != 1:
                 raise ValueError("layer-sliced prefill is single-rank only")
+            if batch is not None and (self.world != 1 or layers is not None):
+                raise ValueError("continuous batching requires one rank and no layer-sliced prefill")
             _configure_tp_gpu_env(self.dist_cfg)
             import mlx.core as mx
             # world 1: plain full-model load. mlx ring cannot self-connect and
@@ -1330,6 +1371,9 @@ class Engine:
                 if layers is not None:
                     self._sliced = SlicedPrefill.load(model, layers, clone)
                     self._status.update(prefill_layers=layers, prefill_clone=clone)
+                if batch is not None:
+                    self._continuous = ContinuousBatch.load(model, tok, *batch)
+                    self._status.update(continuous_slots=batch[0], itl_target_ms=batch[1] * 1000)
                 self.model, self.tok = model, tok
                 print("rank 0 replica load done: %s" % self.model_ref, flush=True)
             else:
@@ -1393,8 +1437,9 @@ class Engine:
                 if self._sliced is not None and env != self._prefill_env:
                     self._sliced.checkpoint = None
                     self._prefill_env = env
-                if self._can_slice(item):
-                    def take_join():
+                continuous = getattr(self, "_continuous", None)
+                if (continuous is not None or self._sliced is not None) and self._can_schedule_local(item):
+                    def take_local(batch_mode=continuous is not None, snapshot=env):
                         nonlocal deferred
                         if deferred is not None:
                             return None
@@ -1402,16 +1447,27 @@ class Engine:
                             deferred = self._jobs.get_nowait()
                         except queue.Empty:
                             return None
+                        # A live-env change waits for all active caches to drain.
+                        if batch_mode and _read_live_env() != snapshot:
+                            return None
                         try:
-                            eligible = self._can_slice(deferred) and fast_join(len(deferred[7]))
+                            eligible = (self._can_schedule_local(deferred)
+                                        and (batch_mode or fast_join(len(deferred[7]))))
                         except Exception:  # noqa: BLE001 - report on this job's own turn
                             eligible = False
                         if not eligible:
                             return None
                         candidate, deferred = deferred, None
-                        return self._sliced_job(candidate)
+                        return candidate
 
-                    serve_pair(self._sliced_job(item), take_join)
+                    if continuous is not None:
+                        continuous.serve(item, take_local, _sampler)
+                    else:
+                        def take_join():
+                            candidate = take_local()
+                            return self._sliced_job(candidate) if candidate is not None else None
+
+                        serve_pair(self._sliced_job(item), take_join)
                     continue
                 if isinstance(messages, dict) and "score" in messages:
                     res = self._score(messages["score"])
@@ -1431,9 +1487,8 @@ class Engine:
                     self._status["running"] = 0
             result.put(res)
 
-    def _can_slice(self, item):
-        return (self._sliced is not None and len(item) > 7 and bool(item[7])
-                and item[1] > 0 and not item[2]
+    def _can_schedule_local(self, item):
+        return (len(item) > 7 and bool(item[7]) and item[1] > 0 and not item[2]
                 and _resolve_mtp_draft(self.model, item[6])[0] is None)
 
     def _sliced_job(self, item):
@@ -1594,7 +1649,7 @@ class Engine:
         self.wait_ready()
         result = queue.SimpleQueue()
         item = (messages, max_tokens, timing, sampling, result, stream, num_draft_tokens)
-        if self._sliced is not None:
+        if self._sliced is not None or getattr(self, "_continuous", None) is not None:
             # Never tokenize a queued, possibly very long request on the model
             # worker while another slot is waiting for its next decode turn.
             try:
@@ -1657,7 +1712,10 @@ class EngineHandler(BaseHTTPRequestHandler):
         if self.path.startswith("/prompt/wait"):
             after = None
             if "after=" in self.path:
-                after = int(self.path.split("after=")[1].split("&")[0])
+                try:
+                    after = int(self.path.split("after=")[1].split("&")[0])
+                except ValueError:
+                    return self._json(400, {"error": "after must be an integer"})
             return self._json(200, self.engine.pending_prompt(after))
         self._json(404, {"error": "not found"})
 
@@ -1680,9 +1738,17 @@ class EngineHandler(BaseHTTPRequestHandler):
             self.engine.wait_ready()
             if tokens is None:
                 tokens = self.engine.tok.encode(req.get("text", ""), add_special_tokens=False)
-            if req.get("limit"):
-                tokens = tokens[:int(req["limit"])]
-            if len(tokens) < 2:
+            try:
+                if req.get("limit"):
+                    lim = int(req["limit"])
+                    if lim < 1:
+                        raise ValueError("limit must be a positive integer")
+                    tokens = tokens[:lim]
+                n_tokens = len(tokens)
+            except (TypeError, ValueError, OverflowError) as e:
+                # a JSON `Infinity`/`1e999` limit overflows int() itself (w71)
+                return self._json(400, {"error": "bad /score request: %s" % e})
+            if not isinstance(tokens, list) or n_tokens < 2:
                 return self._json(400, {"error": "need at least 2 tokens"})
             vocab = self.engine.model.args.vocab_size
             if not all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < vocab for t in tokens):
@@ -1694,9 +1760,17 @@ class EngineHandler(BaseHTTPRequestHandler):
             self.engine.wait_ready()
             card = default_sampling(self.engine.model)
             sampling = {**card, **(sampling or {})} if card else None
-        gen_kw = {}
-        if "num_draft_tokens" in req and req["num_draft_tokens"] is not None:
-            gen_kw["num_draft_tokens"] = int(req["num_draft_tokens"])
+        try:
+            max_tokens = int(req.get("max_tokens", 64))
+            if max_tokens < 1:
+                # the engines read <=0 as no limit: one request would hold the rank
+                raise ValueError("max_tokens must be at least 1")
+            gen_kw = {}
+            if "num_draft_tokens" in req and req["num_draft_tokens"] is not None:
+                gen_kw["num_draft_tokens"] = int(req["num_draft_tokens"])
+        except (TypeError, ValueError, OverflowError) as e:
+            # a JSON `Infinity`/`1e999` overflows int() itself (w71)
+            return self._json(400, {"error": "bad /generate request: %s" % e})
         if req.get("stream"):
             # SSE: chunk events then the final event (issue 95). The client keeps reading
             # until the socket closes; each write flushes so tokens arrive as they decode.
@@ -1704,14 +1778,14 @@ class EngineHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            gen = self.engine.generate(messages, max_tokens=int(req.get("max_tokens", 64)),
+            gen = self.engine.generate(messages, max_tokens=max_tokens,
                                        timing=bool(req.get("timing")), sampling=sampling,
                                        stream=True, **gen_kw)
             for item in gen:
                 self.wfile.write(("data: %s\n\n" % json.dumps(item)).encode())
                 self.wfile.flush()
             return
-        res = self.engine.generate(messages, max_tokens=int(req.get("max_tokens", 64)),
+        res = self.engine.generate(messages, max_tokens=max_tokens,
                                    timing=bool(req.get("timing")), sampling=sampling, **gen_kw)
         return self._json(200, res)
 
