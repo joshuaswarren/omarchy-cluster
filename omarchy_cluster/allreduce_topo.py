@@ -33,7 +33,8 @@ what the sweep bench prints against its measured crossover.
 import math
 from array import array
 
-F32 = array("f")
+def F32(data=b""):
+    return array("f", data)
 
 
 class _Link:
