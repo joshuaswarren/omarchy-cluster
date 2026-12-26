@@ -1657,7 +1657,10 @@ class EngineHandler(BaseHTTPRequestHandler):
         if self.path.startswith("/prompt/wait"):
             after = None
             if "after=" in self.path:
-                after = int(self.path.split("after=")[1].split("&")[0])
+                try:
+                    after = int(self.path.split("after=")[1].split("&")[0])
+                except ValueError:
+                    return self._json(400, {"error": "after must be an integer"})
             return self._json(200, self.engine.pending_prompt(after))
         self._json(404, {"error": "not found"})
 
@@ -1680,9 +1683,16 @@ class EngineHandler(BaseHTTPRequestHandler):
             self.engine.wait_ready()
             if tokens is None:
                 tokens = self.engine.tok.encode(req.get("text", ""), add_special_tokens=False)
-            if req.get("limit"):
-                tokens = tokens[:int(req["limit"])]
-            if len(tokens) < 2:
+            try:
+                if req.get("limit"):
+                    lim = int(req["limit"])
+                    if lim < 1:
+                        raise ValueError("limit must be a positive integer")
+                    tokens = tokens[:lim]
+                n_tokens = len(tokens)
+            except (TypeError, ValueError) as e:
+                return self._json(400, {"error": "bad /score request: %s" % e})
+            if not isinstance(tokens, list) or n_tokens < 2:
                 return self._json(400, {"error": "need at least 2 tokens"})
             vocab = self.engine.model.args.vocab_size
             if not all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < vocab for t in tokens):
@@ -1694,9 +1704,16 @@ class EngineHandler(BaseHTTPRequestHandler):
             self.engine.wait_ready()
             card = default_sampling(self.engine.model)
             sampling = {**card, **(sampling or {})} if card else None
-        gen_kw = {}
-        if "num_draft_tokens" in req and req["num_draft_tokens"] is not None:
-            gen_kw["num_draft_tokens"] = int(req["num_draft_tokens"])
+        try:
+            max_tokens = int(req.get("max_tokens", 64))
+            if max_tokens < 1:
+                # the engines read <=0 as no limit: one request would hold the rank
+                raise ValueError("max_tokens must be at least 1")
+            gen_kw = {}
+            if "num_draft_tokens" in req and req["num_draft_tokens"] is not None:
+                gen_kw["num_draft_tokens"] = int(req["num_draft_tokens"])
+        except (TypeError, ValueError) as e:
+            return self._json(400, {"error": "bad /generate request: %s" % e})
         if req.get("stream"):
             # SSE: chunk events then the final event (issue 95). The client keeps reading
             # until the socket closes; each write flushes so tokens arrive as they decode.
@@ -1704,14 +1721,14 @@ class EngineHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            gen = self.engine.generate(messages, max_tokens=int(req.get("max_tokens", 64)),
+            gen = self.engine.generate(messages, max_tokens=max_tokens,
                                        timing=bool(req.get("timing")), sampling=sampling,
                                        stream=True, **gen_kw)
             for item in gen:
                 self.wfile.write(("data: %s\n\n" % json.dumps(item)).encode())
                 self.wfile.flush()
             return
-        res = self.engine.generate(messages, max_tokens=int(req.get("max_tokens", 64)),
+        res = self.engine.generate(messages, max_tokens=max_tokens,
                                    timing=bool(req.get("timing")), sampling=sampling, **gen_kw)
         return self._json(200, res)
 
