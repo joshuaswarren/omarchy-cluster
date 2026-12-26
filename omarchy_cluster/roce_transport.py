@@ -1001,6 +1001,26 @@ class FakeShim:
         self.closed = True
 
 
+def _direct_mr_view(shim, buf_len):
+    """Return a zero-copy MR memoryview when `shim` exposes `buffer_view` and
+    does not override `read`/`write_local` with custom hooks (e.g. test doubles
+    that watch flag clears or inject delayed acks via `read`/`write_local`)."""
+    if not hasattr(shim, "buffer_view"):
+        return None
+    cls = type(shim)
+    if (isinstance(shim, FakeShim)
+            and cls.buffer_view is FakeShim.buffer_view
+            and (cls.read is not FakeShim.read
+                 or cls.write_local is not FakeShim.write_local)):
+        return None
+    if (isinstance(shim, Shim)
+            and cls.buffer_view is Shim.buffer_view
+            and (cls.read is not Shim.read
+                 or cls.write_local is not Shim.write_local)):
+        return None
+    return shim.buffer_view(0, buf_len)
+
+
 class RoceLink:
     """One direction of a RoCE hop over a shim (or FakeShim). arm() registers
     the buffer and gathers this side's connection info; connect(peer) moves
@@ -1023,8 +1043,7 @@ class RoceLink:
             buf_len = RING_BUF_LEN
         shim.register(buf_len)
         self.buf_len = shim.buf_len()
-        self._mr = (shim.buffer_view(0, self.buf_len)
-                    if hasattr(shim, "buffer_view") else None)
+        self._mr = _direct_mr_view(shim, self.buf_len)
         self.flag_off = self.buf_len - 4   # peer's tail: sender writes it
         self.ack_off = self.buf_len - 8    # our tail: receiver writes it
         self.chunk = chunk_len(self.buf_len)

@@ -787,3 +787,45 @@ def test_rocelink_closed_shim_translates_released_view_to_roce_unavailable():
         la._ack_count()
     with pytest.raises(roce_transport.RoceUnavailable, match="closed"):
         la._write_u32(la._w_ack_off(), 0)
+
+
+def test_rocelink_respects_fakeshim_subclass_read_and_write_local_hooks(tmp_path):
+    """FakeShim subclasses that override read() or write_local() (e.g. test
+    harnesses observing flag clears or injecting delayed acks) must not have
+    their hooks bypassed by FakeShim's inherited buffer_view."""
+    class HookedWriteShim(roce_transport.FakeShim):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.wrote_offs = []
+
+        def write_local(self, off, data):
+            self.wrote_offs.append(off)
+            return super().write_local(off, data)
+
+    class HookedReadShim(roce_transport.FakeShim):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.read_offs = []
+
+        def read(self, off, n):
+            self.read_offs.append((off, n))
+            return super().read(off, n)
+
+    tx = HookedReadShim(qp=40)
+    rx = HookedWriteShim(qp=41)
+    tx.open()
+    rx.open()
+    tx.peer = rx
+    rx.peer = tx
+    la = RoceLink(tx, "sender", buf_len=1 << 16)
+    lb = RoceLink(rx, "receiver", buf_len=1 << 16)
+    assert la._mr is None and lb._mr is None
+    la.connect(lb.info)
+    lb.connect(la.info)
+    src = _make_file(tmp_path, "hook.bin", 4096)
+    dst = tmp_path / "hook_out.bin"
+    errs = _run_pair_transfer(la, lb, src, str(dst))
+    assert errs == [4096]
+    assert dst.read_bytes() == open(src, "rb").read()
+    assert lb.flag_off in rx.wrote_offs
+    assert (la.ack_off, 4) in tx.read_offs
