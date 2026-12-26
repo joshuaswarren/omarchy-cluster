@@ -154,6 +154,28 @@ class NonCoherentMemory:
         self.clflush(node, off, len(data))
         self.fence(node)
 
+    def fp_write_owned(self, node, off, data):
+        """Bulk FP store for exclusive, unpublished object bytes.
+
+        The file-backed model can store the range directly instead of
+        staging it as Python dirty cachelines. Pre-flush preserves adjacent
+        bytes in a partial line; the post-fence still precedes publication.
+        """
+        n = len(data)
+        self.clflush(node, off, n)
+        self.fence(node)
+        self._dev[off:off + n] = data
+        self.clflush(node, off, n)
+        self.fence(node)
+
+    def fp_snapshot(self, node, off, n):
+        """FP read of streamed object bytes, without filling the node cache."""
+        self.clflush(node, off, n)
+        self.fence(node)
+        # Take an owning copy, not an mmap view: the exact same bytes go
+        # into the destination and the digest even if this chunk is recycled.
+        return bytes(self._dev[off:off + n])
+
     def fp_rmw(self, node, off, fn):
         """Read-modify-write under FP: returns the fn-produced bytes written."""
         self.clflush(node, off, CACHELINE)
@@ -498,8 +520,8 @@ def _kv_write_headers(mem, k, reg, hdrs, ids, size, sha, mtime):
         hdr += bytes(CACHELINE - len(hdr))
         if part:
             hdr += struct.pack("<%dI" % len(part), *part)
-        mem.fp_write(k, reg.chunk_off(hc),
-                     hdr + bytes(reg.chunk_size - len(hdr)))
+        mem.fp_write_owned(k, reg.chunk_off(hc),
+                           hdr + bytes(reg.chunk_size - len(hdr)))
 
 
 def _kv_read_object_index(mem, k, reg, first_off):
@@ -509,9 +531,9 @@ def _kv_read_object_index(mem, k, reg, first_off):
     n_per = _kv_ids_per_header(reg.chunk_size)
     cur = first_off
     while len(ids) < nch:
-        body = mem.fp_read(k, cur + CACHELINE, n_per * 4)
         take = min(n_per, nch - len(ids))
-        ids += list(struct.unpack("<%dI" % take, body[:4 * take]))
+        body = mem.fp_read(k, cur + CACHELINE, take * 4)
+        ids += list(struct.unpack("<%dI" % take, body))
         if len(ids) >= nch:
             break
         if not off:
@@ -606,16 +628,22 @@ def _kv_publish_stream(reg, node, name, blocks, nbytes):
             w = 0
             try:
                 for blk in blocks:
+                    if not buf and len(blk) == cs and w < need:
+                        # File reads already produce region-sized blocks.
+                        digest.update(blk)
+                        mem.fp_write_owned(k, reg.chunk_off(ids[w]), blk)
+                        w += 1
+                        continue
                     buf += blk
                     while len(buf) >= cs and w < need:
-                        digest.update(buf[:cs])
-                        mem.fp_write(k, reg.chunk_off(ids[w]),
-                                     bytes(buf[:cs]))
+                        with memoryview(buf)[:cs] as part:
+                            digest.update(part)
+                            mem.fp_write_owned(k, reg.chunk_off(ids[w]), part)
                         del buf[:cs]
                         w += 1
                 if buf and w < need:
                     digest.update(buf)
-                    mem.fp_write(k, reg.chunk_off(ids[w]), bytes(buf))
+                    mem.fp_write_owned(k, reg.chunk_off(ids[w]), buf)
                     w += 1
                 if w != need:
                     raise TractUnavailable("stream wrote %d of %d chunks"
@@ -655,6 +683,16 @@ def _kv_find(reg, node, name):
     return off, size
 
 
+def _kv_payload_snapshots(reg, node, ids, size):
+    left = size
+    for cid in ids:
+        if not left:
+            break
+        take = min(left, reg.chunk_size)
+        yield reg.mem.fp_snapshot(node.id, reg.chunk_off(cid), take)
+        left -= take
+
+
 def kv_fetch(reg, node, name, retries=1):
     """Fetch the object published under `name`, digest-verified.
 
@@ -668,11 +706,7 @@ def kv_fetch(reg, node, name, retries=1):
                 hdr_off, _size = _kv_find(reg, node, name)
             ids, sha, size, _mt = _kv_read_object_index(reg.mem, node.id,
                                                       reg, hdr_off)
-            mem, cs = reg.mem, reg.chunk_size
-            out = bytearray()
-            for cid in ids:
-                out += mem.fp_read(node.id, reg.chunk_off(cid), cs)
-            data = bytes(out[:size])
+            data = b"".join(_kv_payload_snapshots(reg, node, ids, size))
             if hashlib.sha256(data).hexdigest() == sha:
                 return data
         except TimeoutError as e:
@@ -691,16 +725,11 @@ def kv_fetch_file(reg, node, name, dest, retries=1):
                 hdr_off, _size = _kv_find(reg, node, name)
             ids, sha, size, _mt = _kv_read_object_index(reg.mem, node.id,
                                                       reg, hdr_off)
-            mem, cs = reg.mem, reg.chunk_size
             digest = hashlib.sha256()
-            left = size
             fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dest) or ".")
             try:
                 with os.fdopen(fd, "wb") as f:
-                    for cid in ids:
-                        blk = mem.fp_read(node.id, reg.chunk_off(cid), cs)
-                        blk = blk[:left]
-                        left -= len(blk)
+                    for blk in _kv_payload_snapshots(reg, node, ids, size):
                         f.write(blk)
                         digest.update(blk)
                 if digest.hexdigest() == sha:
