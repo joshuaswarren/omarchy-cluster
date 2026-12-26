@@ -35,9 +35,7 @@ _LIVE_ENV_FILE = os.environ.get("OMARCHY_LIVE_ENV") or os.path.expanduser("~/.lo
 _live_applied = {}
 
 
-def _apply_live_env():
-    """Apply the NAME=VALUE lines of the live-env file to this process before a job; a name dropped from the file is unset.
-    A route flag that the backend reads at dispatch time can then differ between two requests of one loaded ring."""
+def _read_live_env():
     want = {}
     try:
         with open(_LIVE_ENV_FILE) as f:
@@ -48,6 +46,12 @@ def _apply_live_env():
                     want[key.strip()] = value.strip()
     except OSError:
         pass
+    return want
+
+
+def _apply_live_env():
+    """Apply the live-env snapshot before a job; a removed name is unset."""
+    want = _read_live_env()
     if want == _live_applied:
         return dict(_live_applied)
     for key in set(_live_applied) - set(want):
@@ -1279,6 +1283,7 @@ class Engine:
         self.tok = None
         self.model = None
         self._sliced = None
+        self._continuous = None
         self._prefill_env = None
         self._tokenize_lock = threading.Lock()
         self._jobs = queue.SimpleQueue()  # one worker owns all model work
@@ -1301,11 +1306,15 @@ class Engine:
 
     def _boot(self):
         try:
+            from .continuous_batch import ContinuousBatch, config as batch_config
             from .micro_prefill import SlicedPrefill, config as prefill_config
 
             layers, clone = prefill_config()
+            batch = batch_config()
             if layers is not None and self.world != 1:
                 raise ValueError("layer-sliced prefill is single-rank only")
+            if batch is not None and (self.world != 1 or layers is not None):
+                raise ValueError("continuous batching requires one rank and no layer-sliced prefill")
             _configure_tp_gpu_env(self.dist_cfg)
             import mlx.core as mx
             # world 1: plain full-model load. mlx ring cannot self-connect and
@@ -1330,6 +1339,9 @@ class Engine:
                 if layers is not None:
                     self._sliced = SlicedPrefill.load(model, layers, clone)
                     self._status.update(prefill_layers=layers, prefill_clone=clone)
+                if batch is not None:
+                    self._continuous = ContinuousBatch.load(model, tok, *batch)
+                    self._status.update(continuous_slots=batch[0], itl_target_ms=batch[1] * 1000)
                 self.model, self.tok = model, tok
                 print("rank 0 replica load done: %s" % self.model_ref, flush=True)
             else:
@@ -1393,8 +1405,9 @@ class Engine:
                 if self._sliced is not None and env != self._prefill_env:
                     self._sliced.checkpoint = None
                     self._prefill_env = env
-                if self._can_slice(item):
-                    def take_join():
+                continuous = getattr(self, "_continuous", None)
+                if (continuous is not None or self._sliced is not None) and self._can_schedule_local(item):
+                    def take_local(batch_mode=continuous is not None, snapshot=env):
                         nonlocal deferred
                         if deferred is not None:
                             return None
@@ -1402,16 +1415,27 @@ class Engine:
                             deferred = self._jobs.get_nowait()
                         except queue.Empty:
                             return None
+                        # A live-env change waits for all active caches to drain.
+                        if batch_mode and _read_live_env() != snapshot:
+                            return None
                         try:
-                            eligible = self._can_slice(deferred) and fast_join(len(deferred[7]))
+                            eligible = (self._can_schedule_local(deferred)
+                                        and (batch_mode or fast_join(len(deferred[7]))))
                         except Exception:  # noqa: BLE001 - report on this job's own turn
                             eligible = False
                         if not eligible:
                             return None
                         candidate, deferred = deferred, None
-                        return self._sliced_job(candidate)
+                        return candidate
 
-                    serve_pair(self._sliced_job(item), take_join)
+                    if continuous is not None:
+                        continuous.serve(item, take_local, _sampler)
+                    else:
+                        def take_join():
+                            candidate = take_local()
+                            return self._sliced_job(candidate) if candidate is not None else None
+
+                        serve_pair(self._sliced_job(item), take_join)
                     continue
                 if isinstance(messages, dict) and "score" in messages:
                     res = self._score(messages["score"])
@@ -1431,9 +1455,8 @@ class Engine:
                     self._status["running"] = 0
             result.put(res)
 
-    def _can_slice(self, item):
-        return (self._sliced is not None and len(item) > 7 and bool(item[7])
-                and item[1] > 0 and not item[2]
+    def _can_schedule_local(self, item):
+        return (len(item) > 7 and bool(item[7]) and item[1] > 0 and not item[2]
                 and _resolve_mtp_draft(self.model, item[6])[0] is None)
 
     def _sliced_job(self, item):
@@ -1594,7 +1617,7 @@ class Engine:
         self.wait_ready()
         result = queue.SimpleQueue()
         item = (messages, max_tokens, timing, sampling, result, stream, num_draft_tokens)
-        if self._sliced is not None:
+        if self._sliced is not None or getattr(self, "_continuous", None) is not None:
             # Never tokenize a queued, possibly very long request on the model
             # worker while another slot is waiting for its next decode turn.
             try:
