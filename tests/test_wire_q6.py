@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import pytest
 
@@ -89,6 +91,72 @@ def test_q6_ring_ops_and_bad_template():
         wire.unpack(frames[0][:-1], x, "q6", MX)
     with pytest.raises(ValueError, match="whole number"):
         wire.wrap("all_gather", lambda w: w[:-1], "q6", MX)(x)
+
+
+@pytest.mark.parametrize("shape", [(2, 33), (2, 3, 65), (1, 2, 3, 64)])
+@pytest.mark.parametrize("nranks", [1, 2, 4])
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_gather_decodes_rank_major_rows_in_one_batch(shape, nranks, dtype, monkeypatch):
+    values = np.arange(np.prod(shape)).reshape(shape) % 63 - 31
+    inputs = [(values * (rank + 1) + rank).astype(dtype) for rank in range(nranks)]
+    inputs[-1].flat[-1] = np.inf
+    frames = [wire.pack(x, "q6", MX) for x in inputs]
+    expected = np.concatenate(
+        [wire.unpack(frame, x, "q6", MX) for frame, x in zip(frames, inputs)], axis=0)
+
+    decode = wire._q6_unpack
+    calls = []
+
+    def counted_decode(*args):
+        calls.append(args[0].shape)
+        return decode(*args)
+
+    monkeypatch.setattr(wire, "_q6_unpack", counted_decode)
+
+    def gather_frames(local_frame):
+        np.testing.assert_array_equal(local_frame, frames[0])
+        return np.concatenate(frames, axis=0)
+
+    actual = wire.wrap("all_gather", gather_frames, "q6", MX)(inputs[0])
+    assert actual.shape == (nranks * shape[0], *shape[1:])
+    assert actual.dtype == dtype
+    assert calls == [(nranks * frames[0].shape[0], frames[0].shape[1])]
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize(("corrupt", "message"), [
+    (lambda w: w[:0], "not a whole number"),
+    (lambda w: w[:-1], "not a whole number"),
+    (lambda w: w[:, :-1], "Q6 buffer"),
+    (lambda w: w[:, :, None], "Q6 buffer"),
+    (lambda w: w.astype(np.int8), "Q6 buffer"),
+])
+def test_batched_gather_preserves_layout_checks(corrupt, message):
+    x = np.zeros((2, 3, 33), dtype=np.float32)
+    gather = wire.wrap("all_gather", lambda w: corrupt(np.concatenate([w, w])), "q6", MX)
+    with pytest.raises(ValueError, match=message):
+        gather(x)
+
+
+@pytest.mark.skipif(os.environ.get("OMARCHY_TEST_CPU_MLX") != "1", reason="requires CPU MLX CI dependencies")
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16", "float32"])
+def test_batched_gather_matches_rankwise_q6_on_cpu_mlx(dtype_name):
+    import mlx.core as mx
+
+    mx.set_default_device(mx.cpu)
+    dtype = getattr(mx, dtype_name)
+    base = mx.arange(-99, 99, dtype=mx.float32).reshape(2, 3, 33)
+    inputs = [base.astype(dtype), (base * -2).astype(dtype), (base + 7).astype(dtype)]
+    frames = [wire.pack(x, "q6", mx) for x in inputs]
+    expected = mx.concatenate(
+        [wire.unpack(frame, x, "q6", mx) for frame, x in zip(frames, inputs)], axis=0)
+    gather = wire.wrap("all_gather", lambda local: mx.concatenate([local, *frames[1:]]), "q6", mx)
+    actual = gather(inputs[0])
+
+    assert actual.shape == (6, 3, 33)
+    assert actual.dtype == dtype
+    np.testing.assert_array_equal(np.asarray(actual.astype(mx.float32)),
+                                  np.asarray(expected.astype(mx.float32)))
 
 
 def test_budget_uses_tensor_slot_stride_alignment_and_chunking():
