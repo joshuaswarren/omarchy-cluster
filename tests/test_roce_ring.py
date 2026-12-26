@@ -661,3 +661,171 @@ def test_multiwire_allreduce_validates_the_buffer_before_the_wire():
     with pytest.raises(TypeError):
         roce_ring.multiwire_allreduce_f32([pair[0]], b"\x00\x00\x00\x00")  # read-only
     assert roce_ring.multiwire_allreduce_f32([pair[0]], b"") == b""
+
+
+def test_frame_chunk_into_and_unframe_chunk_view_zero_copy_and_short_reads():
+    """In-place framing must match frame_chunk byte-for-byte even when the
+    input stream returns short readinto chunks, and unframe_chunk_view must
+    expose a zero-copy slice of the backing buffer."""
+    payload = os.urandom(317)
+
+    class ShortReader:
+        def __init__(self, data):
+            self._data = data
+            self._pos = 0
+
+        def readinto(self, mv):
+            take = min(len(mv), 13, len(self._data) - self._pos)
+            if take == 0:
+                return 0
+            mv[:take] = self._data[self._pos:self._pos + take]
+            self._pos += take
+            return take
+
+    buf = bytearray(roce_transport.FRAME_HEAD.size + 512)
+    mv = memoryview(buf)
+    n = roce_transport.frame_chunk_into(mv, ShortReader(payload), 512, seq=2, total=5)
+    assert n == len(payload)
+    expected = roce_transport.frame_chunk(payload, seq=2, total=5)
+    assert bytes(buf[:len(expected)]) == expected
+
+    view, seq, total = roce_transport.unframe_chunk_view(mv)
+    assert isinstance(view, memoryview)
+    assert (seq, total) == (2, 5)
+    assert view.tobytes() == payload
+    # Mutating the backing buffer is immediately visible through the returned
+    # view, proving no copy was made.
+    buf[roce_transport.FRAME_HEAD.size] ^= 0x5A
+    assert view[0] == buf[roce_transport.FRAME_HEAD.size]
+    with pytest.raises(ValueError, match="crc mismatch"):
+        roce_transport.unframe_chunk_view(mv)
+
+
+@pytest.mark.parametrize("mode", ["stop-and-wait", "windowed", "wiregroup"])
+def test_file_hops_use_zero_copy_mr_views_without_shim_copy_calls(tmp_path, mode):
+    """All chunk framing, unframing, and flag/ack polling on shims that expose
+    buffer_view must run directly against the MR view, making zero shim.read
+    or shim.write_local copies."""
+    size = 3 * (1 << 20) + 123
+    src = _make_file(tmp_path, "slot.bin", size)
+    dst = tmp_path / "out.bin"
+    copy_calls = []
+
+    def forbid_copy(shim):
+        shim.read = lambda *a, **k: (copy_calls.append(("read", a)),
+                                     roce_transport.FakeShim.read(shim, *a, **k))[1]
+        shim.write_local = lambda *a, **k: (copy_calls.append(("write_local", a)),
+                                            roce_transport.FakeShim.write_local(shim, *a, **k))[1]
+
+    if mode == "wiregroup":
+        la, lb = _wire_pair_set(2)
+        for link in la + lb:
+            forbid_copy(link.shim)
+        ga, gb = roce_ring.WireGroup(la), roce_ring.WireGroup(lb)
+        gb.arm()
+        errs = []
+
+        def run_tx():
+            try:
+                errs.append(ga.send_file(src, 30.0))
+            except Exception as exc:  # noqa: BLE001
+                errs.append(exc)
+
+        rx_th = threading.Thread(target=gb.recv_file, args=(str(dst), 30.0))
+        tx_th = threading.Thread(target=run_tx)
+        rx_th.start()
+        tx_th.start()
+        rx_th.join(60.0)
+        tx_th.join(60.0)
+        assert errs == [size]
+    else:
+        a, b, la, lb = _pair_links(ring=(mode == "windowed"))
+        forbid_copy(a)
+        forbid_copy(b)
+        errs = _run_pair_transfer(la, lb, src, str(dst))
+        assert errs == [size]
+
+    assert dst.read_bytes() == open(src, "rb").read()
+    assert copy_calls == []
+
+
+def test_rocelink_falls_back_cleanly_when_shim_lacks_buffer_view(tmp_path):
+    """Custom shims without buffer_view still transfer byte-exact via read/write_local."""
+    # Hide buffer_view completely on the shim class so hasattr(..., "buffer_view") is False.
+    class LegacyShim:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            if name == "buffer_view":
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    raw_a = roce_transport.FakeShim(qp=30)
+    raw_b = roce_transport.FakeShim(qp=31)
+    raw_a.open()
+    raw_b.open()
+    raw_a.peer = raw_b
+    raw_b.peer = raw_a
+    la = RoceLink(LegacyShim(raw_a), "sender", ring=True)
+    lb = RoceLink(LegacyShim(raw_b), "receiver", ring=True)
+    assert la._mr is None and lb._mr is None
+    la.connect(lb.info)
+    lb.connect(la.info)
+    size = RING_PAYLOAD * 2 + 77
+    src = _make_file(tmp_path, "legacy.bin", size)
+    dst = tmp_path / "legacy_out.bin"
+    errs = _run_pair_transfer(la, lb, src, str(dst))
+    assert errs == [size]
+    assert dst.read_bytes() == open(src, "rb").read()
+
+
+def test_rocelink_closed_shim_translates_released_view_to_roce_unavailable():
+    a, _b, la, _lb = _pair_links(ring=True)
+    a.close()
+    with pytest.raises(roce_transport.RoceUnavailable, match="closed"):
+        la._ack_count()
+    with pytest.raises(roce_transport.RoceUnavailable, match="closed"):
+        la._write_u32(la._w_ack_off(), 0)
+
+
+def test_rocelink_respects_fakeshim_subclass_read_and_write_local_hooks(tmp_path):
+    """FakeShim subclasses that override read() or write_local() (e.g. test
+    harnesses observing flag clears or injecting delayed acks) must not have
+    their hooks bypassed by FakeShim's inherited buffer_view."""
+    class HookedWriteShim(roce_transport.FakeShim):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.wrote_offs = []
+
+        def write_local(self, off, data):
+            self.wrote_offs.append(off)
+            return super().write_local(off, data)
+
+    class HookedReadShim(roce_transport.FakeShim):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.read_offs = []
+
+        def read(self, off, n):
+            self.read_offs.append((off, n))
+            return super().read(off, n)
+
+    tx = HookedReadShim(qp=40)
+    rx = HookedWriteShim(qp=41)
+    tx.open()
+    rx.open()
+    tx.peer = rx
+    rx.peer = tx
+    la = RoceLink(tx, "sender", buf_len=1 << 16)
+    lb = RoceLink(rx, "receiver", buf_len=1 << 16)
+    assert la._mr is None and lb._mr is None
+    la.connect(lb.info)
+    lb.connect(la.info)
+    src = _make_file(tmp_path, "hook.bin", 4096)
+    dst = tmp_path / "hook_out.bin"
+    errs = _run_pair_transfer(la, lb, src, str(dst))
+    assert errs == [4096]
+    assert dst.read_bytes() == open(src, "rb").read()
+    assert lb.flag_off in rx.wrote_offs
+    assert (la.ack_off, 4) in tx.read_offs

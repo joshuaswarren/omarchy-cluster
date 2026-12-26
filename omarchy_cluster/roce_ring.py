@@ -19,11 +19,10 @@ Two primitives:
                            handles the previous slice's completion.
 """
 import os
-import struct
 import time
 
 from .roce_transport import (RING_MAX_WIRES, RING_PAYLOAD, RING_WINDOW,
-                             RoceUnavailable, whole_file)
+                             RoceUnavailable, _spin_pause, whole_file)
 
 
 class WireGroup:
@@ -73,11 +72,12 @@ class WireGroup:
             raise RoceUnavailable("file too large for the ring seq space")
         counts = self._chunk_count(total)
         for link in self.links:
-            link.shim.write_local(link._w_ack_off(), struct.pack("<I", 0))
+            link._write_u32(link._w_ack_off(), 0)
         deadline = time.monotonic() + deadline_s
         posted = [0] * wires
         sent = 0
         done = 0
+        idle_start = None
         with open(path, "rb") as f:
             while done < total:
                 advanced = False
@@ -89,26 +89,32 @@ class WireGroup:
                         continue  # this wire's window is full; try the next
                     seq = k + posted[k] * wires
                     f.seek(seq * RING_PAYLOAD)
-                    chunk = f.read(RING_PAYLOAD)
-                    if not chunk and seq == 0 and size == 0:
-                        chunk = b""  # one zero-length frame for an empty file
-                    sent += link._post_chunk(chunk, seq, total,
-                                             local_idx=posted[k])
+                    n = link._post_chunk_from_file(
+                        f, seq, total, size, local_idx=posted[k])
+                    if n is None:
+                        n = link._post_chunk(
+                            b"", seq, total, local_idx=posted[k])
+                    sent += n
                     posted[k] += 1
                     done += 1
                     advanced = True
-                if not advanced:
+                if advanced:
+                    idle_start = None
+                else:
                     now = time.monotonic()
                     if now > deadline:
                         raise RoceUnavailable("receiver credit timeout")
-                    time.sleep(0.0002)
+                    if idle_start is None:
+                        idle_start = now
+                    _spin_pause(now - idle_start)
         # drain: every wire's chunks consumed
         for k, link in enumerate(self.links):
+            t_wait = time.monotonic()
             while link._ack_count() < counts[k]:
                 now = time.monotonic()
                 if now > deadline:
                     raise RoceUnavailable("receiver ack timeout")
-                time.sleep(0.0002)
+                _spin_pause(now - t_wait)
         return sent
 
     def recv_file(self, dst_path, deadline_s=600.0, abort=None):
@@ -129,6 +135,7 @@ class WireGroup:
 
     def _recv_into(self, dst_path, deadline, abort):
         written = 0
+        idle_start = None
         with whole_file(dst_path) as f:  # the wires write at their own offsets: a failed hop would leave holes
             def sink(payload, seq):
                 nonlocal written
@@ -161,7 +168,8 @@ class WireGroup:
                         continue  # this wire's share is fully consumed
                     t = link._recv_step(sink, deadline, abort,
                                         local_total=(counts[k]
-                                                     if counts else None))
+                                                     if counts else None),
+                                        zero_copy=True)
                     if t is not None:
                         stepped = True
                         # every frame of the transfer carries the file's one
@@ -185,8 +193,13 @@ class WireGroup:
                     if all(link._w_expect >= counts[k]
                            for k, link in enumerate(self.links)):
                         break
-                if not stepped:
-                    time.sleep(0.0002)
+                if stepped:
+                    idle_start = None
+                else:
+                    now = time.monotonic()
+                    if idle_start is None:
+                        idle_start = now
+                    _spin_pause(now - idle_start)
         return written
 
 
