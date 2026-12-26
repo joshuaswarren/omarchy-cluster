@@ -2,6 +2,7 @@
 import array
 import random
 import socket
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from types import SimpleNamespace
@@ -76,6 +77,53 @@ def test_packed_gather_handles_partial_tcp_sends_without_writer_threads(monkeypa
         marker = b"tail-frame"
         result = _both(groups, lambda g: g.send(marker, 1) if g.rank() == 0 else g.recv_like(marker, 0))
         assert result[1] == marker
+
+
+@pytest.mark.parametrize("emulate_darwin", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(sys.platform != "linux", reason="emulator uses Linux MSG_DONTWAIT")),
+])
+def test_two_ready_peers_gather_full_chunk_under_backpressure(monkeypatch, emulate_darwin):
+    size = 16 << 20
+    ready = roce_bench._exchange_ready
+    ready_sizes = []
+
+    def record(sock, src, dst):
+        ready_sizes.append(len(src))
+        return ready(sock, src, dst)
+
+    class DarwinSend:
+        """On XNU a send using only MSG_DONTWAIT still blocks."""
+        def __init__(self, sock):
+            self.sock = sock
+
+        def __getattr__(self, name):
+            return getattr(self.sock, name)
+
+        def send(self, data, flags=0):
+            return self.sock.send(data, socket.MSG_DONTWAIT if flags & 0x20000 else 0)
+
+    monkeypatch.setattr(roce_bench, "_exchange_ready", record)
+    monkeypatch.setattr(roce_bench, "threading", SimpleNamespace(Thread=_no_sender_thread))
+    if emulate_darwin:
+        monkeypatch.setattr(roce_bench, "sys", SimpleNamespace(platform="darwin"))
+
+    with _groups(max_bytes=size) as groups:
+        panels = [b"\x11" * size, b"\xd3" * size]
+        outs = [memoryview(bytearray(2 * size)) for _ in groups]
+        for g in groups:
+            sock = g._channel.sock
+            for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+                sock.setsockopt(socket.SOL_SOCKET, opt, 128 << 10)
+                assert sock.getsockopt(socket.SOL_SOCKET, opt) < size
+            if emulate_darwin:
+                g._channel.sock = DarwinSend(sock)
+        _both(groups, lambda g: g._gather_raw_into(panels[g.rank()], outs[g.rank()]))
+        assert ready_sizes == [size, size]  # not the legacy writer or a series of tiny chunks
+        for buf in outs:
+            assert buf[:size] == panels[0]
+            assert buf[size:] == panels[1]
+        assert [g._channel.sock.gettimeout() for g in groups] == [None, None]
 
 
 def test_ready_exchange_interoperates_with_legacy_writer_and_preserves_fp32(monkeypatch):

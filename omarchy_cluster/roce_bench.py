@@ -40,6 +40,7 @@ from . import roce_transport
 DEFAULT_SIZES = (16 * 1024, 64 * 1024, 1024 * 1024, 16 * 1024 * 1024)
 _U64 = struct.Struct("<Q")
 _MSG_DONTWAIT = getattr(socket, "MSG_DONTWAIT", 0)
+_DARWIN_MSG_NBIO = 0x20000  # XNU bsd/sys/socket_private.h
 _POLL = getattr(select, "poll", None)
 
 
@@ -90,11 +91,14 @@ def _exchange_ready(sock, src, dst):
     """Progress both directions on the calling thread without changing fd mode."""
     tx = memoryview(src).cast("B")
     rx = memoryview(dst).cast("B")
+    # XNU's sosendcheck uses MSG_NBIO, not MSG_DONTWAIT. Without it both
+    # peers can block in send before either gets to read a full socket buffer.
+    send_flags = _MSG_DONTWAIT | (_DARWIN_MSG_NBIO if sys.platform == "darwin" else 0)
     waiter = None
     while tx and rx:
         sent = received = 0
         try:
-            sent = sock.send(tx, _MSG_DONTWAIT)
+            sent = sock.send(tx, send_flags)
             if not sent:
                 raise ConnectionError("peer closed TCP socket during send")
             tx = tx[sent:]
