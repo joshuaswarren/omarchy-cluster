@@ -97,7 +97,7 @@ class SlicedPrefill:
     In particular it does not write Qwen4's model-global MTP draft buffers.
     """
 
-    def __init__(self, model, mx, make_cache, attention_mask, ssm_mask, layers, clone=False):
+    def __init__(self, model, mx, make_cache, attention_mask, ssm_mask, layers, clone=False, *, clone_cache=None):
         self.mx = mx
         self.model = model
         self.make_cache = make_cache
@@ -105,6 +105,7 @@ class SlicedPrefill:
         self.ssm_mask = ssm_mask
         self.quantum = layers
         self.clone = clone
+        self.clone_cache = clone_cache
         self.checkpoint = None
         # A checkpoint belongs to this loaded model instance, not a model name.
         self.identity = object()
@@ -143,7 +144,10 @@ class SlicedPrefill:
         from mlx_lm.models.base import create_attention_mask, create_ssm_mask
         from mlx_lm.models.cache import make_prompt_cache
 
-        return cls(model, mx, make_prompt_cache, create_attention_mask, create_ssm_mask, layers, clone)
+        from .slot_state import make_mlx_cache_cloner
+
+        return cls(model, mx, make_prompt_cache, create_attention_mask, create_ssm_mask, layers, clone,
+                   clone_cache=make_mlx_cache_cloner() if clone else None)
 
     def _prepare(self, tokens, cache):
         ids = self.mx.array(tokens)[None]
@@ -206,7 +210,8 @@ class SlicedPrefill:
             from .slot_state import SlotCheckpoint
 
             yield from self.prefill(prompt[offset:-1], cache)
-            checkpoint = SlotCheckpoint.capture(self.identity, prompt[:-1], cache, self._copy_array)
+            checkpoint = SlotCheckpoint.capture(self.identity, prompt[:-1], cache, self._copy_array,
+                                                clone_cache=self.clone_cache)
             offset_for_prefill = len(prompt) - 1
             yield None
         else:
