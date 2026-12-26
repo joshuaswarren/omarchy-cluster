@@ -67,6 +67,50 @@ def _write_safetensors(path, tensors):
             f.write(c)
 
 
+def test_cold_expert_reads_share_one_index_and_descriptor_per_shard(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    first, second = (str(tmp_path / name) for name in ("first.safetensors", "second.safetensors"))
+    _write_safetensors(first, {
+        "weight": ("U8", [4, 2, 3], bytes(range(24))),
+        "scale": ("F16", [4, 2], bytes(range(40, 56))),
+    })
+    _write_safetensors(second, {"weight": ("U8", [4, 1, 2], bytes(range(80, 88)))})
+    shards = {}
+    monkeypatch.setattr(experts.ExpertSource, "_shards", shards)
+    monkeypatch.delenv("OMARCHY_EXPERT_HTTP_URL", raising=False)
+    read_index = experts._read_tensor_extents
+    parsed = []
+
+    def counted(f):
+        parsed.append(f.name)
+        return read_index(f)
+
+    monkeypatch.setattr(experts, "_read_tensor_extents", counted)
+    sources = [experts.ExpertSource(first, name) for name in ("weight", "scale")]
+    barrier = Barrier(len(sources))
+
+    def read(src):
+        barrier.wait(timeout=5)
+        return src.read_bytes(2)
+
+    try:
+        with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+            assert list(pool.map(read, sources)) == [bytes(range(12, 18)), bytes(range(48, 52))]
+        assert sources[0]._fd == sources[1]._fd
+        later = experts.ExpertSource(first, "weight")
+        assert later.read_bytes(3) == bytes(range(18, 24))
+        assert later._fd == sources[0]._fd
+        other = experts.ExpertSource(second, "weight")
+        assert other.read_bytes(2) == bytes(range(84, 86))
+        assert other._fd != later._fd
+        assert parsed == [first, second]
+    finally:
+        for fd, _ in shards.values():
+            os.close(fd)
+
+
 def test_http_range_expert_source_matches_local_pread(tmp_path, monkeypatch):
     # Pure-Python safetensors shard so this runs on every CI runner (with or without mlx).
     payload = bytes(range(256)) * 4  # 8 experts * 128 bytes each

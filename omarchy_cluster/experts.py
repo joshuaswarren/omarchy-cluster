@@ -16,6 +16,7 @@ import struct
 import sys
 import time
 from collections import OrderedDict
+from threading import Lock
 
 # Expert projections of mlx-lm's SwitchMLP (fc1, fc2) and SwitchGLU (gate_proj, up_proj, down_proj).
 PROJECTIONS = ("fc1", "fc2", "gate_proj", "up_proj", "down_proj")
@@ -96,20 +97,43 @@ _NP_DTYPES = {"U8": "uint8", "I8": "int8", "F8_E4M3": "uint8", "F8_E5M2": "uint8
               "U32": "uint32", "F16": "float16", "BF16": "uint16", "F32": "float32"}
 
 
-def tensor_extents(path):
-    """{name: (dtype, shape, absolute byte offset)} of one safetensors file, from its header."""
-    with open(path, "rb") as f:
-        n = struct.unpack("<Q", f.read(8))[0]
-        header = json.loads(f.read(n))
+def _read_tensor_extents(f):
+    n = struct.unpack("<Q", f.read(8))[0]
+    header = json.loads(f.read(n))
     return {k: (v["dtype"], v["shape"], 8 + n + v["data_offsets"][0])
             for k, v in header.items() if k != "__metadata__"}
 
 
-class ExpertSource:
-    """One expert tensor ([experts, ...], expert axis first) in a safetensors file; reads one expert's slice. The
-    sources of one file share one descriptor: a rank streaming 63 Ergo layers would otherwise hold 252 of them."""
+def tensor_extents(path):
+    """{name: (dtype, shape, absolute byte offset)} of one safetensors file, from its header."""
+    with open(path, "rb") as f:
+        return _read_tensor_extents(f)
 
-    _fds = {}
+
+class ExpertSource:
+    """One expert tensor ([experts, ...], expert axis first) in a safetensors file; reads one expert's slice.
+
+    Every weight/scale/bias source in a shard shares its descriptor and parsed tensor index.
+    The first routed layer that needs the shard opens it; later layers look up their offsets.
+    """
+
+    _shards = {}
+    _shard_lock = Lock()
+
+    @classmethod
+    def _shard(cls, path):
+        shard = cls._shards.get(path)
+        if shard is None:
+            # Reader threads can arrive at the same new shard together. Parse only once, and
+            # keep a descriptor for the exact file whose header supplied the offsets.
+            with cls._shard_lock:
+                shard = cls._shards.get(path)
+                if shard is None:
+                    with open(path, "rb") as f:
+                        extents = _read_tensor_extents(f)
+                        shard = (os.dup(f.fileno()), extents)
+                    cls._shards[path] = shard
+        return shard
 
     def __init__(self, path, name, as_uint32=False):
         self.path, self.name, self.as_uint32 = path, name, as_uint32
@@ -118,15 +142,14 @@ class ExpertSource:
 
     def _open(self):
         if self._fd is None:
-            dtype, shape, offset = tensor_extents(self.path)[self.name]
+            fd, extents = self._shard(self.path)
+            dtype, shape, offset = extents[self.name]
             itemsize = {"uint8": 1, "int8": 1, "uint16": 2, "float16": 2, "uint32": 4, "float32": 4}[_NP_DTYPES[dtype]]
             per = itemsize
             for d in shape[1:]:
                 per *= d
             self._meta = (dtype, shape, offset, per)
-            if self.path not in ExpertSource._fds:
-                ExpertSource._fds[self.path] = os.open(self.path, os.O_RDONLY)
-            self._fd = ExpertSource._fds[self.path]
+            self._fd = fd
         return self._meta
 
     _http_tls = None
