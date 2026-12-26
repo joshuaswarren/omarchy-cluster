@@ -165,15 +165,19 @@ def _file_sha256(path):
     return digest.hexdigest()
 
 
+def _agent_open_slot(ip, port, name, timeout):
+    url = client.agent_url(ip, port, "/v1/kv?name=" + urllib.parse.quote(name))
+    req = urllib.request.Request(url, headers=client._headers())
+    return client.urlopen(req, timeout)
+
+
 def _agent_pull(ip, port, name, dest, timeout=600):
     """GET /v1/kv?name= on a node agent into dest. Returns (bytes, sha256):
     the digest of the bytes the source published, which the transport carries
     to the destination side of the hop."""
-    url = client.agent_url(ip, port, "/v1/kv?name=" + urllib.parse.quote(name))
-    req = urllib.request.Request(url, headers=client._headers())
     n = 0
     digest = hashlib.sha256()
-    with client.urlopen(req, timeout) as r, open(dest, "wb") as f:
+    with _agent_open_slot(ip, port, name, timeout) as r, open(dest, "wb") as f:
         while True:
             chunk = r.read(_CHUNK)
             if not chunk:
@@ -190,25 +194,57 @@ def _agent_push(ip, port, name, src, timeout=600):
     whether the agent's reply confirms it stored those bytes. A reply without
     a digest (an agent from before kv_put hashed its writes) leaves the hop
     unchecked, never failed."""
-    url = client.agent_url(ip, port, "/v1/kv?name=" + urllib.parse.quote(name))
-    size = os.path.getsize(src)
     with open(src, "rb") as f:
-        req = urllib.request.Request(url, data=_HashingReader(f), method="POST",
-                                     headers=client._headers({
-                                         "Content-Type": "application/octet-stream",
-                                         "Content-Length": str(size)}))
-        with client.urlopen(req, timeout) as r:
-            reply = json.loads(r.read())
+        body = _HashingReader(f)
+        return _agent_upload(ip, port, name, body, os.path.getsize(src), body.digest, timeout)
+
+
+def _agent_upload(ip, port, name, body, size, digest, timeout):
+    url = client.agent_url(ip, port, "/v1/kv?name=" + urllib.parse.quote(name))
+    req = urllib.request.Request(url, data=body, method="POST", headers=client._headers({
+        "Content-Type": "application/octet-stream",
+        "Content-Length": str(size),
+    }))
+    with client.urlopen(req, timeout) as r:
+        reply = json.loads(r.read())
     if reply.get("bytes") != size:
-        raise JointError("transport", "agent wrote %s of %d bytes for %s"
-                         % (reply.get("bytes"), size, name))
-    sent = req.data.digest.hexdigest()
+        raise JointError("transport", f"agent wrote {reply.get('bytes')} of {size} bytes for {name}")
+    sent = digest.hexdigest()
     stored = reply.get("sha256")
     if stored is not None and stored != sent:
-        raise JointError("transport", "the agent stored bytes hashing to %s for %s; "
-                                      "the engine sent bytes hashing to %s"
-                         % (stored, name, sent))
+        raise JointError("transport", f"the agent stored bytes hashing to {stored} for {name}; "
+                                      f"the engine sent bytes hashing to {sent}")
     return size, sent, None if stored is None else True
+
+
+def _relay_slot_chunks(source, size, digest):
+    """urllib sends each view synchronously before asking for the next chunk."""
+    block = memoryview(bytearray(min(_CHUNK, size)))
+    for offset in range(0, size, _CHUNK):
+        chunk = block[:min(_CHUNK, size - offset)]
+        read = source.readinto(chunk)
+        if read != len(chunk):
+            raise JointError("transport", f"source slot ended at {offset + read} of {size} bytes")
+        digest.update(chunk)
+        yield chunk
+
+
+def _agent_relay(src, dst, name, timeout):
+    """Pipe a length-framed slot GET directly into the destination agent's POST."""
+    with _agent_open_slot(src.ip, src.port, name, timeout) as source:
+        size = source.length  # HTTPResponse's parsed Content-Length; None for chunked bodies
+        if size is None:
+            # An intermediary can replace Content-Length with chunked framing.
+            # The destination still requires a fixed-size body, so spool once.
+            with tempfile.TemporaryFile() as staged:
+                shutil.copyfileobj(source, staged, _CHUNK)
+                size = staged.tell()
+                staged.seek(0)
+                body = _HashingReader(staged)
+                return _agent_upload(dst.ip, dst.port, name, body, size, body.digest, timeout)
+        digest = hashlib.sha256()
+        body = _relay_slot_chunks(source, size, digest)
+        return _agent_upload(dst.ip, dst.port, name, body, size, digest, timeout)
 
 
 def _agent_kv_list(ip, port, timeout=10):
@@ -299,18 +335,17 @@ def transport_kv(name, src, dst, timeout=600):
         else:
             n, sha, verified = _agent_push(dst.ip, dst.port, name, src_path, timeout)
             path = "lan"
+    elif isinstance(dst, AgentKv):
+        n, sha, verified = _agent_relay(src, dst, name, timeout)
+        path = "lan"
     else:
         with tempfile.NamedTemporaryFile(prefix="joint-kv-", delete=False) as tmp:
             tmp_path = tmp.name
         try:
             n, sha = _agent_pull(src.ip, src.port, name, tmp_path, timeout)
-            if isinstance(dst, LocalKv):
-                os.makedirs(dst.path, exist_ok=True)
-                shutil.move(tmp_path, os.path.join(dst.path, name))
-                verified = True  # the moved temp is the bytes the pull hashed
-            else:
-                n, sent, verified = _agent_push(dst.ip, dst.port, name, tmp_path, timeout)
-                sha = sent  # the engine re-hashed the temp while sending; it equals the pull's digest
+            os.makedirs(dst.path, exist_ok=True)
+            shutil.move(tmp_path, os.path.join(dst.path, name))
+            verified = True  # the moved temp is the bytes the pull hashed
             path = "lan"
         finally:
             if os.path.exists(tmp_path):
