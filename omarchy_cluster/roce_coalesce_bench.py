@@ -62,6 +62,15 @@ def _send_solo(link, payloads, deadline_s):
         window_wait += time.monotonic() - t
         link._post_chunk(pack_batch([m]), seq, STREAM_TOTAL)
         seq += 1
+    # the EOS batch is a posted chunk like any other: it waits for the
+    # window too, or it overwrites the oldest in-flight slot's commit
+    # flag and the receiver's poll deadlocks on the smeared flag
+    t = time.monotonic()
+    while seq - link._ack_count() >= RING_WINDOW:
+        if time.monotonic() > deadline:
+            raise RoceUnavailable("receiver credit timeout")
+        _spin_pause(time.monotonic() - t)
+    window_wait += time.monotonic() - t
     link._post_chunk(pack_batch([]), seq, STREAM_TOTAL)
     seq += 1
     t = time.monotonic()

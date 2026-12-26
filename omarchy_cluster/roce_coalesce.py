@@ -113,9 +113,14 @@ class CoalesceTuner:
         self.target = start
         self.flushes = 0
 
+    NEAR_FULL = 0.75   # a flush that filled this share of the target
+                       # doubles it: flushes fire when the NEXT message
+                       # would overflow, so a burst lands just under the
+                       # target and an exact >= comparison never grew.
+
     def observe_flush(self, n_msgs, payload_bytes):
         self.flushes += 1
-        if payload_bytes >= self.target:
+        if payload_bytes >= self.NEAR_FULL * self.target:
             self.target = min(self.target * 2, self.cap)
         elif n_msgs <= 1:
             self.target = max(self.target // 2, self.floor)
@@ -138,6 +143,11 @@ class CoalesceSender:
         self.link = link
         self.tuner = tuner or CoalesceTuner()
         self.linger_s = linger_s
+        # a reused QP carries the previous stream's consumed count in the
+        # ack word; clear it before the first post or the credit wait
+        # passes on stale state (the same reset _send_windowed makes)
+        self.link.shim.write_local(self.link._w_ack_off(),
+                                   struct.pack("<I", 0))
         self._pending = []
         self._pending_bytes = 0
         self._first_at = None
@@ -178,6 +188,18 @@ class CoalesceSender:
         self.msgs += 1
         if self._pending_bytes >= self.tuner.target:
             self.flush(deadline_s)
+
+    def due(self):
+        """True when a pending batch is owed a post: the fill target is
+        reached, or the oldest queued message has waited linger_s — the
+        timer half of the linger bound, callable without a new arrival
+        (send() checks it only on the next message)."""
+        if not self._pending:
+            return False
+        if self._pending_bytes >= self.tuner.target:
+            return True
+        return (self._first_at is not None
+                and time.monotonic() - self._first_at >= self.linger_s)
 
     def flush(self, deadline_s=600.0):
         """Post the queued messages as one batch chunk. Returns the
@@ -246,10 +268,16 @@ class CoalesceReceiver:
 
     def poll(self, deadline_s=600.0, abort=None, max_msgs=None):
         """Consume flagged slots until EOS or max_msgs queued messages;
-        returns the messages delivered by THIS call, in order."""
+        returns the messages delivered by THIS call, in order.
+
+        A step that raises after earlier batches already landed (a deadline
+        on the NEXT slot, an abort mid-stream) does not discard them: the
+        consumed count was flushed, so the messages are returned and the
+        error is re-raised only when this call had nothing to hand over."""
         self._begin()
         deadline = time.monotonic() + deadline_s
         out = []
+        error = None
 
         def sink(payload, _seq):
             msgs, eos = unpack_batch(payload)
@@ -261,9 +289,17 @@ class CoalesceReceiver:
 
         while not self.eos \
                 and (max_msgs is None or len(out) < max_msgs):
-            self.link._recv_step(sink, deadline, abort)
+            try:
+                self.link._recv_step(sink, deadline, abort)
+            except (RoceUnavailable, TimeoutError) as e:
+                # what already arrived stays delivered; a later poll
+                # resumes from the flushed consumed count
+                error = e
+                break
         if self.link._w_consumed:
             self.link._recv_flush_ack()
+        if error is not None and not out:
+            raise error
         return out
 
 

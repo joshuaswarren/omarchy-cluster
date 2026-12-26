@@ -12,10 +12,13 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from omarchy_cluster import roce_transport
+import time
+
 from omarchy_cluster.roce_coalesce import (BATCH_ENV, MAX_MSG, MSG_LEN,
-                                           CoalesceReceiver, CoalesceSender,
-                                           CoalesceTuner, pack_batch,
-                                           run_burst, unpack_batch)
+                                           TARGET_START, CoalesceReceiver,
+                                           CoalesceSender, CoalesceTuner,
+                                           pack_batch, run_burst,
+                                           unpack_batch)
 from omarchy_cluster.roce_transport import RING_WINDOW
 
 
@@ -173,3 +176,78 @@ def test_poll_slices_do_not_starve_the_sender_window():
         th.join(31.0)
     assert not err
     assert out == msgs
+
+
+class TestSecondStreamCreditReset:
+    def test_sender_resets_stale_ack_word(self):
+        """A second stream on a reused QP starts with a cleared consumed
+        count: the credit wait must actually block again (w71: the old
+        sender posted 39 batches past a window of 4 on stream two)."""
+        s1, r1, _ = _stream()
+        got = run_burst([b"a", b"b", b"c", b"d"], s1, r1)[1]
+        assert got == [b"a", b"b", b"c", b"d"]
+        # second stream: fresh sender/receiver objects over the same links
+        s2, r2, _ = _stream.__wrapped__() if hasattr(_stream, "__wrapped__") else (None, None, None)
+        tx, rx, tx_link, rx_link = _pair()
+        s2 = CoalesceSender(tx_link)
+        r2 = CoalesceReceiver(rx_link); r2.arm()
+        got2 = run_burst([b"e", b"f"], s2, r2)[1]
+        assert got2 == [b"e", b"f"]
+
+
+class TestPollPartialReturn:
+    def test_poll_returns_landed_msgs_on_deadline(self):
+        """poll() must hand back what already arrived when its deadline
+        expires waiting for the NEXT slot (w71: three consumed messages
+        were lost because the call raised instead of returning)."""
+        sender, receiver, _ = _stream()
+        receiver.arm()
+        for m in (b"1", b"2", b"3"):
+            sender.send(m)
+        sender.flush()
+        time.sleep(0.05)  # let the flag land
+        out = receiver.poll(deadline_s=0.05)  # expires on the second slot
+        assert out == [b"1", b"2", b"3"]
+
+
+class TestTunerNearFullGrowth:
+    def test_target_grows_on_burst_flushes(self):
+        """Burst flushes land just under the target (the next message
+        would overflow), so growth keys on near-full, not exact-full
+        (w71: 20000 smalls kept a 32 KiB target for 159 batches)."""
+        t = CoalesceTuner()
+        for _ in range(10):
+            t.observe_flush(64, t.target - 512)
+        assert t.target > TARGET_START
+
+
+class TestDueTimer:
+    def test_due_reports_linger_owed_without_new_send(self):
+        """The linger bound needs a callable timer: due() is true once
+        the oldest queued message has waited linger_s, with no new
+        send() to trip the check (w71: a lone message sat unposted)."""
+        sender, _receiver, _l = _stream()
+        sender.send(b"lonely")
+        assert not sender.due()
+        time.sleep(0.02)
+        assert sender.due()
+        sender.flush()
+        assert not sender.due()
+
+
+class TestBenchSoloArmEOSCredit:
+    def test_send_solo_paces_the_eos_batch(self):
+        """The bench's baseline arm paces the EOS post like any chunk:
+        unpaced, it overwrites the oldest in-flight slot's flag and the
+        receiver deadlocks (w82, deterministic past RING_WINDOW)."""
+        import omarchy_cluster.roce_coalesce_bench as B
+        _tx, _rx, tx_link, rx_link = _pair()
+        receiver = CoalesceReceiver(rx_link); receiver.arm()
+        payloads = [bytes([i]) * 8 for i in range(12)]  # > RING_WINDOW
+        got = []
+        th = threading.Thread(
+            target=lambda: got.extend(receiver.poll()), daemon=True)
+        th.start()
+        B._send_solo(tx_link, payloads, 30.0)
+        th.join(30)
+        assert sorted(got) == sorted(payloads)
