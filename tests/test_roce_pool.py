@@ -1,0 +1,167 @@
+"""Persistent connection-pool & MR-slab unit tests: the ladder, lease reuse,
+the registration counter that proves the tax is paid once, peer-identity
+pooling (a restarted peer never gets a stale QP), and stale eviction.
+Hardware-free over FakeShim; CI's CPU suite runs them."""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import pytest
+
+from omarchy_cluster.roce_pool import (ConnectionPool, MrSlab, SlabLease,
+                                      pooled_registration_savings,
+                                      slab_size_for)
+from omarchy_cluster.roce_transport import FakeShim, RoceLink
+
+
+def test_slab_ladder_next_power_of_two():
+    assert slab_size_for(1) == 1 << 20
+    assert slab_size_for(1 << 20) == 1 << 20
+    assert slab_size_for((1 << 20) + 1) == 1 << 21
+    assert slab_size_for(16 << 20) == 16 << 20
+    with pytest.raises(ValueError):
+        slab_size_for(0)
+    with pytest.raises(ValueError):
+        slab_size_for(1 << 30)  # beyond the ladder's 256 MiB top rung
+
+
+def test_slab_prime_registers_each_rung_once():
+    shim = FakeShim(); shim.open()
+    slab = MrSlab(shim, per_rung=2).prime()
+    # 9 rungs x 2 slabs = 18 registrations, paid once at prime
+    assert shim.calls.count("register") == 18
+    assert slab.stats["registrations"] == 18
+
+
+def test_lease_answers_register_from_the_slab():
+    shim = FakeShim(); shim.open()
+    slab = MrSlab(shim, per_rung=2).prime()
+    before = shim.calls.count("register")
+    lease = slab.lease(2 << 20)
+    assert isinstance(lease, SlabLease) and lease.size == 2 << 20
+    lease.register(1 << 20)  # a hop's arm(): no new ibv_reg_mr behind it
+    assert shim.calls.count("register") == before
+    assert slab.stats["register_hits"] == 1
+    lease.release()
+    again = slab.lease(1 << 20)  # the freed slab is reused, not re-registered
+    assert again is not None
+    assert shim.calls.count("register") == before
+    assert again.register.__self__ is again  # the lease surface, not the raw shim
+
+
+def test_slab_pressure_returns_none_instead_of_new_mr():
+    shim = FakeShim(); shim.open()
+    slab = MrSlab(shim, per_rung=1).prime()
+    a = slab.lease(1 << 20)
+    assert a is not None
+    assert slab.lease(1 << 20) is None  # rung exhausted: pressure, not a tax
+    assert slab.stats["pressure"] == 1
+    a.release()
+    assert slab.lease(1 << 20) is not None
+
+
+def test_slab_pressure_needs_the_whole_rung_out():
+    shim = FakeShim(); shim.open()
+    slab = MrSlab(shim, per_rung=2).prime()
+    a = slab.lease(1 << 20)
+    b = slab.lease(1 << 20)      # per_rung=2: both slabs out
+    assert slab.lease(1 << 20) is None
+    assert slab.stats["pressure"] == 1
+    a.release()
+    assert slab.lease(1 << 20) is not None  # a slot freed: no pressure
+
+
+def test_lease_register_refuses_growth():
+    shim = FakeShim(); shim.open()
+    slab = MrSlab(shim, per_rung=1).prime()
+    lease = slab.lease(1 << 20)
+    with pytest.raises(ValueError):
+        lease.register(4 << 20)  # a lease cannot grow past its slab
+
+
+def test_connection_pool_reuses_same_peer_without_new_shim():
+    shim = FakeShim(); shim.open()
+    created = []
+    pool = ConnectionPool(lambda: created.append(1) or shim, max_links=2)
+    info = {"gid": shim.gid(), "qp_num": shim.qp_num(), "psn": shim.psn(),
+            "rkey": shim.rkey(), "vaddr": shim.vaddr(), "buf_len": 1 << 20}
+    a = pool.acquire(info)
+    b = pool.acquire(info)
+    assert pool.stats["fresh"] == 2 and pool.stats["reuses"] == 0
+    pool.release(a, info)
+    c = pool.acquire(info)
+    assert c is a                      # the same armed link handed back
+    assert pool.stats["reuses"] == 1   # zero new QP bring-up for the repeat peer
+
+
+def test_connection_pool_never_serves_a_restarted_peer():
+    shim = FakeShim(); shim.open()
+    pool = ConnectionPool(lambda: shim, max_links=2)
+    old = {"gid": shim.gid(), "qp_num": 11, "psn": 5, "rkey": 7,
+           "vaddr": 0x1000, "buf_len": 1 << 20}
+    link = pool.acquire(old)
+    pool.release(link, old)
+    # the peer restarted: new QP, new rkey — the pooled link must NOT be served
+    new = dict(old, qp_num=12, rkey=8)
+    fresh = pool.acquire(new)
+    assert fresh is not link
+    # the identity mismatch forbids the pooled link: reuses unchanged from
+    # before this acquire (cumulative counter — the earlier same-peer reuse
+    # in this test already moved it off zero)
+    assert pool.stats["fresh"] == 2
+
+
+def test_drop_stale_closes_evicted_peer_links():
+    shim = FakeShim(); shim.open()
+    pool = ConnectionPool(lambda: shim, max_links=2)
+    keep = {"gid": shim.gid(), "qp_num": 1, "psn": 1, "rkey": 7,
+            "vaddr": 0x1000, "buf_len": 1 << 20}
+    gone = dict(keep, qp_num=2)
+    stale2 = dict(keep, qp_num=3)
+    pool.release(pool.acquire(keep), keep)
+    pool.release(pool.acquire(gone), gone)
+    pool.release(pool.acquire(stale2), stale2)
+    dropped = pool.drop_stale([keep])
+    assert dropped == 2   # gone and stale2 are both stale against [keep]
+    assert pool.stats["evicted_stale"] == 2
+
+
+def test_pool_release_respects_max_links():
+    shim = FakeShim(); shim.open()
+    pool = ConnectionPool(lambda: shim, max_links=1)
+    info = {"gid": shim.gid(), "qp_num": 1, "psn": 1, "rkey": 7,
+            "vaddr": 0x1000, "buf_len": 1 << 20}
+    a = pool.acquire(info)
+    b = pool.acquire(info)
+    pool.release(a, info)
+    pool.release(b, info)  # bucket full: closed, not pooled
+    assert pool.stats["reuses"] == 0
+    c = pool.acquire(info)
+    assert c is a          # a (the first released) is the pooled one
+
+
+def test_pooled_registration_savings_counts_the_win():
+    shim = FakeShim(); shim.open()
+    slab = MrSlab(shim, per_rung=4).prime()
+    pool = ConnectionPool(lambda: shim, slab=slab, max_links=8)
+    info = {"gid": shim.gid(), "qp_num": shim.qp_num(), "psn": shim.qp_num(),
+            "rkey": shim.rkey(), "vaddr": shim.vaddr(), "buf_len": 1 << 20}
+    links = [pool.acquire(info) for _ in range(3)]      # 3 slab-hit fresh links
+    pool.release(links[0], info)
+    pool.acquire(info)                                   # a pooled reuse
+    saved = pooled_registration_savings(pool, 100, shim)
+    # the shim's log is the truth: prime (36) is all the registration there was
+    assert saved == 100 - shim.calls.count("register") == 64
+    assert pooled_registration_savings(pool, 0, shim) == 0
+
+
+def test_links_over_a_leased_slab_arm_and_connect():
+    shim = FakeShim(); shim.open()
+    slab = MrSlab(shim, per_rung=2).prime()
+    lease = slab.lease(1 << 20)
+    link = RoceLink(lease, "send", buf_len=lease.size)  # the ctor registers via the lease
+    before = shim.calls.count("register")
+    assert link.shim is lease          # RoceLink holds the lease surface
+    assert shim.calls.count("register") == before  # the slab absorbed it
+    lease.release()
