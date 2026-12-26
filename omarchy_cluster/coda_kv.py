@@ -93,12 +93,18 @@ class LogKVPool:
         self._state = [_FREE] * num_segments
         self._slots = [[None] * pages_per_segment for _ in range(num_segments)]
         self._nfree = [pages_per_segment] * num_segments
+        self._full_mask = (1 << pages_per_segment) - 1
+        self._free_mask = [self._full_mask] * num_segments
         self._free = dict.fromkeys(range(num_segments))
         self._full = {}
         self._partial = [{} for _ in range(pages_per_segment)]  # index = free pages
+        self._bucket = [pages_per_segment] * num_segments       # pps=_free, 0=_full, 1..pps-1=_partial, -1=unlisted
+        self._partial_mask = 0                                  # bit f set iff _partial[f] is non-empty
         self._tables = {}
         self._locks = {}
         self._pending = []
+        self._moving_pages = {}
+        self._moving_segs = {}
         self._used = 0
         self._reserved = 0
 
@@ -134,48 +140,118 @@ class LogKVPool:
         """Append `count` pages to the (request, layer) table `key`. All or nothing."""
         if count < 0:
             raise ValueError("negative page count")
+        if count == 0:
+            return []
         table = self._tables.setdefault(key, [])
         start = len(table)
+        pps = self.pps
+        slots_all = self._slots
+        nfree_all = self._nfree
+        free_mask_all = self._free_mask
+        remaining = count
         try:
-            for _ in range(count):
-                # In the table at once: a compaction inside this call may move it.
-                table.append(self._grab_page(key, compact=True))
+            while remaining:
+                seg = self._most_utilized_partial()
+                if seg is None:
+                    seg = self._take_segment(compact=True)
+                avail = nfree_all[seg]
+                take = remaining if remaining < avail else avail
+                seg_slots = slots_all[seg]
+                mask = free_mask_all[seg]
+                base = seg * pps
+                if take == 1:
+                    lsb = mask & -mask
+                    slot = lsb.bit_length() - 1
+                    mask ^= lsb
+                    seg_slots[slot] = key
+                    table.append(base + slot)
+                else:
+                    append = table.append
+                    for _ in range(take):
+                        lsb = mask & -mask
+                        slot = lsb.bit_length() - 1
+                        mask ^= lsb
+                        seg_slots[slot] = key
+                        append(base + slot)
+                free_mask_all[seg] = mask
+                nfree_all[seg] = avail - take
+                self._used += take
+                self._relist(seg)
+                remaining -= take
         except OutOfKVPages:
             self._drop_pages(table[start:])
             del table[start:]
             if not table:
                 del self._tables[key]
             raise
-        if not table:
-            del self._tables[key]
-        return list(table[start:])
+        return table[start:]
 
     def free_pages(self, key, pages=None):
         """Free `pages` (default: all) of `key`'s table. A page that attention
         has locked or that is mid-recycle cannot be freed."""
-        table = self._tables.get(key, [])
-        victims = list(table) if pages is None else list(dict.fromkeys(pages))
+        table = self._tables.get(key)
+        if pages is None:
+            if not table:
+                return
+            locks = self._locks
+            moving = self._moving_pages
+            if locks or moving:
+                for p in table:
+                    if p in locks or p in moving:
+                        raise ValueError(f"page {p} in use")
+            del self._tables[key]
+            self._drop_pages(table)
+            return
+        victims = list(dict.fromkeys(pages))
+        if not victims:
+            return
+        if not table:
+            raise ValueError(f"page {victims[0]} not in table {key!r}")
         have = set(table)
+        locks = self._locks
+        moving = self._moving_pages
         for p in victims:
             if p not in have:
                 raise ValueError(f"page {p} not in table {key!r}")
-            if self._locks.get(p) or self._moving(p):
+            if p in locks or p in moving:
                 raise ValueError(f"page {p} in use")
-        gone = set(victims)
-        self._tables[key] = [p for p in table if p not in gone]
-        if not self._tables[key]:
+        if len(victims) == len(table):
             del self._tables[key]
+        else:
+            gone = set(victims)
+            self._tables[key] = [p for p in table if p not in gone]
         self._drop_pages(victims)
 
     def _moving(self, page):
         """True while a deferred recycle holds `page` as source or destination."""
-        return any(page in rec["moves"] or page in rec["dests"] for rec in self._pending)
+        return page in self._moving_pages
+
+    def _track_pending(self, rec, delta):
+        mp = self._moving_pages
+        ms = self._moving_segs
+        pps = self.pps
+        for group in (rec["moves"], rec["dests"]):
+            for p in group:
+                nv = mp.get(p, 0) + delta
+                if nv:
+                    mp[p] = nv
+                else:
+                    del mp[p]
+                seg = p // pps
+                sv = ms.get(seg, 0) + delta
+                if sv:
+                    ms[seg] = sv
+                else:
+                    del ms[seg]
 
     def _grab_page(self, key, compact):
         seg = self._most_utilized_partial()
         if seg is None:
             seg = self._take_segment(compact)
-        slot = self._slots[seg].index(None)
+        mask = self._free_mask[seg]
+        lsb = mask & -mask
+        slot = lsb.bit_length() - 1
+        self._free_mask[seg] = mask ^ lsb
         self._slots[seg][slot] = key
         self._nfree[seg] -= 1
         self._used += 1
@@ -183,44 +259,77 @@ class LogKVPool:
         return seg * self.pps + slot
 
     def _drop_pages(self, pages):
+        pps = self.pps
+        slots_all = self._slots
+        nfree_all = self._nfree
+        free_mask_all = self._free_mask
+        cur_seg = -1
+        dropped = 0
         for p in pages:
-            seg, slot = divmod(p, self.pps)
-            self._slots[seg][slot] = None
-            self._nfree[seg] += 1
-            self._used -= 1
-            self._relist(seg)
+            seg = p // pps
+            slot = p - seg * pps
+            if seg != cur_seg:
+                if cur_seg != -1:
+                    self._relist(cur_seg)
+                cur_seg = seg
+            slots_all[seg][slot] = None
+            free_mask_all[seg] |= 1 << slot
+            nfree_all[seg] += 1
+            dropped += 1
+        if cur_seg != -1:
+            self._relist(cur_seg)
+            self._used -= dropped
 
     def _most_utilized_partial(self):
-        for free in range(1, self.pps):
-            bucket = self._partial[free]
-            if bucket:
-                return next(iter(bucket))
-        return None
+        mask = self._partial_mask
+        if not mask:
+            return None
+        free = (mask & -mask).bit_length() - 1
+        return next(iter(self._partial[free]))
 
     def _least_utilized_partials(self):
         order = []
-        for free in range(self.pps - 1, 0, -1):
-            order.extend(self._partial[free])
+        mask = self._partial_mask
+        partial = self._partial
+        while mask:
+            free = mask.bit_length() - 1
+            order.extend(partial[free])
+            mask ^= 1 << free
         return order
 
     def _relist(self, seg):
         """Put `seg` in the list its state and free count call for."""
-        self._free.pop(seg, None)
-        self._full.pop(seg, None)
-        for bucket in self._partial:
-            bucket.pop(seg, None)
+        prev = self._bucket[seg]
+        pps = self.pps
+        if prev != -1:
+            if prev == pps:
+                self._free.pop(seg, None)
+            elif prev == 0:
+                self._full.pop(seg, None)
+            else:
+                bucket = self._partial[prev]
+                bucket.pop(seg, None)
+                if not bucket:
+                    self._partial_mask &= ~(1 << prev)
+            self._bucket[seg] = -1
         if self._state[seg] in (_RESERVED, _RECYCLING):
             return
         free = self._nfree[seg]
-        if free == self.pps:
+        if free == pps:
             self._state[seg] = _FREE
             self._free[seg] = None
+            self._bucket[seg] = pps
         elif free == 0:
             self._state[seg] = _FULL
             self._full[seg] = None
+            self._bucket[seg] = 0
         else:
             self._state[seg] = _PARTIAL
-            self._partial[free][seg] = None
+            bucket = self._partial[free]
+            if not bucket:
+                self._partial_mask |= 1 << free
+            bucket[seg] = None
+            self._bucket[seg] = free
 
     # -- segment allocation ------------------------------------------------
     def _take_segment(self, compact):
@@ -232,6 +341,7 @@ class LogKVPool:
             raise OutOfKVPages("no free segment")
         seg = next(iter(self._free))
         del self._free[seg]
+        self._bucket[seg] = -1
         return seg
 
     def alloc_segments(self, count):
@@ -275,9 +385,12 @@ class LogKVPool:
                 del self._locks[p]
             else:
                 self._locks[p] -= 1
+        if not self._pending:
+            return []
         done = [r for r in self._pending if not any(m in self._locks for m in r["moves"])]
         for rec in done:
             self._pending.remove(rec)
+            self._track_pending(rec, -1)
         return [self._finish(rec) for rec in done]
 
     def recycle_segments(self, srcs, retain=False):
@@ -292,22 +405,32 @@ class LogKVPool:
         for seg in srcs:
             if self._state[seg] not in (_PARTIAL, _FULL):
                 raise ValueError(f"segment {seg} cannot be recycled")
+        moving_segs = self._moving_segs
         for seg in srcs:
-            base = seg * self.pps
-            if any(self._moving(base + i) for i in range(self.pps)):
+            if seg in moving_segs:
                 raise ValueError(f"segment {seg} has a recycle in flight")
         saved = [(seg, self._state[seg]) for seg in srcs]
         for seg in srcs:
             self._state[seg] = _RECYCLING
             self._relist(seg)
         moves, dests = {}, []
+        full_mask = self._full_mask
+        free_mask_all = self._free_mask
+        slots_all = self._slots
+        pps = self.pps
         try:
             for seg in srcs:
-                for slot, key in enumerate(self._slots[seg]):
-                    if key is not None:
-                        dest = self._grab_page(key, compact=False)
-                        dests.append(dest)
-                        moves[seg * self.pps + slot] = dest
+                occ = full_mask ^ free_mask_all[seg]
+                seg_slots = slots_all[seg]
+                base = seg * pps
+                while occ:
+                    lsb = occ & -occ
+                    slot = lsb.bit_length() - 1
+                    occ ^= lsb
+                    key = seg_slots[slot]
+                    dest = self._grab_page(key, compact=False)
+                    dests.append(dest)
+                    moves[base + slot] = dest
         except OutOfKVPages:
             self._drop_pages(dests)
             for seg, state in saved:
@@ -317,6 +440,7 @@ class LogKVPool:
         rec = {"moves": moves, "dests": frozenset(dests), "srcs": srcs, "retain": retain}
         if any(old in self._locks for old in moves):
             self._pending.append(rec)
+            self._track_pending(rec, 1)
             return RecycleResult(moves, (), False)
         return self._finish(rec)
 
@@ -363,21 +487,47 @@ class LogKVPool:
     def check(self):
         """Raise AssertionError if the books disagree. For tests and debug runs."""
         seen = set()
+        want_pmask = 0
+        for free in range(1, self.pps):
+            if self._partial[free]:
+                want_pmask |= 1 << free
+        assert self._partial_mask == want_pmask
         for seg in range(self.n):
             owners = [k for k in self._slots[seg] if k is not None]
             assert len(owners) == self.pps - self._nfree[seg], seg
+            want_fmask = 0
+            for slot, k in enumerate(self._slots[seg]):
+                if k is None:
+                    want_fmask |= 1 << slot
+            assert self._free_mask[seg] == want_fmask, seg
             st = self._state[seg]
             if st == _FREE:
                 assert not owners and seg in self._free
+                assert self._bucket[seg] == self.pps, seg
             elif st == _FULL:
                 assert not self._nfree[seg] and seg in self._full
+                assert self._bucket[seg] == 0, seg
             elif st == _PARTIAL:
                 assert seg in self._partial[self._nfree[seg]]
+                assert self._bucket[seg] == self._nfree[seg], seg
             elif st == _RESERVED:
                 assert not owners
+                assert self._bucket[seg] == -1, seg
+            else:
+                assert self._bucket[seg] == -1, seg
             listed = (seg in self._free) + (seg in self._full) + sum(
                 seg in b for b in self._partial)
             assert listed == (st in (_FREE, _FULL, _PARTIAL)), seg
+        want_mp = {}
+        want_ms = {}
+        for rec in self._pending:
+            for group in (rec["moves"], rec["dests"]):
+                for p in group:
+                    want_mp[p] = want_mp.get(p, 0) + 1
+                    s = p // self.pps
+                    want_ms[s] = want_ms.get(s, 0) + 1
+        assert self._moving_pages == want_mp
+        assert self._moving_segs == want_ms
         # a deferred recycle holds its destination pages next to the old ones
         assert self._used == sum(len(t) for t in self._tables.values()) + sum(
             len(r["moves"]) for r in self._pending)

@@ -596,3 +596,120 @@ def test_random_workload_keeps_every_invariant(seed):
         p.free_pages(key)
     assert p.used_pages == 0 and p.free_segment_count == p.n
     p.check()
+
+
+# -- O(1) index edge cases and large-segment parity --------------------------
+
+def test_pps_one_has_no_partial_buckets_and_preserves_invariants():
+    p = LogKVPool(6, 1)
+    a = p.alloc_pages("a", 3)
+    b = p.alloc_pages("b", 2)
+    assert len(a) == 3 and len(b) == 2
+    assert p._partial_mask == 0
+    p.check()
+    p.lock_pages([b[0]])
+    r = p.recycle_segments([p.segment_of(b[0])], retain=True)
+    assert not r.done
+    p.check()
+    with pytest.raises(ValueError):
+        p.free_pages("b")
+    fin = p.unlock_pages([b[0]])
+    assert len(fin) == 1 and fin[0].done and len(fin[0].retained) == 1
+    p.check()
+    p.free_segments(fin[0].retained)
+    p.free_pages("a")
+    p.free_pages("b")
+    assert p.used_pages == 0 and p.free_segment_count == 6
+    p.check()
+
+
+def test_alloc_zero_and_free_empty_and_missing_key_edge_cases():
+    p = LogKVPool(4, 16)
+    assert p.alloc_pages("ghost", 0) == []
+    assert p.table("ghost") == ()
+    assert "ghost" not in p._tables
+    p.free_pages("ghost")
+    p.free_pages("ghost", [])
+    with pytest.raises(ValueError):
+        p.free_pages("ghost", [0])
+    pages = p.alloc_pages("k", 8)
+    p.free_pages("k", [])
+    assert p.table("k") == tuple(pages)
+    # Explicitly freeing all pages removes the table entry cleanly.
+    p.free_pages("k", list(reversed(pages)))
+    assert "k" not in p._tables and p.used_pages == 0
+    p.check()
+
+
+def test_overlapping_deferred_recycles_keep_segment_moving_refcounts():
+    # Two separate deferred recycles land their destinations into the same
+    # partial segment; finishing one must keep that destination segment marked
+    # in-flight until the second also completes.
+    p = LogKVPool(8, 8)
+    p.alloc_pages("full", 8)              # seg 0 full
+    a = p.alloc_pages("a", 2)             # seg 1 (6 free)
+    p.alloc_pages("pad", 6)               # seg 1 full
+    b = p.alloc_pages("b", 2)             # seg 2 (6 free)
+    p.alloc_pages("pad2", 6)              # seg 2 full
+    p.free_pages("pad")                   # seg 1: 2 used, 6 free
+    p.free_pages("pad2")                  # seg 2: 2 used, 6 free
+    p.lock_pages([a[0]])
+    p.lock_pages([b[0]])
+    r1 = p.recycle_segments([1])          # moves a into seg 2 (now 4 used, 4 free)
+    assert not r1.done
+    # Seg 2 now holds destinations of r1, so recycling seg 2 must be refused.
+    with pytest.raises(ValueError):
+        p.recycle_segments([2])
+    p.check()
+    # Now free a third segment into a fourth, then unlock a[0]: seg 2 becomes recyclable again.
+    fin = p.unlock_pages([a[0]])
+    assert len(fin) == 1 and fin[0].done
+    p.check()
+    assert not p.recycle_segments([2]).done  # b[0] still locked
+    p.check()
+    fin2 = p.unlock_pages([b[0]])
+    assert len(fin2) == 1 and fin2[0].done
+    p.check()
+
+
+@pytest.mark.parametrize("pps", [16, 64, 128])
+def test_large_segment_workload_matches_bucket_scan_and_invariants(pps):
+    rng = random.Random(18128 + pps)
+    p = LogKVPool(32, pps)
+    locked = []
+    for step in range(300):
+        op = rng.choice("aaafflurc")
+        try:
+            if op == "a":
+                p.alloc_pages(("r", rng.randrange(16)), rng.randint(1, pps // 2))
+            elif op == "f" and p._tables:
+                key = rng.choice(sorted(p._tables))
+                tbl = p.table(key)
+                if rng.random() < 0.4:
+                    p.free_pages(key)
+                else:
+                    p.free_pages(key, rng.sample(tbl, rng.randint(1, len(tbl))))
+            elif op == "l" and p._tables:
+                key = rng.choice(sorted(p._tables))
+                page = rng.choice(p.table(key))
+                p.lock_pages([page])
+                locked.append(page)
+            elif op == "u" and locked:
+                p.unlock_pages([locked.pop(rng.randrange(len(locked)))])
+            elif op == "r":
+                parts = p._least_utilized_partials()
+                if parts:
+                    p.recycle_segments([parts[0]], retain=bool(step % 2))
+            elif op == "c":
+                p.compact(0.1)
+        except (OutOfKVPages, ValueError):
+            pass
+        # Verify bitmask queries match direct linear scans of _partial.
+        want_most = next((next(iter(p._partial[f])) for f in range(1, p.pps) if p._partial[f]), None)
+        assert p._most_utilized_partial() == want_most
+        want_least = [seg for f in range(p.pps - 1, 0, -1) for seg in p._partial[f]]
+        assert p._least_utilized_partials() == want_least
+        p.check()
+    for page in locked:
+        p.unlock_pages([page])
+    p.check()
