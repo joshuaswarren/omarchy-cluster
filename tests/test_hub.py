@@ -118,6 +118,42 @@ def test_topology_links_draws_only_the_pinned_route_of_working_pairs():
     assert hub.topology_links(None) == []
 
 
+@pytest.mark.parametrize("links", [
+    [], "links", 42,  # links.json that is not an object at all
+    {"pairs": "pairs"}, {"pairs": 7},  # a pairs field that is not a list
+])
+def test_topology_links_survives_a_non_conforming_links_json(links):
+    assert hub.topology_links(links) == []
+
+
+@pytest.mark.parametrize("pair", [
+    None, "pair", 42,  # a pair entry that is not an object
+    {"a": "m1", "pinned": "yes", "routes": []},  # truthy non-object pin
+    {"a": "m1", "b": "m2", "pinned": {"a_ip": "x", "b_ip": "y"}, "routes": 9},
+    {"a": "m1", "b": "m2", "pinned": {"a_ip": "x", "b_ip": "y"}, "routes": None},
+    {"a": "m1", "b": "m2", "pinned": {"a_ip": "x", "b_ip": "y"}, "routes": [9]},
+    {"pinned": {"a_ip": "x", "b_ip": "y"}, "routes": [
+        {"a_ip": "x", "b_ip": "y", "media": "wired"}]},  # route matched, no a/b
+])
+def test_topology_links_skips_a_malformed_pair_without_a_traceback(pair):
+    links = {"pairs": [pair,
+                       {"a": "ok", "b": "ok2", "pinned": {"a_ip": "p", "b_ip": "q"},
+                        "routes": [{"a_ip": "p", "b_ip": "q", "media": "wired",
+                                    "gbps_a2b": 1.0, "gbps_b2a": 1.0}]}]}
+    assert hub.topology_links(links) == [
+        {"a": "ok", "b": "ok2", "media": "wired", "gbps_a2b": 1.0, "gbps_b2a": 1.0}]
+
+
+def test_topology_endpoint_survives_a_stale_links_json(monkeypatch):
+    monkeypatch.setattr(hub.probe, "load_links",
+                        lambda: {"pairs": [{"pinned": {"a_ip": "x", "b_ip": "y"}}]})
+    handler = request(b"", path="/v1/topology")
+    handler.do_GET()
+    code, topo = handler._json.call_args.args
+    assert code == 200
+    assert topo["links"] == []
+
+
 def test_topology_endpoint_joins_heartbeat_nodes_and_pinned_links(monkeypatch):
     monkeypatch.setattr(hub.probe, "load_links", lambda: LINKS)
     monkeypatch.setattr(hub.socket, "gethostname", lambda: "m1.local")
