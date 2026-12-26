@@ -107,8 +107,17 @@ def _from_raw_mv(mv, shape, dtype, template):
         mx = _mx_module()
         if len(mv) == 0:
             return mx.zeros(shape, dtype=dtype)
-        # mx.array(mv, uint8) copies mv eagerly into MLX storage before return,
-        # so the caller's MR rx slot is immediately safe to reuse without a GPU flush.
+        # Construct common fp32 activations directly with their final shape.
+        # Casting the Python buffer is metadata-only; mx.array still eagerly
+        # copies it before the receive slot can be reused. Avoid leaving
+        # view/reshape nodes for the next layer to schedule and evaluate.
+        if dtype == mx.float32:
+            try:
+                typed = mv.cast("f", shape=shape)
+            except (TypeError, ValueError):
+                pass  # e.g. more dimensions than Python's buffer permits
+            else:
+                return mx.array(typed, dtype=dtype)
         return mx.array(mv, dtype=mx.uint8).view(dtype).reshape(shape)
     return bytearray(mv)
 
