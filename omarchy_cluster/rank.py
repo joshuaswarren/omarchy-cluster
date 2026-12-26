@@ -99,6 +99,28 @@ def _host_recv():
         dist.recv_like, dist.all_gather, dist.send = dist_recv, dist_gather, dist_send
 
 
+def _score_q6_panels(model, x, tokens, cache, want_nll, exchange, mx):
+    """Qwen3's stock row-wise norm and tied/untied head, before full logits exist."""
+    from .q6_score import gather_project
+
+    inner = model.model
+    consume = None
+    if want_nll:
+        head = inner.embed_tokens.as_linear if model.args.tie_word_embeddings else model.lm_head
+        targets = mx.array(tokens[1:])
+
+        def consume(hidden, start):
+            stop = min(start + hidden.shape[1], targets.shape[0])
+            if stop == start:
+                return None  # no next-token target for the last prompt row
+            lp = head(inner.norm(hidden[:, :stop - start]))[0].astype(mx.float32)
+            picked = mx.take_along_axis(lp, targets[start:stop, None], axis=-1)[:, 0]
+            return mx.logsumexp(lp, axis=-1) - picked
+
+    return inner(x, cache=cache,
+                 score_finish=lambda h: gather_project(h, mx, exchange, consume))
+
+
 def _score_forward(model, tokens, want_nll):
     """One full forward over `tokens` on every rank (the ring collectives stay in lockstep). Rank 0 (want_nll) returns the
     per-token negative log-likelihood of tokens[1:] given the prefix, in nats. The other ranks run the layers and the ring
@@ -107,9 +129,19 @@ def _score_forward(model, tokens, want_nll):
     the 6-bit matmul alone at 48 rows runs, so the cause is not found."""
     import mlx.core as mx
     from mlx_lm.models.cache import make_prompt_cache
+    from .q6_score import PANEL_ROWS
+    from .wire import wire_dtype
+
     cache = make_prompt_cache(model)
     x = mx.array(tokens)[None]
+    exchange = getattr(mx.distributed, "_omarchy_q6_score_exchange", None)
     with _host_recv():
+        if (exchange is not None and wire_dtype() == "q6" and len(tokens) > PANEL_ROWS
+                and getattr(model, "model_type", None) == "qwen3"
+                and getattr(model.model, "_omarchy_score_panels", False)
+                and not getattr(mx.distributed, "_omarchy_bcast", False)):
+            pieces = _score_q6_panels(model, x, tokens, cache, want_nll, exchange, mx)
+            return mx.concatenate(pieces).tolist() if want_nll else None
         if not want_nll:
             mx.eval(model.model(x, cache=cache))
             return None
