@@ -21,7 +21,7 @@ import os
 import re
 import struct
 
-from . import models, probe
+from . import ling33, models, probe
 
 BYTES_PER_KV_ELEMENT = 2  # KV stays fp16/bf16 even for 4-bit weights
 DEFAULT_CTX_TOKENS = 2048
@@ -35,6 +35,20 @@ def find_model_path(model_ref):
         return expanded
     base = os.path.join(models.cache_dir(), "models--" + model_ref.replace("/", "--"))
     return models.pick_snapshot(base) if os.path.isdir(base) else None
+
+
+def ling_placement_only(model_ref):
+    """Identify the known release or a cached export before `serve` can stop an existing run."""
+    if model_ref.casefold() == ling33.RELEASE.casefold():
+        return True
+    path = find_model_path(model_ref)
+    if path:
+        try:
+            with open(os.path.join(path, "config.json")) as f:
+                return ling33.recognizes(json.load(f))
+        except (OSError, ValueError):
+            pass  # normal model resolution diagnoses missing config or an unknown remote ref
+    return False
 
 
 def attention_pattern(tc):
@@ -182,6 +196,13 @@ def _info(ref, path, cfg, weights):
         "kv_window": window_pattern(tc)[1],
         "weights_bytes": weights,
     }
+    hybrid = ling33.metadata(cfg, weights)
+    if hybrid is not None:
+        # Ling's binary schedule is not a Qwen-style attention interval. The CUDA FP8 release
+        # is not an MLX stream-experts checkpoint: never route it into the generic streamer.
+        info.update(ling33=hybrid, kv_pattern=hybrid["csa_pattern"],
+                    kv_layers=sum(hybrid["csa_pattern"]), stream=False)
+        return info
     mla_rank, rope_dim = int(tc.get("kv_lora_rank") or 0), int(tc.get("qk_rope_head_dim") or 0)
     model_type = tc.get("model_type", cfg.get("model_type"))
     if mla_rank and rope_dim and model_type in _LATENT_KV_MODEL_TYPES:
@@ -229,6 +250,13 @@ def model_info(model_ref):
             index = json.load(f)
     except (OSError, ValueError):
         pass
+    if ling33.recognizes(cfg):
+        # A local cache with only some shards must not make the full model appear smaller.
+        indexed_total = (index or {}).get("metadata", {}).get("total_size")
+        if isinstance(indexed_total, int):
+            weights = max(weights, indexed_total)
+        if not weights:
+            return None
     return _with_map(_info(model_ref, path, cfg, weights), index)
 
 
@@ -337,6 +365,8 @@ def model_info_or_hub(model_ref, fetch=_hub_fetch):
         return None
     if not weights or min(info["layers"], info["hidden"], info["kv_heads"], info["head_dim"]) <= 0:
         return None
+    if info.get("ling33"):
+        return info  # placement-only: the shard-name index isn't used to allocate or download files
     try:  # only names the shards: a model with one file has no index, and placing does not need it
         return _with_map(info, json.loads(fetch("%s/%s/resolve/main/model.safetensors.index.json" % (HUB, model_ref))))
     except (OSError, ValueError, KeyError, TypeError):
@@ -359,6 +389,8 @@ def _kv_per_layer_bytes(info):
 
 def kv_bytes_per_token(info):
     """Per-token KV bytes of the whole model: only the attention layers grow a cache."""
+    if info.get("ling33"):
+        return info["kv_layers"] * ling33.reference_bytes_per_token(info["ling33"])
     per_layer = _kv_per_layer_bytes(info)
     if per_layer is not None:
         pattern = info.get("kv_pattern") or [True] * len(per_layer)
@@ -381,6 +413,10 @@ def _kv_bytes(info, n, ctx_tokens):
     A pipeline stage owns contiguous layers, and in a hybrid model their attention layers are not spread evenly,
     so the KV of n layers is charged for the n contiguous layers that hold the most cached tokens. A sliding-window
     layer holds at most its window (mlx-lm's RotatingKVCache), a full-attention layer the whole context."""
+    if info.get("ling33"):
+        # Legacy capacity callers get the worst contiguous Ling slice, including fixed KDA residency.
+        charges = (ling33.stage_memory(info, i, i + n, ctx_tokens) for i in range(info["layers"] - n + 1))
+        return max(r["total_bytes"] - r["weights_bytes"] for r in charges)
     layers = max(info["layers"], 1)
     pattern = info.get("kv_pattern")
     if not (pattern and len(pattern) == info["layers"]):
@@ -692,11 +728,18 @@ def stage_sets(ranks, caps, no_decode, n_stages):
             yield [n for n in reversed(combo) if n != tail] + [tail]
 
 
-def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(), max_stages=None, _disk=True):
+def plan_placement(nodes, links, info, ctx_tokens=DEFAULT_CTX_TOKENS, no_decode=(), max_stages=None, _disk=True, *,
+                   tp=1, sequences=1, prefix_snapshots=0, index_cache="reference"):
     """nodes: {name: facts}; links: links dict. Returns the plan dict. A node's layers are capped by its free memory and
     by the free space of its model volume (issue 81)."""
     if not _valid_context(ctx_tokens):
         return {"mode": "none", "reason": _CONTEXT_ERROR}
+    if info.get("ling33"):
+        return ling33.plan(nodes, links, info, ctx_tokens, no_decode=no_decode, max_stages=max_stages,
+                          tp=tp, sequences=sequences, prefix_snapshots=prefix_snapshots,
+                          index_cache=index_cache, check_disk=_disk)
+    if (tp, sequences, prefix_snapshots, index_cache) != (1, 1, 0, "reference"):
+        return {"mode": "none", "reason": "TP and per-sequence cache options require a Ling-3.3 placement profile"}
 
     def cap(n):
         memory = max_layers(nodes[n]["memory_free_bytes"], info, ctx_tokens)
@@ -948,6 +991,8 @@ def _plan_stream_ranks(nodes, links, info, ctx_tokens, no_decode, names, *, exac
 def plan_table(plan):
     if plan["mode"] == "none":
         return "NO PLAN: %s" % plan.get("reason")
+    if plan["mode"] == "ling-placement":
+        return ling33.table(plan)
     kv_layers = plan.get("kv_layers", plan["layers"])
     held = "" if kv_layers == plan["layers"] else ", %d with KV" % kv_layers
     lines = ["whole on %s" % plan["stages"][0]["node"] if len(plan["stages"]) == 1
