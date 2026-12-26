@@ -42,12 +42,12 @@ def test_slab_ladder_next_power_of_two():
         slab_size_for(1 << 30)  # beyond the ladder's 256 MiB top rung
 
 
-def test_slab_prime_registers_each_rung_once():
+def test_slab_prime_registers_the_whole_ladder_once():
     shim = FakeShim(); shim.open()
     slab = MrSlab(shim, per_rung=2).prime()
-    # 9 rungs x 2 slabs = 18 registrations, paid once at prime
-    assert shim.calls.count("register") == 18
-    assert slab.stats["registrations"] == 18
+    # All rungs share a single registered arena.
+    assert shim.calls.count("register") == 1
+    assert slab.stats["registrations"] == 1
 
 
 def test_lease_answers_register_from_the_slab():
@@ -220,8 +220,8 @@ def test_connect_failure_returns_lease_for_next_acquire():
 def test_registration_bench_arms_and_reuses_links():
     result = registration_bench(["24"])
     assert result["one_shot_registrations"] == 24
-    assert result["pooled_registrations"] == 18
-    assert result["registrations_saved"] == 6
+    assert result["pooled_registrations"] == 1
+    assert result["registrations_saved"] == 23
     assert result["fresh_links"] == 1
     assert result["reused_links"] == 23
     assert result["slab_register_hits"] == 1
@@ -237,9 +237,9 @@ def test_pooled_registration_savings_counts_the_win():
     pool.release(links[0], info)
     pool.acquire(info)                                   # a pooled reuse
     saved = pooled_registration_savings(pool, 100, shim)
-    # the shim's log is the truth: prime (36) is all the registration there was
-    assert saved == 100 - shim.calls.count("register") == 64
-    assert pooled_registration_savings(pool, 100) == 64
+    # The shim's single arena registration is all the registration there was.
+    assert saved == 100 - shim.calls.count("register") == 99
+    assert pooled_registration_savings(pool, 100) == 99
     assert pooled_registration_savings(pool, 0, shim) == 0
 
 
@@ -262,6 +262,29 @@ def test_prime_registers_the_arena_once_and_windows_are_disjoint():
     assert a.vaddr() == shim.vaddr() + a._offset
     a.buffer_view(0, 4)[0:2] = b"\x22\x22"
     assert shim.wire[a._offset:a._offset + 2] == b"\x22\x22"  # the view is carved at the offset
+
+
+def test_lease_write_uses_peer_relative_destination_and_local_arena_source():
+    shim = FakeShim(wire=bytearray(64))
+    peer = FakeShim(wire=bytearray(16))
+    shim.peer = peer
+    shim.qp_state = "RTS"
+    lease = SlabLease(shim, size=16, pool=None, slab_index=1, offset=24)
+    lease.write_local(2, b"kv")
+
+    lease.post_write_to(dst_off=7, src_off=2, n=2)
+
+    assert shim.calls[-1] == ("post_write", 7, 26, 2)
+    assert peer.wire == bytes(7) + b"kv" + bytes(7)
+
+
+def test_clear_tail_touches_only_the_selected_lease():
+    shim = FakeShim(wire=bytearray(b"\x5a" * 64))
+    lease = SlabLease(shim, size=16, pool=None, slab_index=1, offset=24)
+
+    lease.clear_tail(5)
+
+    assert shim.wire == b"\x5a" * 35 + bytes(5) + b"\x5a" * 24
 
 
 def test_links_over_a_leased_slab_arm_and_connect():

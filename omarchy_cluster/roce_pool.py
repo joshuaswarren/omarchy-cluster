@@ -73,9 +73,8 @@ class SlabLease:
     def __getattr__(self, name):
         return getattr(self._shim, name)
 
-    # The lease owns a disjoint window of the one registered MR, so every
-    # wire-accessing call is translated by the slot offset; rkey forwards
-    # (one MR, one key, the direction the shim ABI is documented for).
+    # Local accesses are translated into this lease's window of the shared MR.
+    # The peer advertises its own base address, independent of our window.
     def _bound(self, off, n):
         if off < 0 or n < 0 or off + n > self.size:
             raise ValueError("lease access [%d:%d] outside its %d-byte slab"
@@ -100,16 +99,16 @@ class SlabLease:
         self._shim.write_local(off, data)
 
     def clear_tail(self, tail_len):
-        self._bound(self.size - tail_len, tail_len)
-        self._shim.clear_tail(tail_len)
+        off, n = self._bound(self.size - tail_len, tail_len)
+        self._shim.write_local(off, bytes(n))
 
     def post_write(self, off, n):
         self.post_write_to(off, off, n)
 
     def post_write_to(self, dst_off, src_off, n):
-        dst, n = self._bound(dst_off, n)
-        src, _ = self._bound(src_off, n)
-        self._shim.post_write_to(dst, src, n)
+        self._bound(dst_off, n)  # bounds of the negotiated same-size peer window
+        src, n = self._bound(src_off, n)
+        self._shim.post_write_to(dst_off, src, n)
 
     # The register-shaped surface RoceLink's ctor calls: already satisfied.
     def register(self, size):
