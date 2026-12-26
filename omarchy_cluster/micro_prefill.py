@@ -64,9 +64,11 @@ def serve_pair(primary, take_join):
 def _new_detokenizer(tokenizer):
     """Return a fresh, isolated detokenizer for one generation.
 
-    mlx-lm's TokenizerWrapper.detokenizer returns one shared stateful instance;
-    interleaved primary/join jobs in serve_pair would otherwise mix tokens and
-    finalize() across responses, and sequential jobs would carry stale state.
+    Defensive copy: a wrapper that caches or shares its detokenizer cannot
+    cross-talk between interleaved serve_pair jobs or carry stale state
+    between sequential ones. mlx-lm's TokenizerWrapper.detokenizer already
+    yields a new instance per access (0.31.3) or a copy+reset (0.32.2), but
+    the property's contract is a stateful instance, not a fresh one.
     """
     src = tokenizer.detokenizer
     try:

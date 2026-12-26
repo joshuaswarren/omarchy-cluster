@@ -259,8 +259,8 @@ def test_worker_only_joins_eligible_head_and_keeps_deferred_fifo(monkeypatch, co
 
 
 class _SharedStatefulDetokenizer:
-    """Models mlx-lm's singleton TokenizerWrapper.detokenizer with stateful token/offset
-    tracking; supports both rebinding reset() and in-place clear() reset()."""
+    """A shared stateful detokenizer - the wrapper pattern _new_detokenizer
+    defends against; supports both rebinding reset() and in-place clear()."""
 
     def __init__(self, *, clear_in_place=False):
         self._clear_in_place = clear_in_place
@@ -308,7 +308,7 @@ class _SharedTokenizer:
 @pytest.mark.parametrize("clear_in_place", [False, True])
 def test_interleaved_serve_pair_isolates_shared_tokenizer_detokenizer(clear_in_place):
     """Two interleaved generate() jobs sharing one TokenizerWrapper must not cross-talk
-    through its singleton detokenizer or wipe each other's buffers on reset()."""
+    through a shared detokenizer or wipe each other's buffers on reset()."""
     adapter, _, _, _ = fake_backend(8)
     tok = _SharedTokenizer(clear_in_place=clear_in_place)
     # Seed stale state on the shared detokenizer as if a previous request left it dirty.
@@ -351,7 +351,7 @@ def test_interleaved_serve_pair_isolates_shared_tokenizer_detokenizer(clear_in_p
 
 def test_sequential_generate_resets_dirty_shared_detokenizer_even_on_immediate_eos():
     """A request that hits EOS on its first token must not emit leftover bytes from an
-    earlier request on the same shared detokenizer."""
+    earlier request on a shared detokenizer."""
     adapter, _, _, _ = fake_backend(8)
     tok = _SharedTokenizer()
     tok.detokenizer.add_token(42)
