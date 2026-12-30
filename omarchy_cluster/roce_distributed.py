@@ -1096,7 +1096,10 @@ class PipelineGroup:
             below._recv_into(out[end:])
         if r > 0:
             above, above_peer = self._hop(r - 1)
-            above.send(mv if r == size - 1 else out[start:], above_peer)
+            # A strided leaf view can't go to sendall raw; stage it in `out`.
+            if r == size - 1 and not mv.c_contiguous:
+                out[start:end] = mv
+            above.send(mv if r == size - 1 and mv.c_contiguous else out[start:], above_peer)
             # send() has consumed the suffix, so the broadcast can now
             # overwrite it in place. The result never aliases hop staging.
             above._recv_into(out)
