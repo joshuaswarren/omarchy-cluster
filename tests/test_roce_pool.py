@@ -4,6 +4,7 @@ pooling (a restarted peer never gets a stale QP), and stale eviction.
 Hardware-free over FakeShim; CI's CPU suite runs them."""
 import os
 import sys
+import threading
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -291,8 +292,43 @@ def test_links_over_a_leased_slab_arm_and_connect():
     shim = FakeShim(); shim.open()
     slab = MrSlab(shim, per_rung=2).prime()
     lease = slab.lease(1 << 20)
-    link = RoceLink(lease, "send", buf_len=lease.size)  # the ctor registers via the lease
+    link = RoceLink(lease, "sender", buf_len=lease.size)  # the ctor registers via the lease
     before = shim.calls.count("register")
     assert link.shim is lease          # RoceLink holds the lease surface
     assert shim.calls.count("register") == before  # the slab absorbed it
     lease.release()
+
+
+def _wire_pair():
+    """A FakeShim sender/receiver pair whose WRITEs land on the shared wire."""
+    tx = FakeShim(qp=1); rx = FakeShim(qp=2)
+    tx.open(); rx.open()
+    tx.peer = rx; rx.peer = tx
+    return tx, rx
+
+
+def test_acquire_default_role_streams_as_sender(tmp_path):
+    """The pool's default role arms a working sender: a link taken through
+    acquire() without a role streams a file, not RoceUnavailable."""
+    tx, rx = _wire_pair()
+    pool = ConnectionPool(lambda: tx)
+    rx_link = RoceLink(rx, "receiver")
+    link = pool.acquire(rx_link.info)
+    assert link.role == "sender"
+    rx_link.connect(link.info)
+    src = tmp_path / "in.bin"
+    payload = os.urandom((3 << 20) // 2)
+    src.write_bytes(payload)
+    dst = tmp_path / "out.bin"
+    rx_th = threading.Thread(target=rx_link.recv_file, args=(str(dst), 30.0))
+    rx_th.start()
+    link.send_file(str(src), rx_link.info)
+    rx_th.join(30.0)
+    assert not rx_th.is_alive()
+    assert dst.read_bytes() == payload
+
+
+def test_rocelink_rejects_an_unknown_role():
+    shim = FakeShim(); shim.open()
+    with pytest.raises(ValueError):
+        RoceLink(shim, "send")

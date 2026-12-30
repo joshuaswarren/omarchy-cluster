@@ -135,7 +135,7 @@ class MrSlab:
     silently registering a new MR (that would reintroduce the tax).
     """
 
-    def __init__(self, shim, per_rung=2, ladder=(SLAB_MIN_BYTES,) * 0 or None):
+    def __init__(self, shim, per_rung=2):
         self.shim = shim
         self.per_rung = per_rung
         self._lock = threading.Lock()
@@ -203,7 +203,7 @@ class ConnectionPool:
         self.max_links = max_links
         self.ring = ring
         self._idle = {}       # peer_key -> [RoceLink, ...]
-        self._live = {}       # peer_key -> count of handed-out links
+        self._live = {}       # peer_key -> armed links not yet retired
         self._leases = {}     # id(link) -> SlabLease handed to the ctor
         self._lock = threading.Lock()
         self.stats = {"reuses": 0, "fresh": 0, "evicted_stale": 0}
@@ -215,7 +215,7 @@ class ConnectionPool:
         return (record["gid"], int(record["qp_num"]), int(record["psn"]),
                 int(record["rkey"]), int(record["vaddr"]), int(record["buf_len"]))
 
-    def acquire(self, peer_info, *, role="send", buf_len=1 << 20):
+    def acquire(self, peer_info, *, role="sender", buf_len=1 << 20):
         """An armed link for `peer_info` (a RoceLink info dict): pooled when
         the identity matches, else armed fresh and connected."""
         key = self.peer_key(peer_info)
@@ -248,10 +248,11 @@ class ConnectionPool:
         key = self.peer_key(record)
         with self._lock:
             bucket = self._idle.setdefault(key, [])
-            if len(bucket) < self.max_links:
+            if link.connected and len(bucket) < self.max_links:
                 bucket.append(link)
                 return
             lease = self._leases.pop(id(link), None)
+            self._live[key] = self._live.get(key, 0) - 1
         self._retire(link, lease)
 
     @staticmethod
@@ -273,8 +274,10 @@ class ConnectionPool:
         retired = []
         with self._lock:
             for key in self._idle.keys() - live:
-                for link in self._idle.pop(key):
+                gone = self._idle.pop(key)
+                for link in gone:
                     retired.append((link, self._leases.pop(id(link), None)))
+                self._live[key] = self._live.get(key, 0) - len(gone)
             self.stats["evicted_stale"] += len(retired)
         for link, lease in retired:
             self._retire(link, lease)
