@@ -61,6 +61,28 @@ def test_model_subset_runs_only_that_model(tmp_path) -> None:
     assert not (tmp_path / "llama8b").exists()
 
 
+def test_digest_drift_across_runs_surfaces_in_errors(tmp_path, monkeypatch) -> None:
+    real_run = exo_pair.run_exo_pair
+    seen_llama = {"n": 0}
+
+    def drifting(**kwargs):
+        record, details = real_run(**kwargs)
+        if kwargs.get("model_key") == "Llama-3.1-8B-Q4":
+            seen_llama["n"] += 1
+            if seen_llama["n"] > 1:
+                record = dict(
+                    record,
+                    metrics=dict(record["metrics"], token_digest="f" * 16),
+                )
+        return record, details
+
+    monkeypatch.setattr(exo_pair, "run_exo_pair", drifting)
+    rc, matrix = _run_dry(tmp_path, "--repeats", "1", "--models", "Llama-3.1-8B-Q4")
+    assert rc == 1
+    assert matrix["models"]["llama8b"]["digests_identical"] is False
+    assert matrix["errors"] == ["token_digest differs across cold/warm runs"]
+
+
 def test_expected_digest_arg_validation() -> None:
     with pytest.raises(SystemExit):
         baseline_matrix._parse_expect_digests(["Llama-3.1-8B-Q4=nothex"])

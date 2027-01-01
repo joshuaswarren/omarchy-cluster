@@ -127,6 +127,10 @@ def run_model_matrix(
 
     cold = _summarize(runs[0][1])
     warm = [_summarize(record) for _, record in runs[1:]]
+    digests_identical = len({r["metrics"]["token_digest"] for _, r in runs}) == 1
+    errors = {e for _, r in runs for e in r["metrics"]["errors"]}
+    if not digests_identical:
+        errors.add("token_digest differs across cold/warm runs")
     block = {
         "model": runs[0][1]["model"]["id"],
         "cold": cold,
@@ -135,8 +139,8 @@ def run_model_matrix(
             key: statistics.median(row[key] for row in warm) if warm else None
             for key in _NUMERIC_SUMMARY_KEYS
         },
-        "digests_identical": len({r["metrics"]["token_digest"] for _, r in runs}) == 1,
-        "errors": sorted({e for _, r in runs for e in r["metrics"]["errors"]}),
+        "digests_identical": digests_identical,
+        "errors": sorted(errors),
     }
     return block
 
