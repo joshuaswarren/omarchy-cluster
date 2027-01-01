@@ -24,7 +24,7 @@ import socket
 import threading
 import time
 
-from . import roce_bench, roce_transport
+from . import roce_bench, roce_ring, roce_transport
 
 
 class DistributedStats:
@@ -194,7 +194,7 @@ class TensorDistributedGroup:
 
     def __init__(self, channel, rank, transport_name="rocev2",
                  max_bytes=None, timeout_s=30.0, native=True, wire_bf16=False,
-                 peer_bcast=False, q6_score_overlap=False):
+                 peer_bcast=False, q6_score_overlap=False, extra_channels=()):
         if rank not in (0, 1):
             raise ValueError("2-node TensorDistributedGroup expects rank 0 or 1")
         self._channel = channel
@@ -218,6 +218,9 @@ class TensorDistributedGroup:
         self._is_roce = isinstance(channel, roce_transport.RoceTensorChannel)
         self._max_bytes = int(
             max_bytes or getattr(channel, "max_bytes", 16 << 20))
+        self._collective_wires = (
+            roce_ring.CollectiveWires((channel, *extra_channels), self._max_bytes)
+            if extra_channels else None)
         self._timeout_s = float(timeout_s)
         self._lock = threading.Lock()
         self._closed = False
@@ -379,14 +382,14 @@ class TensorDistributedGroup:
             out_mv[off:off + cnt] = v
         return out_mv
 
-    def _exchange_bytes(self, mv):
+    def _exchange_bytes(self, mv, out_mv=None):
         n = len(mv)
         if not self._is_roce:
             if n == 0:
                 self._channel.exchange_tensor_into(b"", bytearray())
                 return memoryview(b"")
-            buf = self._rx_buf(n)
-            out_mv = memoryview(buf)
+            if out_mv is None:
+                out_mv = memoryview(self._rx_buf(n))
             if self._tcp_unchunked:
                 # One full-duplex exchange: per-chunk exchanges added a
                 # join barrier per max_bytes slice on top of the wire time.
@@ -403,10 +406,14 @@ class TensorDistributedGroup:
             return memoryview(b"")
         step = self._max_bytes
         if n <= step:
-            return self._channel.exchange_tensor(
+            rx = self._channel.exchange_tensor(
                 mv, timeout_s=self._timeout_s, copy=False)
-        buf = self._rx_buf(n)
-        out_mv = memoryview(buf)
+            if out_mv is None:
+                return rx
+            out_mv[:] = rx
+            return out_mv
+        if out_mv is None:
+            out_mv = memoryview(self._rx_buf(n))
         for off in range(0, n, step):
             cnt = min(step, n - off)
             v = self._channel.exchange_tensor(
@@ -414,6 +421,14 @@ class TensorDistributedGroup:
             out_mv[off:off + cnt] = v
         return out_mv
 
+    def _gather_peer(self, src, dst=None):
+        if (self._collective_wires is None or
+                2 * len(src) < roce_ring.RING_MULTI_WIRE_MIN_BYTES):
+            return self._exchange_bytes(src, dst)
+        if dst is None:
+            dst = memoryview(self._rx_buf(len(src)))
+        self._collective_wires.exchange_into(src, dst, self._timeout_s)
+        return dst
     def _ensure_open(self):
         if self._closed:
             raise roce_transport.RoceUnavailable("distributed group is closed")
@@ -484,74 +499,87 @@ class TensorDistributedGroup:
         return out
 
     def _gather_raw_into(self, src, dst):
-        """Gather two packed byte panels into an owned, rank-major slot."""
-        nbytes = len(src)
+        """Gather into an owned rank-major slot; None means self is in place."""
+        dst = memoryview(dst)
+        nbytes = len(dst) // 2 if src is None else len(src)
         start = self._rank * nbytes
+        own = dst[start:start + nbytes]
         other = self._peer() * nbytes
-        dst[start:start + nbytes] = src
-        with self._lock:
-            self._ensure_open()
-            self._sync_native_before_py_locked()
-            t0 = time.perf_counter()
-            dst[other:other + nbytes] = self._exchange_bytes(src)
-            self._sync_native_after_py_locked()
-            self.stats.comm_us += (time.perf_counter() - t0) * 1e6
-            self.stats.all_gathers += 1
-            self.stats.bytes_sent += nbytes
-            self.stats.bytes_recv += nbytes
+        self._gather(src if src is not None else own, dst[other:other + nbytes])
+        if src is not None:
+            own[:] = src
 
     def all_gather(self, x, group=None, stream=None):
         mv, nbytes, shape, dtype, _keep = _to_raw_mv(x)
+        if not _is_mx_array(x):
+            out = bytearray(2 * nbytes)
+            self._gather_raw_into(mv, out)
+            return out
+        peer = self._gather(
+            mv, materialize=lambda rx: _from_raw_mv(rx, shape, dtype, x))
+        return _concat_rank_order(x, peer, self._rank)
+
+    def _gather(self, mv, dst=None, materialize=None):
+        nbytes = len(mv)
         with self._lock:
             self._ensure_open()
             self._sync_native_before_py_locked()
             t0 = time.perf_counter()
-            rx_mv = self._exchange_bytes(mv)
+            rx_mv = self._gather_peer(mv, dst)
             self._sync_native_after_py_locked()
-            peer = _from_raw_mv(rx_mv, shape, dtype, x)
+            out = materialize(rx_mv) if materialize is not None else None
             self.stats.comm_us += (time.perf_counter() - t0) * 1e6
             self.stats.all_gathers += 1
             self.stats.bytes_sent += nbytes
             self.stats.bytes_recv += nbytes
-        return _concat_rank_order(x, peer, self._rank)
+            return out
+
+    def _use_collective_wires(self, nbytes, elem_bytes):
+        return (self._collective_wires is not None and elem_bytes and
+                self._max_bytes >= elem_bytes and
+                nbytes >= roce_ring.RING_MULTI_WIRE_MIN_BYTES and
+                nbytes % (2 * elem_bytes) == 0)
+
+    def _can_sum_native(self, x, stream, elem_bytes):
+        if self._native is None or not _is_mx_array(x) or not elem_bytes:
+            return False
+        nbytes = int(x.nbytes)
+        direct_thr = min(roce_transport.ALLREDUCE_DIRECT_THRESHOLD, self._max_bytes)
+        return ((stream is None or stream != _mx_module().cpu) and
+                nbytes >= elem_bytes and
+                not self._use_collective_wires(nbytes, elem_bytes) and
+                (nbytes <= direct_thr or nbytes % (2 * elem_bytes) == 0))
+
+    def _sum_in_place(self, mv, kind, elem_bytes):
+        if self._use_collective_wires(len(mv), elem_bytes):
+            self._collective_wires.all_reduce(
+                mv, self._rank, kind, elem_bytes, self._timeout_s)
+            return
+        ar_fn = getattr(self._channel, "ring_allreduce_" + kind)
+        direct_thr = min(roce_transport.ALLREDUCE_DIRECT_THRESHOLD, self._max_bytes)
+        step = 2 * (self._max_bytes // elem_bytes) * elem_bytes
+        kwargs = {"timeout_s": self._timeout_s} if self._is_roce else {}
+        for off in range(0, len(mv), step):
+            ar_fn(mv[off:off + step], rank=self._rank,
+                  direct_threshold=direct_thr, **kwargs)
 
     def all_sum(self, x, group=None, stream=None):
-        if self._native is not None and _is_mx_array(x):
-            mx = _mx_module()
-            if stream is None or stream != mx.cpu:
-                dt_name, elem_bytes = _allreduce_dtype(x)
-                nbytes = int(x.nbytes)
-                direct_thr = min(roce_transport.ALLREDUCE_DIRECT_THRESHOLD,
-                                 self._max_bytes)
-                if (dt_name is not None and nbytes >= elem_bytes and
-                        (nbytes <= direct_thr or
-                         nbytes % (2 * elem_bytes) == 0)):
-                    with self._lock:
-                        self._ensure_open()
-                        self._native_dirty = True
-                        return self._native.all_sum(x)
-        mv, nbytes, shape, dtype, _keep = _to_raw_mv(x)
         dt_name, elem_bytes = _allreduce_dtype(x)
+        if self._can_sum_native(x, stream, elem_bytes):
+            with self._lock:
+                self._ensure_open()
+                self._native_dirty = True
+                return self._native.all_sum(x)
+        mv, nbytes, shape, dtype, _keep = _to_raw_mv(x)
         min_step = 2 * elem_bytes
-        max_chunk = ((2 * self._max_bytes) // min_step) * min_step if min_step else 0
         with self._lock:
             self._ensure_open()
             self._sync_native_before_py_locked()
             t0 = time.perf_counter()
-            if (dt_name is not None and nbytes >= min_step and
-                    nbytes % min_step == 0 and max_chunk >= min_step):
-                buf = bytearray(mv)
-                bmv = memoryview(buf)
-                ar_fn = getattr(self._channel, "ring_allreduce_" + dt_name)
-                direct_thr = min(roce_transport.ALLREDUCE_DIRECT_THRESHOLD,
-                                 self._max_bytes)
-                for off in range(0, nbytes, max_chunk):
-                    sub = bmv[off:off + max_chunk]
-                    if self._is_roce:
-                        ar_fn(sub, rank=self._rank, timeout_s=self._timeout_s,
-                              direct_threshold=direct_thr)
-                    else:
-                        ar_fn(sub, rank=self._rank, direct_threshold=direct_thr)
+            if (min_step and nbytes >= min_step and
+                    nbytes % min_step == 0 and self._max_bytes >= elem_bytes):
+                bmv = memoryview(bytearray(mv))
+                self._sum_in_place(bmv, dt_name, elem_bytes)
                 out = _from_raw_mv(bmv, shape, dtype, x)
             else:
                 rx_mv = self._exchange_bytes(mv)
@@ -576,6 +604,8 @@ class TensorDistributedGroup:
                     pass
                 self._native = None
             if self._is_roce:
+                if self._collective_wires is not None:
+                    self._collective_wires.close()
                 self._channel.close()
             else:
                 sock = getattr(self._channel, "sock", None)
@@ -789,6 +819,49 @@ def _check_transport(transport, max_bytes):
         raise ValueError("max_bytes must be positive")
 
 
+def _open_collective_channels(loader, max_bytes, path_mtu, gid_index, local_ip):
+    """Open distinct QPs, keeping the base QP if an optional one fails."""
+    try:
+        count = int(os.environ.get("OMARCHY_ROCE_COLLECTIVE_WIRES", "1"))
+    except ValueError:
+        count = 1
+    channels = []
+    reason = None
+    for _ in range(max(1, min(count, roce_transport.RING_MAX_WIRES))):
+        try:
+            shim = loader()
+            if shim is None or any(ch.shim is shim for ch in channels):
+                reason = "no RoCE shim available"
+                break
+            try:
+                channels.append(roce_transport.RoceTensorChannel(
+                    shim, max_bytes=max_bytes, path_mtu=path_mtu,
+                    gid_index=gid_index, local_ip=local_ip))
+            except BaseException:
+                shim.close()
+                raise
+        except Exception as e:  # noqa: BLE001 - keep any usable QPs
+            reason = str(e) or repr(e)
+            break
+        except BaseException:
+            for channel in channels:
+                channel.close()
+            raise
+    return channels, reason
+
+
+def _connect_extra_qps(channels, peer_infos):
+    count = 0
+    if isinstance(peer_infos, list):
+        for channel, info in zip(channels, peer_infos):
+            try:
+                channel.connect(info)
+            except Exception:  # noqa: BLE001 - negotiate the connected prefix
+                break
+            count += 1
+    return count
+
+
 def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
                    gid_index, local_ip, timeout_s, shim_loader, pipelined,
                    wire_bf16, bcast, hello_wait_s=None):
@@ -847,31 +920,19 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
         sock.close()
         raise
 
-    # Attempt RoCEv2 channel setup on this rank
-    roce_ch = None
-    reason = None  # what went wrong at this end; peer_reason is the other end's
+    channels = []
     try:
-        shim = (shim_loader or roce_transport.load_shim)()
-        if shim is None:
-            reason = "no RoCE shim available"
-        else:
-            try:
-                roce_ch = roce_transport.RoceTensorChannel(
-                    shim, max_bytes=max_bytes, path_mtu=path_mtu,
-                    gid_index=gid_index, local_ip=local_ip)
-            except BaseException:
-                shim.close()
-                raise
-    except Exception as e:  # noqa: BLE001
-        reason = str(e) or repr(e)
-        roce_ch = None
-
-    try:
+        channels, reason = _open_collective_channels(
+            shim_loader or roce_transport.load_shim, max_bytes, path_mtu,
+            gid_index, local_ip)
+        roce_ch = channels[0] if channels else None
+        extra = channels[1:]
         _send_json_line(sock, {
             "mode": transport,
             "rank": rank,
             "roce_ok": roce_ch is not None,
             "info": roce_ch.info if roce_ch is not None else None,
+            "collective_qps": [ch.info for ch in extra],
             "max_bytes": max_bytes,
             "parallel": parallel,
             "pipelined": pipelined,
@@ -889,28 +950,35 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
         peer_reason = peer.get("reason")
 
         if roce_ch is not None and peer.get("roce_ok") and peer.get("info"):
+            reason = None
+            connected = 0
             try:
                 roce_ch.connect(peer["info"])
+                connected = _connect_extra_qps(extra, peer.get("collective_qps"))
             except Exception as e:  # noqa: BLE001
                 reason = str(e) or repr(e)
             _send_json_line(sock, {"connected": reason is None,
-                                   "reason": reason})
+                                   "reason": reason, "collective_qps": connected})
             peer_conn = _recv_json_line(sock)
             if reason is None and peer_conn.get("connected"):
+                peer_count = peer_conn.get("collective_qps", 0)
+                shared = min(connected, max(0, peer_count)) if type(peer_count) is int else 0
+                while len(channels) > 1 + shared:
+                    channels.pop().close()
                 sock.close()
                 return TensorDistributedGroup(
                     roce_ch, rank=rank, transport_name="rocev2",
                     max_bytes=shared_max, timeout_s=timeout_s,
                     wire_bf16=wire_bf16 and bool(peer.get("wire_bf16")),
                     peer_bcast=bcast and bool(peer.get("bcast")),
-                    q6_score_overlap=q6_score_overlap and peer.get("q6_score_overlap") is True)
+                    q6_score_overlap=q6_score_overlap and peer.get("q6_score_overlap") is True,
+                    extra_channels=channels[1:])
             if not peer_conn.get("connected"):
                 peer_reason = peer_conn.get("reason") or "connect failed"
 
         # RoCE could not come up on both ranks
-        if roce_ch is not None:
-            roce_ch.close()
-            roce_ch = None
+        while channels:
+            channels.pop().close()
         why = "local=%s, peer=%s" % (reason or "ready", peer_reason or "ready")
         if transport == "roce":
             sock.close()
@@ -930,8 +998,8 @@ def _negotiate_hop(sock, rank, *, transport, parallel, max_bytes, path_mtu,
             peer_bcast=bcast and bool(peer.get("bcast")),
             q6_score_overlap=q6_score_overlap and peer.get("q6_score_overlap") is True)
     except BaseException:
-        if roce_ch is not None:
-            roce_ch.close()
+        for channel in channels:
+            channel.close()
         try:
             sock.close()
         except OSError:
@@ -1020,15 +1088,18 @@ class PipelineGroup:
         full = bytearray(n * size)
         out = memoryview(full)
         start, end = n * r, n * (r + 1)
-        out[start:end] = mv
         if r < size - 1:
+            out[start:end] = mv
             below, below_peer = self._hop(r + 1)
             # TCP receives straight into the result; RDMA copies each
             # registered slot into its final offset before reusing it.
             below._recv_into(out[end:])
         if r > 0:
             above, above_peer = self._hop(r - 1)
-            above.send(out[start:], above_peer)
+            # A strided leaf view can't go to sendall raw; stage it in `out`.
+            if r == size - 1 and not mv.c_contiguous:
+                out[start:end] = mv
+            above.send(mv if r == size - 1 and mv.c_contiguous else out[start:], above_peer)
             # send() has consumed the suffix, so the broadcast can now
             # overwrite it in place. The result never aliases hop staging.
             above._recv_into(out)

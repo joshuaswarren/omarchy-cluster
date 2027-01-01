@@ -76,6 +76,97 @@ def _connect_pair(transport0="auto", transport1="auto",
     return out0, out1
 
 
+@pytest.mark.parametrize("second_qp", ["ready", "missing", "failed"])
+def test_collective_qps_negotiate_and_keep_exact_wire_order(monkeypatch, second_qp):
+    from concurrent.futures import ThreadPoolExecutor
+    from omarchy_cluster import roce_ring
+
+    threshold = roce_ring.RING_MULTI_WIRE_MIN_BYTES
+    workers = []
+    monkeypatch.setattr(roce_ring, "_prefer_p_core",
+                        lambda: workers.append(threading.get_ident()))
+    monkeypatch.setenv("OMARCHY_ROCE_COLLECTIVE_WIRES", "2")
+    base = _paired_fakeshims()
+    extra = _paired_fakeshims()
+    if second_qp == "failed":
+        def fail(*args):
+            raise roce_transport.RoceUnavailable("second QP failed")
+        monkeypatch.setattr(extra[1], "connect", fail)
+    local = iter((base[0], extra[0]))
+    peer = iter((base[1], extra[1]) if second_qp != "missing" else (base[1],))
+    # Equal registered layouts, different payload limits. Both ranks must
+    # cut at the smaller negotiated limit, not at their own QP's max_bytes.
+    a, b = _connect_pair("roce", "roce", lambda: next(local, None),
+                         lambda: next(peer, None), max_bytes=16384,
+                         max_bytes1=16381)
+    groups = a["g"], b["g"]
+    active = second_qp == "ready"
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            def both(method, args):
+                futures = [pool.submit(getattr(g, method), arg)
+                           for g, arg in zip(groups, args)]
+                return [f.result(timeout=5) for f in futures]
+
+            extra_before = len(extra[0].calls)
+            small = b"x" * (threshold // 2 - 1)
+            assert both("all_gather", (small, small)) == [small * 2] * 2
+            assert len(extra[0].calls) == extra_before
+            assert not workers
+            for size in (len(small) + 1, len(small) + 2):
+                x = (bytes(range(251)) * (size // 251 + 1))[:size]
+                y = x[::-1]
+                assert both("all_gather", (x, y)) == [x + y] * 2
+                assert (len(extra[0].calls) > extra_before) == active
+                extra_before = len(extra[0].calls)
+
+            elems = threshold // 4 + 2  # uneven pair count
+            x = _f32(i % 23 for i in range(elems))
+            y = _f32(i % 13 for i in range(elems))
+            expected = _f32(a + b for a, b in zip(x, y)).tobytes()
+            extra_before = len(extra[0].calls)
+            for _ in range(2):
+                assert both("all_sum", (x, y)) == [expected] * 2
+            assert (len(extra[0].calls) > extra_before) == active
+            assert both("all_gather", (b"a", b"b")) == [b"ab"] * 2
+            assert len(workers) == len(set(workers)) == (4 if active else 0)
+    finally:
+        for g in groups:
+            g.close()
+    assert extra[0].closed
+    if second_qp != "missing":
+        assert extra[1].closed
+
+
+def test_gather_preplaced_panel_is_the_send_source(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    s0, s1 = _paired_fakeshims()
+    a, b = _connect_pair("roce", "roce", lambda: s0, lambda: s1)
+    groups = a["g"], b["g"]
+    panels = b"left" * 32, b"rght" * 32
+    out = [bytearray(panels[0] + bytes(len(panels[1]))),
+           bytearray(bytes(len(panels[0])) + panels[1])]
+    try:
+        for g, buf in zip(groups, out):
+            original = g._channel.exchange_tensor
+
+            def exchange(src, *args, buf=buf, original=original, **kwargs):
+                assert src.obj is buf
+                return original(src, *args, **kwargs)
+
+            monkeypatch.setattr(g._channel, "exchange_tensor", exchange)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(g._gather_raw_into, None, buf)
+                    for g, buf in zip(groups, out)]
+            for job in jobs:
+                job.result(timeout=5)
+        assert out == [b"".join(panels)] * 2
+    finally:
+        for g in groups:
+            g.close()
+
+
 def test_connect_auto_uses_rocev2_and_runs_collectives_including_chunking():
     s0, s1 = _paired_fakeshims()
     out0, out1 = _connect_pair("auto", "auto", lambda: s0, lambda: s1,
@@ -346,7 +437,7 @@ def _run_all(fns):
     return box
 
 
-def test_pipeline_group_mixed_roce_tcp_hops_and_collectives():
+def test_pipeline_group_mixed_roce_tcp_hops_and_collectives(monkeypatch):
     """4 ranks: hop 0-1 has a shim on both ends (RoCE), hops 1-2 and 2-3 do
     not (TCP). Rank 1's loader hands out its shim once: the second probe
     (towards rank 2) finds none, exactly like a host whose single 100GbE
@@ -379,10 +470,22 @@ def test_pipeline_group_mixed_roce_tcp_hops_and_collectives():
     with pytest.raises(ValueError):
         gs[3].recv_like(bytearray(1), 1)
 
-    # all_gather keeps rank order on every rank
-    got = _run_all([lambda r=r: gs[r].all_gather(bytes([65 + r]) * 4)
-                    for r in range(4)])
+    # The leaf sends its input directly; the broadcast fills its output.
+    pieces = [bytes([65 + r]) * 4 for r in range(4)]
+    leaf_hop, _ = gs[-1]._hop(2)
+    original = leaf_hop.send
+    sent = []
+
+    def send(src, *args):
+        sent.append(src.obj)
+        return original(src, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(leaf_hop, "send", send)
+        got = _run_all([lambda r=r: gs[r].all_gather(pieces[r])
+                        for r in range(4)])
     assert [bytes(g) for g in got] == [b"AAAABBBBCCCCDDDD"] * 4
+    assert len(sent) == 1 and sent[0] is pieces[-1]
 
     # all_sum of f32 buffers: identical total everywhere
     got = _run_all([lambda r=r: gs[r].all_sum(_f32([1.0 * (r + 1), 10.0]))

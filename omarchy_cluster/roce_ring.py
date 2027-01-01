@@ -18,11 +18,69 @@ Two primitives:
                            kernel - the wire stays busy while Python
                            handles the previous slice's completion.
 """
+import ctypes
 import os
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 
 from .roce_transport import (RING_MAX_WIRES, RING_PAYLOAD, RING_WINDOW,
                              RoceUnavailable, _spin_pause, whole_file)
+
+
+RING_MULTI_WIRE_MIN_BYTES = 256 * 1024
+
+
+def _prefer_p_core():
+    if sys.platform == "darwin":
+        # QOS_CLASS_USER_INTERACTIVE prefers P-cores without hard pinning.
+        ctypes.CDLL(None).pthread_set_qos_class_self_np(0x21, 0)
+
+
+class CollectiveWires:
+    """One selectively woken worker per QP for a negotiated 2-rank hop."""
+
+    def __init__(self, channels, max_bytes):
+        self.channels = channels
+        self.max_bytes = max_bytes
+        self._workers = [
+            ThreadPoolExecutor(max_workers=1, initializer=_prefer_p_core)
+            for _ in channels
+        ]
+
+    def _run(self, units, fn):
+        count = len(self.channels)
+        results = [
+            worker.submit(fn, ch, i * units // count, (i + 1) * units // count)
+            for i, (ch, worker) in enumerate(zip(self.channels, self._workers))
+        ]
+        # Don't release the owning group lock while another QP is still live.
+        wait(results)
+        for result in results:
+            result.result()
+
+    def exchange_into(self, src, dst, timeout_s):
+        def exchange(ch, lo, hi):
+            for off in range(lo, hi, self.max_bytes):
+                end = min(off + self.max_bytes, hi)
+                dst[off:end] = ch.exchange_tensor(
+                    src[off:end], timeout_s=timeout_s, copy=False)
+        self._run(len(src), exchange)
+
+    def all_reduce(self, mv, rank, kind, elem_bytes, timeout_s):
+        pair_bytes = 2 * elem_bytes
+
+        def reduce(ch, lo, hi):
+            ch.ring_stream_qp(mv[lo * pair_bytes:hi * pair_bytes], rank,
+                              kind, elem_bytes, self.max_bytes, timeout_s)
+
+        self._run(len(mv) // pair_bytes, reduce)
+
+    def close(self):
+        for worker in self._workers:
+            worker.shutdown()
+        for channel in self.channels[1:]:
+            channel.close()
 
 
 class WireGroup:

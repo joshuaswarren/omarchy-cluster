@@ -1830,6 +1830,31 @@ class RoceTensorChannel:
 
         mv[send_slice[0]:send_slice[1]] = self.rx_view(half, slot2)
 
+    def ring_stream_qp(self, mv, rank, kind, elem_bytes, max_bytes, timeout_s):
+        """Stream an even typed slice on one QP, forwarding directly from RX."""
+        half = len(mv) // 2
+        keep_start, send_start = rank * half, (1 - rank) * half
+        keep = mv[keep_start:keep_start + half]
+        send = mv[send_start:send_start + half]
+        step = (min(max_bytes, 1 << 20) // elem_bytes) * elem_bytes
+        timeout_us = int(timeout_s * 1_000_000)
+        shim = self.shim
+        reduce = getattr(shim, "reduce_copy_add_" + kind)
+        for off in range(0, half, step):
+            to_send = send[off:off + step]
+            n = len(to_send)
+            scatter = self._next_seq()
+            slot = scatter & 1
+            rx = self.rx_slots[slot]
+            shim.exchange_buf(self.tx_slots[slot], rx, self.flag_rel,
+                              n, scatter, timeout_us, src=to_send)
+            # Finish and forward the chunk while it still owns the RX slot.
+            reduce(rx, rx, keep[off:off + n], n // elem_bytes)
+            gather = self._next_seq()
+            shim.exchange_buf(rx, self.rx_slots[slot ^ 1], self.flag_rel,
+                              n, gather, timeout_us)
+            to_send[:] = self.rx_view(n, slot ^ 1)
+
     def ring_allreduce_f32(self, buf, rank, timeout_s=10.0,
                            direct_threshold=ALLREDUCE_DIRECT_THRESHOLD):
         """Exact 2-rank float32 allreduce (sum) in-place on `buf`. Uses a
