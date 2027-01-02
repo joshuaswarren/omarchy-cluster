@@ -1078,6 +1078,9 @@ class RoceLink:
 
     def __init__(self, shim, role, buf_len=1 << 20, path_mtu=None,
                  gid_index=None, local_ip=None, ring=False):
+        if role not in ("sender", "receiver"):
+            raise ValueError("RoceLink role must be 'sender' or 'receiver',"
+                             " got %r" % role)
         self.shim = shim
         self.role = role
         self.connected = False
