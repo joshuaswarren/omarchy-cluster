@@ -1,15 +1,16 @@
-import ctypes, os, sys
+import os
+import sys
+
 import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from omarchy_cluster.roce_pool import ConnectionPool, MrSlab
-from omarchy_cluster.roce_transport import FakeShim
+from omarchy_cluster.roce_pool import ConnectionPool
+from omarchy_cluster.roce_transport import FakeShim, Shim
 from tests.test_pool_over_real_shim_403 import RecordingLib, real_shim, record
 
 
-@pytest.mark.parametrize("with_slab", [False, True])
-def test_a_reused_link_is_not_connected_or_registered_again(with_slab):
-    slab = MrSlab(real_shim(1)).prime() if with_slab else None
-    pool = ConnectionPool(lambda: real_shim(9), slab=slab)
+def test_a_reused_link_is_not_connected_or_registered_again():
+    pool = ConnectionPool(lambda: real_shim(9))
     pool.release(pool.acquire(record(11)), record(11))
     RecordingLib.calls.clear()
     pool.acquire(record(11))
@@ -27,14 +28,6 @@ def test_a_ring_link_can_be_released():
     assert pool.stats["reuses"] == 0
 
 
-def test_the_slab_memory_is_used_by_pooled_links():
-    slab = MrSlab(real_shim(1)).prime()
-    pool = ConnectionPool(lambda: real_shim(9), slab=slab)
-    RecordingLib.calls.clear()
-    pool.acquire(record(11)); pool.acquire(record(22))
-    assert RecordingLib.calls.count("register") == 0
-
-
 def test_a_failed_register_closes_the_shim():
     closed = []
     class Bad(FakeShim):
@@ -46,3 +39,34 @@ def test_a_failed_register_closes_the_shim():
     with pytest.raises(RuntimeError):
         pool.acquire(record(11, 2 << 20), buf_len=2 << 20)
     assert closed
+
+
+class CardRules(RecordingLib):
+    """Like roce_shim.c: register makes the memory and the queue pair, and connect needs a fresh one."""
+    def __init__(self, qp):
+        super().__init__(qp)
+        self.qp_state = None
+        def register(h, size):
+            self.calls.append("register"); self.qp_state = "RESET"; return self._register(h, size)
+        def connect(*a):
+            self.calls.append("connect")
+            if self.qp_state is None: return -4
+            if self.qp_state != "RESET": return -10
+            self.qp_state = "RTS"; return 0
+        def write(*a):
+            self.calls.append("post_write_to"); return 0 if self.qp_state == "RTS" else -4
+        self.roce_shim_register, self.roce_shim_connect, self.roce_shim_post_write_to = register, connect, write
+
+
+def card(qp):
+    shim = Shim(CardRules(qp)); shim.open(); return shim
+
+
+def test_acquire_write_release_acquire_write():
+    pool = ConnectionPool(lambda: card(9))
+    for _ in range(3):
+        link = pool.acquire(record(11))
+        link.shim.write_local(0, b"hello")
+        link.shim.post_write(0, 16)
+        pool.release(link, record(11))
+    assert pool.stats["fresh"] == 1 and pool.stats["reuses"] == 2

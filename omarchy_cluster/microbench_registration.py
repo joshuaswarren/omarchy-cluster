@@ -5,7 +5,7 @@ from contextlib import closing
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from omarchy_cluster.roce_pool import ConnectionPool, MrSlab
+from omarchy_cluster.roce_pool import ConnectionPool
 from omarchy_cluster.roce_transport import FakeShim, RoceLink
 
 BUF_LEN = 1 << 20
@@ -45,40 +45,35 @@ def main(argv=None):
                 _write_hop(link)
                 one_shot += shim.calls.count("register")
 
-        with closing(_open_shim(peer)) as backing:
-            slab = MrSlab(backing, per_rung=2).prime()
-            pooled_shims = [backing]
-            # Each leased QP resolves its WRITE target here — the model's
-            # stand-in for the RTR transition arming a QP with its peer.
-            slab.peer_table[(record["gid"], int(record["qp_num"]))] = peer
-
-            def open_fallback():
-                shim = _open_shim(peer)
-                pooled_shims.append(shim)
-                return shim
-
-            pool = ConnectionPool(open_fallback, slab=slab)
-            try:
-                for _ in range(hops):
-                    link = pool.acquire(record, role="sender", buf_len=BUF_LEN)
-                    try:
-                        _write_hop(link)
-                    finally:
-                        pool.release(link, record)
-            finally:
-                pool.drop_stale([])
-            pooled = sum(shim.calls.count("register") for shim in pooled_shims)
+        # The pool arms one link and hands it back per hop: one registration,
+        # no per-hop QP bring-up.
+        pooled_shims = []
+        pool = ConnectionPool(lambda: pooled_shims.append(_open_shim(peer))
+                              or pooled_shims[-1])
+        try:
+            for _ in range(hops):
+                link = pool.acquire(record, role="sender", buf_len=BUF_LEN)
+                try:
+                    _write_hop(link)
+                finally:
+                    pool.release(link, record)
+        finally:
+            pool.drop_stale([])
+        # one armed link, one registration total
+        pooled = sum(shim.calls.count("register") for shim in pooled_shims)
 
     saved = one_shot - pooled
-    return {"hops": hops,
-            "one_shot_registrations": one_shot,
-            "pooled_registrations": pooled,
-            "registrations_saved": saved,
-            "saved_per_hop": saved / hops,
-            "fresh_links": pool.stats["fresh"],
-            "reused_links": pool.stats["reuses"],
-            "slab_register_hits": slab.stats["register_hits"]}
+
+    return {
+        "hops": hops,
+        "one_shot_registrations": one_shot,
+        "pooled_registrations": pooled,
+        "registrations_saved": saved,
+        "fresh_links": pool.stats["fresh"],
+        "reused_links": pool.stats["reuses"],
+    }
 
 
 if __name__ == "__main__":
-    print(main())
+    import json
+    print(json.dumps(main(), indent=2, sort_keys=True))
