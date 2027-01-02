@@ -201,7 +201,7 @@ def test_failed_unleased_connect_closes_its_shim():
     with pytest.raises(RoceUnavailable, match="mismatches local"):
         pool.acquire(peer)
     assert shim.closed
-    assert pool.stats["fresh"] == 1   # the arm is attempted, but never pooled
+    assert pool.stats["fresh"] == 0   # a failed arm never entered service
 
 def test_connect_failure_closes_its_shim_and_next_acquire_is_fresh():
     shim = _opened_shim()
@@ -224,9 +224,9 @@ def test_registration_bench_arms_and_reuses_links():
     assert result["registrations_saved"] == 23
     assert result["fresh_links"] == 1
     assert result["reused_links"] == 23
-    # every handout's register ask is answered from the slab: one absorbed
-    # registration per armed link, 24 hops, one armed shim
-    assert result["slab_register_hits"] == 24
+    # one link is armed once: the slab absorbs its single registration and
+    # the 23 reuse handouts touch neither connect nor register
+    assert result["slab_register_hits"] == 1
 
 
 def test_pooled_registration_savings_counts_the_win():
