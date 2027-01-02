@@ -10,32 +10,41 @@ tables) is milliseconds the wire never sees.
 
 This module amortizes both:
 
-- **MrSlab** pre-registers power-of-two MR slabs per open device and hands
-  out `SlabLease` handles. A hop asking for `buf_len` bytes gets a slab of
-  the next power of two; the ibv_reg_mr has already happened, so arming a
-  link becomes a bookkeeping step instead of a page-pin. `load_shim`'s
-  device is reused across leases (one open per device, not one per hop),
-  and `stats()` reports the registrations the pool *saved* — the number a
-  microbenchmark pins against the one-shot path.
-- **ConnectionPool** keeps fully-armed `RoceLink`s keyed by peer record,
-  so a repeat peer reconnects by lookup instead of QP bring-up. Links
-  return to the pool on release and are reused only against the same peer
-  record (gid/qp/psn/rkey/vaddr must all match — a peer that restarted
-  gets a fresh link, never a stale QP against a dead context).
+- **ConnectionPool** pools one shim — one QP handle, opened and registered
+  once — per (peer record, role, buffer size), and hands a fresh `RoceLink`
+  per acquire. A repeat peer re-arms by lookup instead of QP bring-up; a
+  handout always produces a link object no other caller holds, so a stale
+  release is detected by serial, never pooled twice, and a link armed for
+  one record can never be served against another.
+- **MrSlab / SlabLease** is the model-side slab: one arena registration
+  carved into power-of-two slots, leased as shim-shaped surfaces. A direct
+  lease carries its own QP identity (distinct qp_num/psn/RTS state) and
+  resolves its WRITEs through the slab's `peer_table`; every call that
+  takes offsets is translated into the lease's window, so
+  RoceLink/RoceTensorChannel run unmodified against a lease. When a pool
+  is given a slab, a pooled shim's `register` is answered from the slab
+  only when that shim's memory is already sized for the request (the arena
+  model); on a real card the registration reaches the handle — one pin per
+  shim, never shared across handles.
 
-Both wrap the existing shim objects (`Shim` / `FakeShim`) without touching
-their ABI: the pool's leases present the same register-shaped surface the
-call sites already use, so `RoceLink`/`RoceTensorChannel` work unmodified
-against a leased slab.
-
-The microbenchmark (`microbench_registration.py`) times both paths over
-FakeShim call counts and, on a real device, wall-clock — the deliverable
-number is "registrations eliminated per 100 hops", not a modeled figure.
+The microbenchmark (`microbench_registration.py`) counts registrations on
+FakeShim call logs — the deliverable number is "registrations eliminated
+per 100 hops", a call-count figure, not a wall-clock device measurement.
 """
 
+import struct
 import threading
+import time
 
-from omarchy_cluster.roce_transport import RoceLink, RoceUnavailable
+from omarchy_cluster.roce_transport import (
+    DTYPE_BF16,
+    DTYPE_F16,
+    DTYPE_F32,
+    RoceLink,
+    RoceUnavailable,
+    _add_bf16_bytes_py,
+    _add_f16_bytes_py,
+)
 
 # Slab ladder: powers of two from 1 MiB through 256 MiB (the ring buffer's
 # RING_BUF_LEN class up to the tensor channel's default 16 MiB and beyond).
@@ -152,6 +161,103 @@ class SlabLease:
                                   % (self._qp, self._route))
         self._peer_shim.write_local(dst_off, self._shim.read(src, n))
 
+    # Offset-taking tensor/stage calls, translated like the memory ops above:
+    # local offsets go through _bound, peer-relative destinations stay raw.
+    def wait_u64(self, off, expected, timeout_us=10_000_000):
+        deadline = time.monotonic() + timeout_us / 1e6
+        while True:
+            if struct.unpack_from("<Q", self.read(off, 8), 0)[0] == expected:
+                return
+            if time.monotonic() >= deadline:
+                raise RoceUnavailable("wait_u64 failed: -5")
+            time.sleep(0.0001)
+
+    def send_tensor(self, tx_off, rx_off, ack_off, flag_rel, payload_bytes,
+                    seq, timeout_us=10_000_000, src=None):
+        if seq == 0 or flag_rel < payload_bytes or (flag_rel & 7) != 0:
+            raise RoceUnavailable("send_tensor failed: -6")
+        if src is not None and payload_bytes > 0:
+            self.write_local(tx_off, bytes(src))
+        if payload_bytes > 0:
+            self.post_write_to(rx_off, tx_off, payload_bytes)
+        mv = self.buffer_view(tx_off + flag_rel, 8)
+        struct.pack_into("<Q", mv, 0, seq)
+        self.post_write_to(rx_off + flag_rel, tx_off + flag_rel, 8)
+        if ack_off is not None:
+            self.wait_u64(ack_off, seq, timeout_us)
+
+    def recv_tensor(self, rx_off, ack_off, flag_rel, payload_bytes, seq,
+                    timeout_us=10_000_000):
+        if seq == 0 or flag_rel < payload_bytes or (flag_rel & 7) != 0:
+            raise RoceUnavailable("recv_tensor failed: -6")
+        self.wait_u64(rx_off + flag_rel, seq, timeout_us)
+        if ack_off is not None:
+            mv = self.buffer_view(ack_off, 8)
+            struct.pack_into("<Q", mv, 0, seq)
+            self.post_write_to(ack_off, ack_off, 8)
+
+    def exchange_buf(self, tx_off, rx_off, flag_rel, payload_bytes, seq,
+                     timeout_us=10_000_000, src=None):
+        if seq == 0 or flag_rel < payload_bytes or (flag_rel & 7) != 0:
+            raise RoceUnavailable("exchange_buf failed: -6")
+        if src is not None and payload_bytes > 0:
+            self.write_local(tx_off, bytes(src))
+        if payload_bytes > 0:
+            self.post_write_to(rx_off, tx_off, payload_bytes)
+        mv = self.buffer_view(tx_off + flag_rel, 8)
+        struct.pack_into("<Q", mv, 0, seq)
+        self.post_write_to(rx_off + flag_rel, tx_off + flag_rel, 8)
+        self.wait_u64(rx_off + flag_rel, seq, timeout_us)
+
+    def stage_alloc(self, n):
+        # One staging MR per backing shim; leases of one shim share it (the
+        # direct-lease model is single-writer per shim).
+        return self._shim.stage_alloc(n)
+
+    def stage_fill(self, stage_off, src_off, n):
+        src, _ = self._bound(src_off, n)
+        return self._shim.stage_fill(stage_off, src, n)
+
+    def stage_write_to(self, dst_off, stage_off, n):
+        return self._shim.stage_write_to(dst_off, stage_off, n)
+
+    def stage_free(self):
+        return self._shim.stage_free()
+
+    def reduce_add_f32(self, dst_off, src_off, count):
+        import array
+        nb = count * 4
+        a = array.array("f")
+        b = array.array("f")
+        a.frombytes(self.read(dst_off, nb))
+        b.frombytes(self.read(src_off, nb))
+        for i in range(count):
+            a[i] += b[i]
+        self.write_local(dst_off, a.tobytes())
+
+    def exchange_reduce(self, tx_off, rx_off, flag_rel, buf_mv, count,
+                        dtype_code, seq, timeout_us=10_000_000):
+        elem = 4 if dtype_code == DTYPE_F32 else 2
+        nb = count * elem
+        self.exchange_buf(tx_off, rx_off, flag_rel, nb, seq, timeout_us,
+                          src=buf_mv)
+        rx_bytes = bytes(self.read(rx_off, nb))
+        if dtype_code == DTYPE_F32:
+            import array
+            a = array.array("f")
+            b = array.array("f")
+            a.frombytes(buf_mv)
+            b.frombytes(rx_bytes)
+            for i in range(count):
+                a[i] += b[i]
+            buf_mv[:] = a.tobytes()
+        elif dtype_code == DTYPE_BF16:
+            buf_mv[:] = _add_bf16_bytes_py(bytes(buf_mv), rx_bytes)
+        elif dtype_code == DTYPE_F16:
+            buf_mv[:] = _add_f16_bytes_py(bytes(buf_mv), rx_bytes)
+        else:
+            raise RoceUnavailable("exchange_reduce failed: -6")
+
     # The register-shaped surface RoceLink's ctor calls: already satisfied.
     def register(self, size):
         if size > self.size:
@@ -205,7 +311,9 @@ class MrSlab:
         last and leaks the old), so the ladder is a single registration of
         the whole arena; every slab slot is a disjoint offset range of that
         one MR. Two outstanding leases therefore never share a wire byte,
-        and prime() costs one registration instead of one per slot.
+        and prime() costs one registration instead of one per slot. At the
+        defaults (9 rungs x 2 slots) the arena is 1022 MiB pinned in that
+        one registration.
         """
         with self._lock:
             total = sum(size * self.per_rung for size in self._all)
@@ -241,23 +349,63 @@ class MrSlab:
             self.stats["leases_out"] -= 1
 
 
-class ConnectionPool:
-    """Armed RoCELink pool keyed by peer record.
+class _ArmedShim:
+    """A pooled shim: one QP handle, opened and armed once, re-handed per
+    acquire. `register` is answered from the slab only when the shim's
+    memory is already sized for the request (the arena model); otherwise it
+    reaches the handle — a real card allocates its buffer per registration
+    and never shares an MR across handles. `buf_len` reports the size the
+    link negotiated, never the handle's whole arena."""
 
-    A link is reusable only against the *same* peer record: the record is
-    the peer's exchanged endpoint (gid/qp/psn/rkey/vaddr), so a restarted
-    peer (new QP context) can never be served a link aimed at its old one.
+    def __init__(self, shim, slab, pool):
+        self._shim = shim
+        self._slab = slab
+        self._pool = pool
+        self.record: object = None  # (peer_key, role, buf_len) it is armed for
+        self.serial = 0             # bumped per handout; release checks it
+        self._use = None            # the negotiated size, pinned at register
+
+    def __getattr__(self, name):
+        return getattr(self._shim, name)
+
+    def register(self, size):
+        try:
+            fits = self._shim.buf_len() >= size
+        except (TypeError, RoceUnavailable):
+            fits = False  # a real handle with no registration yet
+        if fits and self._slab is not None:
+            self._slab.stats["register_hits"] += 1
+        else:
+            self._shim.register(size)
+        self._use = size
+
+    def buf_len(self):
+        return self._use
+
+    def close(self):
+        return self._shim.close()
+
+
+class ConnectionPool:
+    """Pool of armed QP handles keyed by (peer record, role, buffer size).
+
+    A shim is reusable only against the *same* peer record: the record is
+    the peer's exchanged endpoint (gid/qp/psn/rkey/vaddr/buf_len), so a
+    restarted peer (new QP context) can never be served a link aimed at its
+    old one. Every acquire hands out a fresh `RoceLink` over the pooled
+    shim, stamped with the handout serial: a release from a caller whose
+    handout is no longer the current one is refused instead of pooling a
+    link somebody else still holds.
     """
 
     def __init__(self, shim_factory, slab=None, max_links=8, ring=False):
         self._shim_factory = shim_factory
-        self.slab = slab      # optional MrSlab: new links register from it
+        self.slab = slab      # optional MrSlab: absorbs sized registrations
         self.max_links = max_links
         self.ring = ring
-        self._idle = {}       # (peer_key, role) -> [RoceLink, ...]
-        self._live = {}       # (peer_key, role) -> armed links not yet retired
-        self._leases = {}     # id(link) -> SlabLease handed to the ctor
-        self._out = set()     # id(link) of links currently handed out
+        self._idle = {}       # (peer_key, role, buf_len) -> [_ArmedShim, ...]
+        self._out = {}        # id(_ArmedShim) -> live handout count
+        self._serials = {}    # id(RoceLink) -> the handout serial it carries
         self._lock = threading.Lock()
         self.stats = {"reuses": 0, "fresh": 0, "evicted_stale": 0}
 
@@ -270,78 +418,85 @@ class ConnectionPool:
 
     def acquire(self, peer_info, *, role="sender", buf_len=1 << 20):
         """An armed link for `peer_info` (a RoceLink info dict): pooled when
-        the identity and the requested role both match, else armed fresh and
-        connected. A link is never served across roles."""
-        key = (self.peer_key(peer_info), role)
+        the identity, role and size all match, else armed fresh and
+        connected. A link is never served across roles or sizes."""
+        key = (self.peer_key(peer_info), role, buf_len)
         with self._lock:
-            idle = self._idle.get(key)
-            if idle:
-                link = idle.pop()
-                self._out.add(id(link))
+            bucket = self._idle.get(key)
+            armed = bucket.pop() if bucket else None
+            if armed is not None:
+                armed.serial += 1
                 self.stats["reuses"] += 1
-                return link
-        lease = self.slab.lease(buf_len) if self.slab is not None else None
-        shim = lease if lease is not None else self._shim_factory()
+            else:
+                armed = _ArmedShim(self._shim_factory(), self.slab, self)
+                armed.record = key
+                armed.serial = 1
+                self.stats["fresh"] += 1
+            self._out[id(armed)] = self._out.get(id(armed), 0) + 1
+        link = RoceLink(armed, role, buf_len=buf_len, ring=self.ring)
+        self._serials[id(link)] = armed.serial
         try:
-            link = RoceLink(shim, role, buf_len=buf_len, ring=self.ring)
             link.connect(peer_info)
         except BaseException:
-            if lease is not None:
-                lease.release()
-            else:
-                shim.close()
+            self._discard_handout(armed)
+            self._retire_armed(armed)
             raise
-        with self._lock:
-            if lease is not None:
-                self._leases[id(link)] = lease
-            self.stats["fresh"] += 1
-            self._live[key] = self._live.get(key, 0) + 1
-            self._out.add(id(link))
         return link
 
     def release(self, link, record):
-        """Return a link and its lease to idle storage, or retire both when
-        full. Releasing a link the pool did not hand out (a double release,
-        or a foreign link) refuses instead of pooling it twice."""
-        key = (self.peer_key(record), link.role)
+        """Return a link's shim to idle storage, or retire both when full.
+
+        Refuses (ValueError) a link this pool did not hand out, a record
+        that does not match the record the shim was armed for, and a stale
+        handout — a caller releasing a link that has since been handed to
+        someone else."""
+        armed = link.shim
+        key = (self.peer_key(record), link.role, link.buf_len)
         with self._lock:
-            if id(link) not in self._out:
+            if not isinstance(armed, _ArmedShim) or armed._pool is not self:
                 raise ValueError("release of a link this pool did not hand out")
-            self._out.discard(id(link))
+            if armed.record != key:
+                raise ValueError("release record does not match the record "
+                                 "the link was acquired with")
+            if self._serials.get(id(link)) != armed.serial:
+                raise ValueError("stale release: this handout was already "
+                                 "replaced by a newer acquire")
+            if id(armed) not in self._out:
+                raise ValueError("release of a link nobody holds")
+            self._serials.pop(id(link), None)
+            self._discard_handout(armed)
             bucket = self._idle.setdefault(key, [])
             if link.connected and len(bucket) < self.max_links:
-                bucket.append(link)
+                bucket.append(armed)
                 return
-            lease = self._leases.pop(id(link), None)
-            self._live[key] = self._live.get(key, 0) - 1
-        self._retire(link, lease)
+        link.connected = False   # the caller's link reflects the retirement
+        self._retire_armed(armed)
+
+    def _discard_handout(self, armed):
+        count = self._out.get(id(armed), 0) - 1
+        if count <= 0:
+            self._out.pop(id(armed), None)
+        else:
+            self._out[id(armed)] = count
 
     @staticmethod
-    def _retire(link, lease):
-        link.connected = False
-        # Closing a lease's forwarding shim would close the shared slab backing.
-        if lease is not None:
-            lease.release()
-        else:
-            link.shim.close()
+    def _retire_armed(armed):
+        armed.close()
 
     def drop_stale(self, live_records):
-        """Forget idle links whose peer record is no longer in `live_records`
-        (a peer restarted: its QP context died). The link object is dropped
-        (its shim/lease is the pool's, and the lease returns to the slab);
+        """Forget idle shims whose peer record is no longer in `live_records`
+        (a peer restarted: its QP context died). The shim object is dropped
+        (closed; a slab lease it absorbed has already returned to the slab);
         a live link handed out against a dead peer fails on its next op, the
         same way the direct path does. Returns the count."""
         live = {self.peer_key(r) for r in live_records}
         retired = []
         with self._lock:
             for key in [k for k in self._idle if k[0] not in live]:
-                gone = self._idle.pop(key)
-                for link in gone:
-                    retired.append((link, self._leases.pop(id(link), None)))
-                self._live[key] = self._live.get(key, 0) - len(gone)
+                retired.extend(self._idle.pop(key))
             self.stats["evicted_stale"] += len(retired)
-        for link, lease in retired:
-            self._retire(link, lease)
+        for armed in retired:
+            self._retire_armed(armed)
         return len(retired)
 
 

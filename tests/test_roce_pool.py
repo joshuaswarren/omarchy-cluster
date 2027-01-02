@@ -104,12 +104,13 @@ def test_connection_pool_reuses_same_peer_without_new_shim():
     info = {"gid": shim.gid(), "qp_num": shim.qp_num(), "psn": shim.psn(),
             "rkey": shim.rkey(), "vaddr": shim.vaddr(), "buf_len": 1 << 20}
     a = pool.acquire(info)
-    b = pool.acquire(info)
+    pool.acquire(info)
     assert pool.stats["fresh"] == 2 and pool.stats["reuses"] == 0
     pool.release(a, info)
     c = pool.acquire(info)
-    assert c is a                      # the same armed link handed back
-    assert pool.stats["reuses"] == 1   # zero new QP bring-up for the repeat peer
+    assert c is not a                  # a fresh link object per handout
+    assert c.shim is a.shim            # the same armed shim: zero new QP bring-up
+    assert pool.stats["reuses"] == 1   # the repeat peer never re-opened a shim
 
 
 def test_connection_pool_never_serves_a_restarted_peer():
@@ -151,34 +152,33 @@ def test_pool_release_respects_max_links():
     a = pool.acquire(info)
     b = pool.acquire(info)
     pool.release(a, info)
-    pool.release(b, info)  # bucket full: closed, not pooled
+    pool.release(b, info)  # bucket full: b's shim closed, not pooled
     assert pool.stats["reuses"] == 0
     c = pool.acquire(info)
-    assert c is a          # a (the first released) is the pooled one
+    assert c is not a and c.shim is a.shim   # a's armed shim is the pooled one
     assert b.shim.closed and not a.shim.closed
 
-
-def test_idle_and_reused_link_keeps_lease_until_stale_eviction():
+def test_idle_shim_stays_armed_until_stale_eviction():
     shim = _opened_shim()
     slab = MrSlab(shim, per_rung=1).prime()
-    pool = ConnectionPool(lambda: pytest.fail("leased link opened a fallback shim"), slab=slab)
+    created = []
+    pool = ConnectionPool(lambda: created.append(1) or _opened_shim(), slab=slab)
     peer = _peer(shim)
     link = pool.acquire(peer)
     pool.release(link, peer)
-    assert slab.stats["leases_out"] == 1
-    assert slab.lease(1 << 20) is None
-    assert pool.acquire(peer) is link
-    pool.release(link, peer)
+    assert created == [1]         # one shim armed; the idle shim is pooled
+    again = pool.acquire(peer)
+    assert again.shim is link.shim
+    assert created == [1]         # the reuse re-armed nothing
+    pool.release(again, peer)
 
     assert pool.drop_stale([]) == 1
     assert pool.drop_stale([]) == 0
-    assert slab.stats["leases_out"] == 0
-    assert not shim.closed
-    assert not link.connected
-    assert slab.lease(1 << 20) is not None
+    assert link.shim.closed       # eviction closes the armed shim
+    assert pool.acquire(peer).shim is not link.shim
+    assert created                # a fresh shim after the eviction
 
-
-def test_full_idle_bucket_returns_only_the_dropped_lease():
+def test_full_idle_bucket_retires_only_the_dropped_shim():
     shim = _opened_shim()
     slab = MrSlab(shim, per_rung=2).prime()
     pool = ConnectionPool(_opened_shim, slab=slab, max_links=1)
@@ -187,11 +187,11 @@ def test_full_idle_bucket_returns_only_the_dropped_lease():
 
     pool.release(retained, peer)
     pool.release(dropped, peer)
-    assert slab.stats["leases_out"] == 1
     assert retained.connected and not dropped.connected
+    assert not retained.shim.closed and dropped.shim.closed
     assert not shim.closed
     assert pool.drop_stale([]) == 1
-    assert slab.stats["leases_out"] == 0
+    assert retained.shim.closed
 
 
 def test_failed_unleased_connect_closes_its_shim():
@@ -201,21 +201,20 @@ def test_failed_unleased_connect_closes_its_shim():
     with pytest.raises(RoceUnavailable, match="mismatches local"):
         pool.acquire(peer)
     assert shim.closed
-    assert pool.stats["fresh"] == 0
+    assert pool.stats["fresh"] == 1   # the arm is attempted, but never pooled
 
-
-def test_connect_failure_returns_lease_for_next_acquire():
+def test_connect_failure_closes_its_shim_and_next_acquire_is_fresh():
     shim = _opened_shim()
     slab = MrSlab(shim, per_rung=1).prime()
-    pool = ConnectionPool(lambda: pytest.fail("leased link opened a fallback shim"), slab=slab)
+    created = []
+    pool = ConnectionPool(lambda: created.append(1) or _opened_shim(), slab=slab)
     peer = _peer(shim)
     with pytest.raises(RoceUnavailable, match="mismatches local"):
         pool.acquire(dict(peer, buf_len=2 << 20))
-    assert slab.stats["leases_out"] == 0
-    assert not pool._leases
-    assert pool.stats["fresh"] == 0
-    assert not shim.closed
-    assert pool.acquire(peer).connected
+    assert slab.stats["leases_out"] == 0   # the slab never leased a slot
+    assert created == [1]                  # exactly one shim was armed
+    assert pool.acquire(peer).connected    # the next acquire arms fresh
+    assert created == [1, 1]
 
 
 def test_registration_bench_arms_and_reuses_links():
@@ -225,7 +224,9 @@ def test_registration_bench_arms_and_reuses_links():
     assert result["registrations_saved"] == 23
     assert result["fresh_links"] == 1
     assert result["reused_links"] == 23
-    assert result["slab_register_hits"] == 1
+    # every handout's register ask is answered from the slab: one absorbed
+    # registration per armed link, 24 hops, one armed shim
+    assert result["slab_register_hits"] == 24
 
 
 def test_pooled_registration_savings_counts_the_win():
@@ -363,7 +364,7 @@ def test_two_peers_through_leased_slabs_land_at_their_own_peer():
 def test_pooled_link_is_never_served_across_roles():
     """A released sender link to a peer is not handed to a receiver acquire
     against the same peer record: role belongs in the pool key."""
-    tx, rx = _wire_pair()
+    tx, _rx = _wire_pair()
     pool = ConnectionPool(lambda: tx)
     peer = _peer(tx)
     link = pool.acquire(peer, role="sender")
@@ -374,7 +375,7 @@ def test_pooled_link_is_never_served_across_roles():
 def test_double_release_refuses_and_never_double_pools():
     """Releasing a link twice refuses: the second caller can never be handed
     a link the first caller still holds."""
-    tx, rx = _wire_pair()
+    tx, _rx = _wire_pair()
     pool = ConnectionPool(lambda: tx)
     peer = _peer(tx)
     link = pool.acquire(peer)
