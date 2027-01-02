@@ -332,3 +332,70 @@ def test_rocelink_rejects_an_unknown_role():
     shim = FakeShim(); shim.open()
     with pytest.raises(ValueError):
         RoceLink(shim, "send")
+
+def test_two_peers_through_leased_slabs_land_at_their_own_peer():
+    """Each leased link is its own QP: two peers acquired at once write to
+    the peer each was connected to, never into the other's buffer."""
+    slab_shim = FakeShim(); slab_shim.open()
+    slab = MrSlab(slab_shim, per_rung=2).prime()
+    p1, p2 = FakeShim(qp=11), FakeShim(qp=22)
+    p1.open(); p2.open()
+    slab.peer_table[("aa:11", 11)] = p1
+    slab.peer_table[("aa:22", 22)] = p2
+    l1 = slab.lease(1 << 20)
+    l2 = slab.lease(1 << 20)
+    assert l1.qp_num() != l2.qp_num()          # two QPs, one MR
+    a, b = RoceLink(l1, "sender"), RoceLink(l2, "sender")
+    a.connect({"gid": "aa:11", "qp_num": 11, "psn": 0, "rkey": p1.rkey(),
+               "vaddr": p1.vaddr(), "buf_len": 1 << 20})
+    b.connect({"gid": "aa:22", "qp_num": 22, "psn": 0, "rkey": p2.rkey(),
+               "vaddr": p2.vaddr(), "buf_len": 1 << 20})
+    a.shim.post_write(0, 16)
+    b.shim.post_write(0, 16)
+    a.shim.write_local(0, b"first-payload")
+    b.shim.write_local(0, b"SECOND")
+    a.shim.post_write(0, 13)
+    b.shim.post_write(0, 6)
+    assert bytes(p1.wire[0:13]) == b"first-payload"
+    assert bytes(p2.wire[0:6]) == b"SECOND"
+    assert bytes(p2.wire[13:16]) == bytes(3)   # peer 2 never saw peer 1's bytes
+
+def test_pooled_link_is_never_served_across_roles():
+    """A released sender link to a peer is not handed to a receiver acquire
+    against the same peer record: role belongs in the pool key."""
+    tx, rx = _wire_pair()
+    pool = ConnectionPool(lambda: tx)
+    peer = _peer(tx)
+    link = pool.acquire(peer, role="sender")
+    pool.release(link, peer)
+    again = pool.acquire(peer, role="receiver")
+    assert again is not link and again.role == "receiver"
+
+def test_double_release_refuses_and_never_double_pools():
+    """Releasing a link twice refuses: the second caller can never be handed
+    a link the first caller still holds."""
+    tx, rx = _wire_pair()
+    pool = ConnectionPool(lambda: tx)
+    peer = _peer(tx)
+    link = pool.acquire(peer)
+    pool.release(link, peer)
+    with pytest.raises(ValueError):
+        pool.release(link, peer)
+    one = pool.acquire(peer)
+    two = pool.acquire(peer)
+    assert one is not two                      # one idle link, not two handles
+
+def test_three_mib_negotiates_through_a_lease():
+    """A 3 MiB request leases a 4 MiB slot but advertises and negotiates at
+    3 MiB: the same pair connects through the pool and without it."""
+    slab_shim = FakeShim(); slab_shim.open()
+    slab = MrSlab(slab_shim, per_rung=2).prime()
+    lease = slab.lease(3 << 20)
+    assert lease.size == 4 << 20 and lease.buf_len() == 3 << 20
+    rx = FakeShim(qp=2); rx.open()
+    rx_shim_wide = RoceLink(rx, "receiver", buf_len=3 << 20)
+    link = RoceLink(lease, "sender", buf_len=3 << 20)
+    assert link.buf_len == 3 << 20             # the negotiated size, not the slot
+    slab.peer_table[("aa:02", 2)] = rx
+    link.connect(rx_shim_wide.info)            # mismatch check would raise here
+    assert link.connected

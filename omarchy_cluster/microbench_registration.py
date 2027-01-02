@@ -48,6 +48,9 @@ def main(argv=None):
         with closing(_open_shim(peer)) as backing:
             slab = MrSlab(backing, per_rung=2).prime()
             pooled_shims = [backing]
+            # Each leased QP resolves its WRITE target here — the model's
+            # stand-in for the RTR transition arming a QP with its peer.
+            slab.peer_table[(record["gid"], int(record["qp_num"]))] = peer
 
             def open_fallback():
                 shim = _open_shim(peer)

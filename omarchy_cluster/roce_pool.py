@@ -35,7 +35,7 @@ number is "registrations eliminated per 100 hops", not a modeled figure.
 
 import threading
 
-from omarchy_cluster.roce_transport import RoceLink
+from omarchy_cluster.roce_transport import RoceLink, RoceUnavailable
 
 # Slab ladder: powers of two from 1 MiB through 256 MiB (the ring buffer's
 # RING_BUF_LEN class up to the tensor channel's default 16 MiB and beyond).
@@ -59,16 +59,29 @@ def slab_size_for(nbytes):
 
 class SlabLease:
     """One leased slab: a shim-shaped surface whose MR is already registered
-    at `size`. Every attribute except register/buf_len forwards to the real
-    shim, so RoceLink/RoceTensorChannel run unmodified against a lease."""
+    in the shared arena. Memory ops forward to the real shim, translated into
+    this lease's window; everything that is per-queue-pair (qp_num, psn,
+    connect, the RTS gate and the peer route of a WRITE) is the lease's own
+    state — two leases are two QPs sharing one MR, never one QP."""
 
-    def __init__(self, shim, size, pool, slab_index, offset):
+    def __init__(self, shim, size, pool, slab_index, offset,
+                 qp=None, psn=None, use=None):
         self._shim = shim
         self.size = size
         self._pool = pool
         self._slab_index = slab_index
         self._offset = offset
         self.released = False
+        # use: the negotiated buffer size (≤ size) this lease operates at;
+        # the rest of the slab slot stays untouched for the slot's exclusivity.
+        self.use = size if use is None else use
+        # qp/psn None => legacy direct-lease use: identity and QP state
+        # forward to the shim (pre-pool behavior, kept for existing callers).
+        self._qp = qp
+        self._psn = psn
+        self.qp_state = None      # own RTS state when qp is set
+        self._route = None        # (peer gid, peer qp) recorded at connect
+        self._peer_shim = None    # resolved from the slab's peer table
 
     def __getattr__(self, name):
         return getattr(self._shim, name)
@@ -80,6 +93,25 @@ class SlabLease:
             raise ValueError("lease access [%d:%d] outside its %d-byte slab"
                              % (off, off + n, self.size))
         return self._offset + off, n
+
+    def qp_num(self):
+        return self._shim.qp_num() if self._qp is None else self._qp
+
+    def psn(self):
+        return self._shim.psn() if self._psn is None else self._psn
+
+    def connect(self, peer_gid_hex, peer_qp, peer_psn, mtu_enum,
+                peer_rkey, peer_vaddr, self_psn=0, sgid_index=0):
+        if self._qp is None:
+            return self._shim.connect(peer_gid_hex, peer_qp, peer_psn,
+                                      mtu_enum, peer_rkey, peer_vaddr,
+                                      self_psn, sgid_index)
+        if self._pool is None:
+            raise RoceUnavailable("leased QP cannot resolve a peer without "
+                                  "its slab")
+        self._route = (peer_gid_hex, int(peer_qp))
+        self._peer_shim = self._pool.peer_table.get(self._route)
+        self.qp_state = "RTS"
 
     def vaddr(self):
         return self._shim.vaddr() + self._offset
@@ -99,7 +131,7 @@ class SlabLease:
         self._shim.write_local(off, data)
 
     def clear_tail(self, tail_len):
-        off, n = self._bound(self.size - tail_len, tail_len)
+        off, n = self._bound(self.use - tail_len, tail_len)
         self._shim.write_local(off, bytes(n))
 
     def post_write(self, off, n):
@@ -108,7 +140,17 @@ class SlabLease:
     def post_write_to(self, dst_off, src_off, n):
         self._bound(dst_off, n)  # bounds of the negotiated same-size peer window
         src, n = self._bound(src_off, n)
-        self._shim.post_write_to(dst_off, src, n)
+        if self._qp is None:
+            self._shim.post_write_to(dst_off, src, n)
+            return
+        if self.qp_state != "RTS":
+            raise RoceUnavailable("QP %s is not RTS: WRITE refused"
+                                  % self.qp_state)
+        if self._peer_shim is None:
+            raise RoceUnavailable("QP %d has no route to peer %s; register "
+                                  "the peer in the slab's peer table"
+                                  % (self._qp, self._route))
+        self._peer_shim.write_local(dst_off, self._shim.read(src, n))
 
     # The register-shaped surface RoceLink's ctor calls: already satisfied.
     def register(self, size):
@@ -117,7 +159,7 @@ class SlabLease:
         self._pool.stats["register_hits"] += 1  # answered from the slab
 
     def buf_len(self):
-        return self.size
+        return self.use
 
     def release(self):
         if self.released:
@@ -141,6 +183,12 @@ class MrSlab:
         self._lock = threading.Lock()
         self._free = {}
         self.stats = {"registrations": 0, "register_hits": 0, "leases_out": 0}
+        # Each lease is its own queue pair on the shared MR: distinct QP and
+        # PSN per lease, and the (gid, qp) -> shim table its WRITEs resolve
+        # against (the fake-shim world's stand-in for an RTR'd peer).
+        self.peer_table = {}
+        self._next_qp = 2
+        self._next_psn = 0
         sizes = []
         size = SLAB_MIN_BYTES
         for _ in range(SLAB_LADDER_STEPS):
@@ -181,7 +229,11 @@ class MrSlab:
                 return None
             idx = free.pop()
             self.stats["leases_out"] += 1
-            return SlabLease(self.shim, size, self, idx, idx)
+            qp, psn = self._next_qp, self._next_psn
+            self._next_qp += 1
+            self._next_psn += 1
+            return SlabLease(self.shim, size, self, idx, idx,
+                             qp=qp, psn=psn, use=nbytes)
 
     def _release_lease(self, lease):
         with self._lock:
@@ -202,9 +254,10 @@ class ConnectionPool:
         self.slab = slab      # optional MrSlab: new links register from it
         self.max_links = max_links
         self.ring = ring
-        self._idle = {}       # peer_key -> [RoceLink, ...]
-        self._live = {}       # peer_key -> armed links not yet retired
+        self._idle = {}       # (peer_key, role) -> [RoceLink, ...]
+        self._live = {}       # (peer_key, role) -> armed links not yet retired
         self._leases = {}     # id(link) -> SlabLease handed to the ctor
+        self._out = set()     # id(link) of links currently handed out
         self._lock = threading.Lock()
         self.stats = {"reuses": 0, "fresh": 0, "evicted_stale": 0}
 
@@ -217,12 +270,14 @@ class ConnectionPool:
 
     def acquire(self, peer_info, *, role="sender", buf_len=1 << 20):
         """An armed link for `peer_info` (a RoceLink info dict): pooled when
-        the identity matches, else armed fresh and connected."""
-        key = self.peer_key(peer_info)
+        the identity and the requested role both match, else armed fresh and
+        connected. A link is never served across roles."""
+        key = (self.peer_key(peer_info), role)
         with self._lock:
             idle = self._idle.get(key)
             if idle:
                 link = idle.pop()
+                self._out.add(id(link))
                 self.stats["reuses"] += 1
                 return link
         lease = self.slab.lease(buf_len) if self.slab is not None else None
@@ -241,12 +296,18 @@ class ConnectionPool:
                 self._leases[id(link)] = lease
             self.stats["fresh"] += 1
             self._live[key] = self._live.get(key, 0) + 1
+            self._out.add(id(link))
         return link
 
     def release(self, link, record):
-        """Return a link and its lease to idle storage, or retire both when full."""
-        key = self.peer_key(record)
+        """Return a link and its lease to idle storage, or retire both when
+        full. Releasing a link the pool did not hand out (a double release,
+        or a foreign link) refuses instead of pooling it twice."""
+        key = (self.peer_key(record), link.role)
         with self._lock:
+            if id(link) not in self._out:
+                raise ValueError("release of a link this pool did not hand out")
+            self._out.discard(id(link))
             bucket = self._idle.setdefault(key, [])
             if link.connected and len(bucket) < self.max_links:
                 bucket.append(link)
@@ -273,7 +334,7 @@ class ConnectionPool:
         live = {self.peer_key(r) for r in live_records}
         retired = []
         with self._lock:
-            for key in self._idle.keys() - live:
+            for key in [k for k in self._idle if k[0] not in live]:
                 gone = self._idle.pop(key)
                 for link in gone:
                     retired.append((link, self._leases.pop(id(link), None)))
